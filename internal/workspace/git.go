@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -480,7 +481,15 @@ func untrackedDiffs(ctx context.Context, worktreeDir, filterPath string, drop fu
 			return "", diffErr
 		}
 		if len(diffOut) > rem {
-			builder.Write(diffOut[:rem])
+			if nl := bytes.LastIndexByte(diffOut[:rem], '\n'); nl >= 0 {
+				builder.Write(diffOut[:nl+1])
+			} else if rem > 0 {
+				cut := rem
+				for cut > 0 && !utf8.RuneStart(diffOut[cut]) {
+					cut--
+				}
+				builder.Write(diffOut[:cut])
+			}
 			break
 		}
 		builder.Write(diffOut)

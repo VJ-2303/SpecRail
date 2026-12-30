@@ -120,11 +120,16 @@ func MaskOldObservationsWithTarget(msgs []inference.Message, currentTokens, trig
 		maskToolAt(idx)
 	}
 
-	// Pass 2: if still above targetTokens, clear old assistant ReasoningContent
-	// strictly before cutoffMsgIdx oldest-first before touching the latest verify output.
-	if targetTokens == 0 || est > targetTokens {
+	// Pass 2: if still above budget (targetTokens, or triggerTokens when targetTokens == 0),
+	// clear old assistant ReasoningContent strictly before cutoffMsgIdx oldest-first
+	// before touching the pinned latest verify output.
+	reasonGoal := targetTokens
+	if reasonGoal <= 0 {
+		reasonGoal = triggerTokens
+	}
+	if est > reasonGoal {
 		for i := range cutoffMsgIdx {
-			if targetTokens > 0 && est <= targetTokens {
+			if est <= reasonGoal {
 				break
 			}
 			if msgs[i].Role != "assistant" || msgs[i].ReasoningContent == "" {

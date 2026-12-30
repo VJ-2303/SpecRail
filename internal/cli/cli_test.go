@@ -647,14 +647,45 @@ func TestInspectEmptyEnvDoesNotCreateDB(t *testing.T) {
 
 	var out, errBuf bytes.Buffer
 	code := ExecuteIO([]string{"inspect", "--json"}, &out, &errBuf)
-	if code != ExitInvalidPlan {
-		t.Fatalf("expected exit 3, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	if code != ExitOK {
+		t.Fatalf("expected exit 0 for empty list mode, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
 	}
-	if !strings.Contains(out.String(), `"not_found"`) {
-		t.Fatalf("expected not_found status, got %s", out.String())
+	if !strings.Contains(out.String(), `"runs": []`) && !strings.Contains(out.String(), `"runs":[]`) {
+		t.Fatalf("expected empty runs list, got %s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = ExecuteIO([]string{"inspect", "run_missing", "--json"}, &out, &errBuf)
+	if code != ExitInvalidPlan || !strings.Contains(out.String(), `"not_found"`) {
+		t.Fatalf("expected exit 3 not_found for explicit run ID, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
 	}
 	if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
 		t.Fatalf("inspect must not create state.db on empty env; stat err=%v", err)
+	}
+}
+
+func TestMarshalBoundedInspectJSON(t *testing.T) {
+	bigAtts := make([]inspectAttemptItem, 30)
+	for i := range bigAtts {
+		bigAtts[i] = inspectAttemptItem{StepIndex: 0, AttemptNum: i + 1, Effort: "high", Outcome: "failed", ErrorHash: strings.Repeat("a", 64)}
+	}
+	payload := map[string]any{
+		"run_id":         "run_big",
+		"diff_excerpt":   strings.Repeat("x", 10000),
+		"report_excerpt": strings.Repeat("y", 4000),
+		"pause_summary":  strings.Repeat("z", 2000),
+		"attempts":       bigAtts,
+	}
+	raw, err := marshalBoundedInspectJSON(payload, redact.New(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) > maxStdoutBytes {
+		t.Fatalf("inspect JSON exceeded %d bytes: %d", maxStdoutBytes, len(raw))
+	}
+	if strings.Contains(string(raw), "use rail inspect") {
+		t.Fatalf("inspect fallback must not tell caller to run rail inspect: %s", string(raw))
 	}
 }
 

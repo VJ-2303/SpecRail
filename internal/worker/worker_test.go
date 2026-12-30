@@ -1740,3 +1740,22 @@ func TestToolsAndPrompt_SearchCapReadMetaDiffStatAndDirSummary(t *testing.T) {
 		t.Fatalf("expected top-directory summary for omitted files, got:\n%s", brief)
 	}
 }
+
+func TestMaskOldObservations_Pass2StopsAtBudget(t *testing.T) {
+	// Pass 1 frees enough tokens to get under triggerTokens (targetTokens==0),
+	// so Pass 2 must leave older assistant ReasoningContent intact.
+	msgs := []inference.Message{
+		{Role: "assistant", ReasoningContent: "keep-this-thought", ToolCalls: []inference.ToolCall{
+			{ID: "t1", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"a.go","start_line":1,"end_line":10}`}},
+		}},
+		{Role: "tool", ToolCallID: "t1", Name: "read", Content: strings.Repeat("a", 3500)},
+		{Role: "tool", ToolCallID: "t2", Name: "read", Content: "recent"},
+	}
+	out, maskedIDs := MaskOldObservationsWithTarget(msgs, 1500, 1200, 0, 1)
+	if len(maskedIDs) != 1 || maskedIDs[0] != "t1" {
+		t.Fatalf("expected Pass 1 to mask t1 only, got %v", maskedIDs)
+	}
+	if out[0].ReasoningContent != "keep-this-thought" {
+		t.Fatalf("Pass 2 cleared ReasoningContent even after dropping under triggerTokens: %q", out[0].ReasoningContent)
+	}
+}

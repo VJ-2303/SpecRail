@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -603,6 +605,19 @@ func runInspect(ctx context.Context, cmd InspectCmd, stdout, stderr io.Writer) i
 	}
 	if _, statErr := os.Stat(dbPath); statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
+			if cmd.RunID == "" {
+				if !cmd.JSON {
+					_, _ = fmt.Fprintln(stdout, "no runs found")
+					return ExitOK
+				}
+				raw, merr := marshalBoundedInspectJSON(map[string]any{"runs": []inspectRunListItem{}}, redactor)
+				if merr != nil {
+					_, _ = fmt.Fprintf(stderr, "error: %s\n", redactor.RedactString(merr.Error()))
+					return ExitInfra
+				}
+				_, _ = stdout.Write(raw)
+				return ExitOK
+			}
 			return emitResult(cmd.JSON, ExitInvalidPlan, RunSummary{Status: "not_found", ExitCode: ExitInvalidPlan, Errors: []string{"no state database found at " + dbPath}}, redactor, stdout, stderr)
 		}
 		return emitResult(cmd.JSON, ExitInfra, RunSummary{Status: "infra_error", ExitCode: ExitInfra, Message: statErr.Error()}, redactor, stdout, stderr)
@@ -654,7 +669,7 @@ func runInspect(ctx context.Context, cmd InspectCmd, stdout, stderr io.Writer) i
 			}
 			return ExitOK
 		}
-		raw, merr := marshalBoundedJSONWithExit(map[string]any{"runs": items}, ExitOK, redactor)
+		raw, merr := marshalBoundedInspectJSON(map[string]any{"runs": items}, redactor)
 		if merr != nil {
 			_, _ = fmt.Fprintf(stderr, "error: %s\n", redactor.RedactString(merr.Error()))
 			return ExitInfra
@@ -880,13 +895,118 @@ func runInspect(ctx context.Context, cmd InspectCmd, stdout, stderr io.Writer) i
 	if reportErrMsg != "" {
 		payload["report_error"] = reportErrMsg
 	}
-	raw, err := marshalBoundedJSONWithExit(payload, ExitOK, redactor)
+	raw, err := marshalBoundedInspectJSON(payload, redactor)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %s\n", redactor.RedactString(err.Error()))
 		return ExitInfra
 	}
 	_, _ = stdout.Write(raw)
 	return ExitOK
+}
+
+// marshalBoundedInspectJSON keeps `rail inspect --json` strictly <= maxStdoutBytes
+// by compacting and trimming bulky excerpts/lists instead of emitting a truncated
+// RunSummary telling the caller to run `rail inspect`.
+func marshalBoundedInspectJSON(payload map[string]any, redactor *redact.Redactor) ([]byte, error) {
+	if redactor == nil {
+		redactor = redact.NewFromEnv()
+	}
+	tryMarshal := func(multiline bool) ([]byte, bool, error) {
+		var (
+			raw []byte
+			err error
+		)
+		if multiline {
+			raw, err = jsonv2.Marshal(payload, jsontext.Multiline(true), jsontext.WithIndent("  "))
+		} else {
+			raw, err = jsonv2.Marshal(payload)
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		raw = redactor.RedactBytes(raw)
+		if len(raw)+1 <= maxStdoutBytes {
+			return append(raw, '\n'), true, nil
+		}
+		return nil, false, nil
+	}
+	if out, ok, err := tryMarshal(true); err != nil || ok {
+		return out, err
+	}
+	if out, ok, err := tryMarshal(false); err != nil || ok {
+		return out, err
+	}
+	payload["truncated"] = true
+	for _, limit := range []int{3000, 1500, 500, 0} {
+		if d, ok := payload["diff_excerpt"].(string); ok {
+			payload["diff_excerpt"] = clampBytes(d, limit)
+		}
+		if r, ok := payload["report_excerpt"].(string); ok {
+			payload["report_excerpt"] = clampBytes(r, min(limit, 1000))
+		}
+		if p, ok := payload["pause_summary"].(string); ok && limit <= 500 {
+			payload["pause_summary"] = clampBytes(p, max(limit, 200))
+		}
+		if out, ok, err := tryMarshal(false); err != nil || ok {
+			return out, err
+		}
+	}
+	if atts, ok := payload["attempts"].([]inspectAttemptItem); ok {
+		for n := min(len(atts), 10); n >= 0; n /= 2 {
+			if n == 0 {
+				delete(payload, "attempts")
+			} else {
+				payload["attempts"] = atts[len(atts)-n:]
+			}
+			if out, ok, err := tryMarshal(false); err != nil || ok {
+				return out, err
+			}
+			if n == 0 {
+				break
+			}
+		}
+	}
+	if steps, ok := payload["steps"].([]inspectStepItem); ok {
+		for n := min(len(steps), 10); n >= 0; n /= 2 {
+			if n == 0 {
+				delete(payload, "steps")
+			} else {
+				payload["steps"] = steps[:n]
+			}
+			if out, ok, err := tryMarshal(false); err != nil || ok {
+				return out, err
+			}
+			if n == 0 {
+				break
+			}
+		}
+	}
+	if runs, ok := payload["runs"].([]inspectRunListItem); ok {
+		for n := len(runs) / 2; n >= 0; n /= 2 {
+			payload["runs"] = runs[:n]
+			if out, ok, err := tryMarshal(false); err != nil || ok {
+				return out, err
+			}
+			if n == 0 {
+				break
+			}
+		}
+	}
+	delete(payload, "diff_excerpt")
+	delete(payload, "report_excerpt")
+	delete(payload, "pause_summary")
+	if out, ok, err := tryMarshal(false); err != nil || ok {
+		return out, err
+	}
+	minimal, err := jsonv2.Marshal(RunSummary{
+		Status:   "truncated",
+		ExitCode: ExitOK,
+		Message:  "inspect output exceeded 12KB stdout ceiling; narrow with --page-size or --step/--attempt",
+	})
+	if err != nil {
+		return nil, err
+	}
+	return append(redactor.RedactBytes(minimal), '\n'), nil
 }
 
 func shortSHA(sha string) string {

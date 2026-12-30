@@ -289,6 +289,7 @@ func parseSSEStream(r io.Reader, promptEstimate int, onDelta func(StreamDelta)) 
 		estComp := estimateTokenCount(completionTextLen)
 		usage = Usage{
 			PromptTokens:     promptEstimate,
+			CachedTokens:     timingsCacheN,
 			CompletionTokens: estComp,
 			ReasoningTokens:  min(EstimateTokens(reasoningBuf.String()), estComp),
 			Source:           UsageSourceEstimated,

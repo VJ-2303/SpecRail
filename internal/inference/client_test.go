@@ -856,3 +856,17 @@ func TestStreamChat_PreFirstDeltaRetryPolicies(t *testing.T) {
 		t.Fatalf("expected prompt ctx cancellation during Retry-After: err=%v attempts=%d elapsed=%v", err, attempts, time.Since(start))
 	}
 }
+
+func TestParseSSEStream_TimingsCacheNWithoutUsage(t *testing.T) {
+	stream := strings.Join([]string{
+		`data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],"timings":{"cache_n":42}}`,
+		`data: [DONE]`,
+	}, "\n\n")
+	resp, err := parseSSEStream(strings.NewReader(stream), 100, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Usage.CachedTokens != 42 || resp.Usage.Source != UsageSourceEstimated {
+		t.Fatalf("expected CachedTokens=42 with estimated source, got %+v", resp.Usage)
+	}
+}
