@@ -307,6 +307,9 @@ func (tr *ToolRouter) toolRead(raw string) ToolOutput {
 	if err != nil {
 		return ToolOutput{Content: "error: read failed: " + err.Error()}
 	}
+	if strings.IndexByte(res.Content, 0) >= 0 {
+		return ToolOutput{Content: fmt.Sprintf("error: %s appears to be a binary file (contains NUL bytes)", clean)}
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s | lines %d-%d/%d | eol=%s | eof_newline=%t",
 		clean, res.StartLine, res.EndLine, res.TotalLines, res.LineEnding, res.EOFNewline)
@@ -380,6 +383,9 @@ func (tr *ToolRouter) toolEdit(raw string) ToolOutput {
 		origBytes, err := tr.WorktreeRoot.ReadFile(clean, 8<<20)
 		if err != nil {
 			return ToolOutput{Content: "error: read target failed: " + err.Error()}
+		}
+		if bytes.IndexByte(origBytes, 0) >= 0 {
+			return ToolOutput{Content: fmt.Sprintf("error: %s appears to be a binary file (contains NUL bytes); cannot edit in text mode", clean)}
 		}
 		fi, err := tr.WorktreeRoot.StatFile(clean)
 		if err != nil {

@@ -10,9 +10,11 @@ import (
 	"strings"
 	"testing"
 
+	"rail/internal/inference"
 	"rail/internal/plan"
 	"rail/internal/redact"
 	"rail/internal/store"
+	"rail/internal/verifier"
 	"rail/internal/worker"
 )
 
@@ -607,6 +609,33 @@ func TestMarshalBoundedJSONTrimsNewEscalationLists(t *testing.T) {
 	if decoded.PauseReason != "max_attempts_exhausted" || len(decoded.Interfaces) != 2 || len(decoded.WritableGlobs) != 4 || len(decoded.ProtectedGlobs) != 4 || len(decoded.OraclePaths) != 4 {
 		t.Fatalf("expected trimmed escalation packet instead of truncated summary, got pause=%q if=%d w=%d p=%d o=%d raw=%s",
 			decoded.PauseReason, len(decoded.Interfaces), len(decoded.WritableGlobs), len(decoded.ProtectedGlobs), len(decoded.OraclePaths), string(raw))
+	}
+}
+
+func TestBuildEscalationPacketLedgerSingleLineAndNewest(t *testing.T) {
+	red := redact.NewFromEnv()
+	step := plan.Step{ID: "s1", Objective: "o", WritableGlobs: []string{"a.go"}, VerifyCmd: []string{"true"}}
+	attempts := make([]worker.AttemptRecord, 0, 12)
+	for i := 1; i <= 12; i++ {
+		attempts = append(attempts, worker.AttemptRecord{
+			AttemptNum: i,
+			Effort:     inference.EffortXHigh,
+			Outcome:    verifier.OutcomeFailed,
+			Hypothesis: "line1\nline2 " + strings.Repeat("h", 160),
+			ErrorHash:  "0123456789abcdef",
+		})
+	}
+	pkt := buildEscalationPacket("run_1", 1, 0, step, 12, "xhigh", "max_attempts_exhausted", "", "", nil, nil, "", "", attempts, nil, red)
+	if len(pkt.AttemptLedger) == 0 {
+		t.Fatal("expected non-empty AttemptLedger")
+	}
+	if !strings.HasPrefix(pkt.AttemptLedger[len(pkt.AttemptLedger)-1], "#12 ") {
+		t.Fatalf("expected newest attempt #12 retained, got %+v", pkt.AttemptLedger)
+	}
+	for _, entry := range pkt.AttemptLedger {
+		if strings.Contains(entry, "\n") {
+			t.Fatalf("attempt ledger entry must be single-line: %q", entry)
+		}
 	}
 }
 

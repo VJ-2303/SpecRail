@@ -1180,3 +1180,40 @@ func TestLoop_RedactCallbackScrubsBriefDiffs(t *testing.T) {
 		t.Fatalf("Attempt 2 brief did not redact live currentDiff:\n%s", att2)
 	}
 }
+
+func TestToolRouter_RejectsBinaryReadAndEdit(t *testing.T) {
+	dir, sha, root := setupWorkerRepo(t, map[string]string{
+		"asset.bin": "PNG\x00\x01\x02data\n",
+	})
+	step := plan.Step{ID: "s1", Objective: "o", WritableGlobs: []string{"asset.bin"}, VerifyCmd: []string{"true"}}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	v, _ := verifier.New(verifier.Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			return sandbox.ExecResult{ExitCode: 0}, nil
+		}},
+	})
+	router := &ToolRouter{WorktreeRoot: root, Policy: pe, Verifier: v}
+
+	ro := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "r-bin", Type: "function", Function: inference.ToolCallFunction{
+			Name: "read", Arguments: `{"path":"asset.bin","start_line":null,"end_line":null}`,
+		},
+	})
+	if ro.OK || !strings.Contains(ro.Content, "binary file") {
+		t.Fatalf("expected binary read refusal, got %+v", ro)
+	}
+
+	eo := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "e-bin", Type: "function", Function: inference.ToolCallFunction{
+			Name: "edit", Arguments: `{"path":"asset.bin","mode":"replace","edits":[{"old_text":"PNG","new_text":"JPG"}],"content":null}`,
+		},
+	})
+	if eo.EditOK || !strings.Contains(eo.Content, "binary file") {
+		t.Fatalf("expected binary edit refusal, got %+v", eo)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "asset.bin")); string(got) != "PNG\x00\x01\x02data\n" {
+		t.Fatalf("binary file was mutated: %q", string(got))
+	}
+}

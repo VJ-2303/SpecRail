@@ -5,6 +5,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -125,21 +126,24 @@ func buildEscalationPacket(
 		}
 	}
 
-	ledger := make([]string, 0, len(attempts))
+	var revLedger []string
 	ledgerBudget := 1100
-	for _, a := range attempts {
+	for i := len(attempts) - 1; i >= 0; i-- {
+		a := attempts[i]
 		eh := a.ErrorHash
 		if len(eh) > 12 {
 			eh = eh[:12]
 		}
-		hyp := clampBytes(redactor.RedactString(strings.ReplaceAll(stripThinkTags(a.Hypothesis), "\n", " ")), 120)
+		hyp := truncateSingleLine(redactor.RedactString(stripThinkTags(a.Hypothesis)), 120)
 		line := fmt.Sprintf("#%d (%s) -> %s | hyp=%s | err=%s", a.AttemptNum, a.Effort, a.Outcome, hyp, eh)
 		if len(line) > ledgerBudget {
 			break
 		}
-		ledger = append(ledger, line)
+		revLedger = append(revLedger, line)
 		ledgerBudget -= len(line)
 	}
+	slices.Reverse(revLedger)
+	ledger := revLedger
 
 	var safeBlocked *worker.BlockedSignal
 	if blocked != nil {
@@ -325,6 +329,18 @@ func clampBytes(s string, maxBytes int) string {
 		return truncateUTF8(s, maxBytes)
 	}
 	return truncateUTF8(s, maxBytes-len(marker)) + marker
+}
+
+func truncateSingleLine(s string, maxBytes int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	const ellipsis = "..."
+	if maxBytes <= len(ellipsis) {
+		return truncateUTF8(s, maxBytes)
+	}
+	return truncateUTF8(s, maxBytes-len(ellipsis)) + ellipsis
 }
 
 func truncateUTF8(s string, maxBytes int) string {

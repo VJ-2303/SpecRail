@@ -922,6 +922,7 @@ func (c *coordinator) executeLoop(
 
 		priorAttemptNum := startingFailed
 		priorIdleResets := 0
+		var priorRecords []worker.AttemptRecord
 		initialErrorTail := ""
 		if preLabel == "red" && preRes != nil {
 			initialErrorTail = c.redactor.RedactString(preRes.ErrorTail)
@@ -936,11 +937,25 @@ func (c *coordinator) executeLoop(
 				if a.Outcome == store.OutcomeReset {
 					priorIdleResets++
 				}
-				if a.Outcome == store.OutcomeFailed && a.ReportPath != nil && *a.ReportPath != "" {
-					if et := c.readCachedErrorTail(*a.ReportPath); et != "" {
-						initialErrorTail = et
-					}
+				var hyp, et string
+				if a.ReportPath != nil && *a.ReportPath != "" {
+					hyp, et = c.readAttemptReport(*a.ReportPath)
 				}
+				if a.Outcome == store.OutcomeFailed && et != "" {
+					initialErrorTail = et
+				}
+				var eh string
+				if a.ErrorHash != nil {
+					eh = *a.ErrorHash
+				}
+				priorRecords = append(priorRecords, worker.AttemptRecord{
+					AttemptNum: a.AttemptNum,
+					Effort:     inference.ReasoningEffort(a.ReasoningEffort),
+					Outcome:    verifier.Outcome(a.Outcome),
+					Hypothesis: hyp,
+					ErrorHash:  eh,
+					ErrorTail:  et,
+				})
 			}
 		}
 
@@ -1164,10 +1179,13 @@ func (c *coordinator) executeLoop(
 				c.warnArtifact("escalation diffstat", dserr)
 			}
 
+			allAttempts := make([]worker.AttemptRecord, 0, len(priorRecords)+len(res.Attempts))
+			allAttempts = append(allAttempts, priorRecords...)
+			allAttempts = append(allAttempts, res.Attempts...)
 			pkt := buildEscalationPacket(
 				runRow.RunID, runRow.CurrentRevision, idx, step, attemptNum, pktEffort,
 				reason, diffStat, diffText, cmdArgv, cmdExit, errHash, errTail,
-				res.Attempts, res.Blocked, c.redactor,
+				allAttempts, res.Blocked, c.redactor,
 			)
 			summary := c.redactor.RedactString(errTail)
 			code := ExitPaused
@@ -1329,22 +1347,30 @@ func filterRelevantFiles(allFiles []string, pe *plan.PolicyEngine, ctxItems []pl
 }
 
 func (c *coordinator) readCachedErrorTail(reportPath string) string {
+	_, et := c.readAttemptReport(reportPath)
+	return et
+}
+
+func (c *coordinator) readAttemptReport(reportPath string) (hypothesis, errorTail string) {
 	f, err := os.Open(reportPath)
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	defer func() { _ = f.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(f, 1<<20))
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	var report struct {
-		ErrorTail string `json:"error_tail"`
+		Hypothesis string `json:"hypothesis"`
+		ErrorTail  string `json:"error_tail"`
 	}
 	if err := jsonv2.Unmarshal(raw, &report); err != nil {
-		return ""
+		return "", ""
 	}
-	return verifier.TruncateHeadTailUTF8(c.redactor.RedactString(report.ErrorTail), verifier.DefaultErrorTailBytes)
+	hyp := c.redactor.RedactString(report.Hypothesis)
+	et := verifier.TruncateHeadTailUTF8(c.redactor.RedactString(report.ErrorTail), verifier.DefaultErrorTailBytes)
+	return hyp, et
 }
 
 func newID(prefix string) string {
