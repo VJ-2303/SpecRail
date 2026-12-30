@@ -114,9 +114,22 @@ func formatMaskedLabel(name, rawArgs, content string) string {
 
 	case "search":
 		var args searchArgs
-		if err := jsonv2.Unmarshal([]byte(rawArgs), &args); err == nil && args.Query != "" {
-			q := verifier.TruncateUTF8Prefix(args.Query, 60, "...")
-			return fmt.Sprintf("search %q", q)
+		if err := jsonv2.Unmarshal([]byte(rawArgs), &args); err == nil {
+			if args.FilesOnly {
+				var parts []string
+				parts = append(parts, "search files")
+				if args.Glob != nil && *args.Glob != "" {
+					parts = append(parts, fmt.Sprintf("glob=%q", verifier.TruncateUTF8Prefix(*args.Glob, 60, "...")))
+				}
+				if args.Query != "" {
+					parts = append(parts, fmt.Sprintf("%q", verifier.TruncateUTF8Prefix(args.Query, 60, "...")))
+				}
+				return strings.Join(parts, " ")
+			}
+			if args.Query != "" {
+				q := verifier.TruncateUTF8Prefix(args.Query, 60, "...")
+				return fmt.Sprintf("search %q", q)
+			}
 		}
 		return "search"
 

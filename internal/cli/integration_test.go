@@ -22,6 +22,15 @@ import (
 	"rail/internal/store"
 )
 
+// Support Landlock self-reexec when integration tests run nested inside bwrap
+// (where --disable-userns forces fallback from bwrap to Landlock).
+func TestMain(m *testing.M) {
+	if handled, code := sandbox.MaybeRunLandlockChild(); handled {
+		os.Exit(code)
+	}
+	os.Exit(m.Run())
+}
+
 type sseScriptTurn struct {
 	content   string
 	reasoning string

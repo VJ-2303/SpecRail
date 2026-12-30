@@ -25,16 +25,17 @@ import (
 )
 
 const (
-	defaultReadMaxLines   = 400
-	defaultReadMaxBytes   = 24 * 1024
-	defaultSearchResults  = 50
-	maxSearchResults      = 200
-	maxDiffOutputBytes    = 24 * 1024
-	maxToolResultBytes    = 28 * 1024
-	maxVerifyStdoutInTool = 10 * 1024
-	maxVerifyTimeoutSec   = 300
-	maxSearchStdoutBytes  = 4 * 1024 * 1024
-	maxEditReceiptBytes   = 1536
+	defaultReadMaxLines    = 600
+	defaultReadMaxBytes    = 36 * 1024
+	defaultSearchResults   = 50
+	maxSearchResults       = 200
+	maxMultilineMatchBytes = 2000
+	maxDiffOutputBytes     = 36 * 1024
+	maxToolResultBytes     = 48 * 1024
+	maxVerifyStdoutInTool  = 16 * 1024
+	maxVerifyTimeoutSec    = 600
+	maxSearchStdoutBytes   = 4 * 1024 * 1024
+	maxEditReceiptBytes    = 1536
 )
 
 // Match toolRead's "%4d| " format strictly (space prefix, pipe+space or EOL).
@@ -85,13 +86,13 @@ func ToolDefs() []inference.ToolDef {
 			Type: "function",
 			Function: inference.FunctionDef{
 				Name:        "edit",
-				Description: "Atomically replace exact unique substrings or create a new file inside writable_globs.",
+				Description: "Atomically replace exact unique substrings, create a new file, or delete a regular file inside writable_globs.",
 				Parameters: jsontext.Value(`{
   "type": "object",
   "additionalProperties": false,
   "properties": {
     "path": { "type": "string" },
-    "mode": { "type": "string", "enum": ["replace", "create"] },
+    "mode": { "type": "string", "enum": ["replace", "create", "delete"] },
     "edits": {
       "type": "array",
       "items": {
@@ -114,7 +115,7 @@ func ToolDefs() []inference.ToolDef {
 			Type: "function",
 			Function: inference.FunctionDef{
 				Name:        "read",
-				Description: "Read a line-numbered slice of a file (max 400 lines / 24 KB).",
+				Description: "Read a line-numbered slice of a file (max 600 lines / 36 KB).",
 				Parameters: jsontext.Value(`{
   "type": "object",
   "additionalProperties": false,
@@ -131,7 +132,7 @@ func ToolDefs() []inference.ToolDef {
 			Type: "function",
 			Function: inference.FunctionDef{
 				Name:        "search",
-				Description: "Search repository files with ripgrep JSON output.",
+				Description: "Search repository files with ripgrep. Set files_only=true to list matching file paths (empty query lists files matching glob); multiline regexes with \\n auto-enable --multiline.",
 				Parameters: jsontext.Value(`{
   "type": "object",
   "additionalProperties": false,
@@ -140,9 +141,10 @@ func ToolDefs() []inference.ToolDef {
     "glob": { "type": ["string", "null"] },
     "fixed_strings": { "type": "boolean" },
     "case_sensitive": { "type": "boolean" },
+    "files_only": { "type": "boolean" },
     "max_results": { "type": ["integer", "null"] }
   },
-  "required": ["query", "glob", "fixed_strings", "case_sensitive", "max_results"]
+  "required": ["query", "glob", "fixed_strings", "case_sensitive", "files_only", "max_results"]
 }`),
 			},
 		},
@@ -150,7 +152,7 @@ func ToolDefs() []inference.ToolDef {
 			Type: "function",
 			Function: inference.FunctionDef{
 				Name:        "verify",
-				Description: `Run the step verification gate in the isolated Linux sandbox. command_id: null or "verify" runs verify_cmd and regression_cmd; "verify_only" runs verify_cmd only; "regression" runs regression_cmd only.`,
+				Description: `Run the step verification gate in the isolated Linux sandbox. command_id: null or "verify" runs verify_cmd and regression_cmd; "verify_only" runs verify_cmd only; "regression" runs regression_cmd only. timeout_sec: default 120, max 600 (also bounded by step budget).`,
 				Parameters: jsontext.Value(`{
   "type": "object",
   "additionalProperties": false,
@@ -304,7 +306,11 @@ func (tr *ToolRouter) toolRead(raw string) ToolOutput {
 	}
 	res, err := tr.WorktreeRoot.ReadLines(clean, start, end, defaultReadMaxLines, defaultReadMaxBytes)
 	if err != nil {
-		return ToolOutput{Content: "error: read failed: " + err.Error()}
+		msg := "error: read failed: " + err.Error()
+		if errors.Is(err, workspace.ErrNotFound) {
+			msg += " (use search with files_only=true and a glob to locate the path)"
+		}
+		return ToolOutput{Content: msg}
 	}
 	if strings.IndexByte(res.Content, 0) >= 0 {
 		return ToolOutput{Content: fmt.Sprintf("error: %s appears to be a binary file (contains NUL bytes)", clean)}
@@ -562,8 +568,27 @@ func (tr *ToolRouter) toolEdit(raw string) ToolOutput {
 		msg = verifier.TruncateUTF8Prefix(msg, maxEditReceiptBytes, "\n... [receipt truncated]")
 		return ToolOutput{Content: msg, OK: true, EditOK: true}
 
+	case "delete":
+		if args.Content != nil && *args.Content != "" {
+			return ToolOutput{Content: "error: mode=delete requires null or empty content"}
+		}
+		if len(args.Edits) > 0 {
+			return ToolOutput{Content: "error: mode=delete must pass empty edits array"}
+		}
+		if err := tr.WorktreeRoot.RemoveFile(clean); err != nil {
+			if errors.Is(err, workspace.ErrNotFound) {
+				return ToolOutput{Content: fmt.Sprintf("error: file %s not found", clean)}
+			}
+			return ToolOutput{Content: "error: delete failed: " + err.Error()}
+		}
+		return ToolOutput{
+			Content: fmt.Sprintf("deleted %s", clean),
+			OK:      true,
+			EditOK:  true,
+		}
+
 	default:
-		return ToolOutput{Content: fmt.Sprintf("error: invalid edit mode %q (expected replace or create)", args.Mode)}
+		return ToolOutput{Content: fmt.Sprintf("error: invalid edit mode %q (expected replace, create, or delete)", args.Mode)}
 	}
 }
 
@@ -572,6 +597,7 @@ type searchArgs struct {
 	Glob          *string `json:"glob"`
 	FixedStrings  bool    `json:"fixed_strings"`
 	CaseSensitive bool    `json:"case_sensitive"`
+	FilesOnly     bool    `json:"files_only"`
 	MaxResults    *int    `json:"max_results"`
 }
 
@@ -589,24 +615,51 @@ type rgEnvelope struct {
 	} `json:"data"`
 }
 
+func needsMultilineRegex(query string) bool {
+	for i := 0; i < len(query); i++ {
+		switch query[i] {
+		case '\n', '\r':
+			return true
+		case '\\':
+			if i+1 < len(query) {
+				if query[i+1] == 'n' || query[i+1] == 'r' {
+					return true
+				}
+				i++
+			}
+		}
+	}
+	return false
+}
+
 func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 	var args searchArgs
 	if err := jsonv2.Unmarshal([]byte(raw), &args, jsonv2.RejectUnknownMembers(true)); err != nil {
 		return ToolOutput{Content: "error: invalid search arguments: " + err.Error()}
 	}
-	if args.Query == "" {
-		return ToolOutput{Content: "error: search query must not be empty"}
+	if args.Query == "" && !args.FilesOnly {
+		return ToolOutput{Content: "error: search query must not be empty (or set files_only=true to list files)"}
 	}
 	limit := defaultSearchResults
 	if args.MaxResults != nil {
 		limit = min(max(*args.MaxResults, 1), maxSearchResults)
 	}
 
-	rgArgs := []string{
-		"--json",
-		"--no-config",
-		"--max-count=10",
-		"--max-columns=240",
+	var rgArgs []string
+	multiline := !args.FixedStrings && args.Query != "" && needsMultilineRegex(args.Query)
+	if args.FilesOnly {
+		if args.Query == "" {
+			rgArgs = []string{"--files", "--null", "--no-config"}
+		} else {
+			rgArgs = []string{"--files-with-matches", "--null", "--no-config"}
+		}
+	} else {
+		rgArgs = []string{
+			"--json",
+			"--no-config",
+			"--max-count=10",
+			"--max-columns=240",
+		}
 	}
 	// Place caller glob BEFORE mandatory '!' exclusions so ripgrep exclusions always win.
 	if args.Glob != nil && *args.Glob != "" {
@@ -623,15 +676,22 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 		"--glob", "!*.pem",
 		"--glob", "!*.key",
 	)
-	if args.FixedStrings {
-		rgArgs = append(rgArgs, "--fixed-strings")
-	}
-	if args.CaseSensitive {
-		rgArgs = append(rgArgs, "--case-sensitive")
+	if args.Query != "" {
+		if args.FixedStrings {
+			rgArgs = append(rgArgs, "--fixed-strings")
+		}
+		if multiline {
+			rgArgs = append(rgArgs, "--multiline")
+		}
+		if args.CaseSensitive {
+			rgArgs = append(rgArgs, "--case-sensitive")
+		} else {
+			rgArgs = append(rgArgs, "--ignore-case")
+		}
+		rgArgs = append(rgArgs, "--", args.Query, ".")
 	} else {
-		rgArgs = append(rgArgs, "--ignore-case")
+		rgArgs = append(rgArgs, ".")
 	}
-	rgArgs = append(rgArgs, "--", args.Query, ".")
 
 	if err := ctx.Err(); err != nil {
 		return ToolOutput{Content: "error: search canceled: " + err.Error()}
@@ -658,43 +718,84 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 	truncated := false
 	var readErr error
 	br := bufio.NewReaderSize(stdoutPipe, 32*1024)
-	for {
-		line, rerr := br.ReadBytes('\n')
-		bytesRead += len(line)
-		if len(bytes.TrimSpace(line)) > 0 {
-			var env rgEnvelope
-			if err := jsonv2.Unmarshal(line, &env); err == nil && env.Type == "match" {
-				// Skip non-UTF8 matches emitted under lines.bytes cleanly.
-				if env.Data.Lines.Bytes == "" && env.Data.Path.Text != "" {
-					p := path.Clean(strings.TrimPrefix(env.Data.Path.Text, "./"))
-					if !tr.ExcludePaths[p] && !isSecretFilename(p) && !workspace.IsGitInternalPath(p) {
-						if count >= limit {
-							fmt.Fprintf(&out, "... [capped at %d matches]\n", limit)
-							truncated = true
-							cancelSearch()
-							break
+	if args.FilesOnly {
+		for {
+			rec, rerr := br.ReadBytes(0)
+			bytesRead += len(rec)
+			rawPath := string(bytes.TrimSuffix(rec, []byte{0}))
+			if rawPath != "" {
+				p := path.Clean(strings.TrimPrefix(rawPath, "./"))
+				if !tr.ExcludePaths[p] && !isSecretFilename(p) && !workspace.IsGitInternalPath(p) {
+					if count >= limit {
+						fmt.Fprintf(&out, "... [capped at %d files]\n", limit)
+						truncated = true
+						cancelSearch()
+						break
+					}
+					out.WriteString(p)
+					out.WriteByte('\n')
+					count++
+				}
+			}
+			if bytesRead >= maxSearchStdoutBytes {
+				fmt.Fprintf(&out, "... [search output capped]\n")
+				truncated = true
+				cancelSearch()
+				break
+			}
+			if rerr != nil {
+				if !errors.Is(rerr, io.EOF) {
+					readErr = rerr
+				}
+				break
+			}
+		}
+	} else {
+		for {
+			line, rerr := br.ReadBytes('\n')
+			bytesRead += len(line)
+			if len(bytes.TrimSpace(line)) > 0 {
+				var env rgEnvelope
+				if err := jsonv2.Unmarshal(line, &env); err == nil && env.Type == "match" {
+					// Skip non-UTF8 matches emitted under lines.bytes cleanly.
+					if env.Data.Lines.Bytes == "" && env.Data.Path.Text != "" {
+						p := path.Clean(strings.TrimPrefix(env.Data.Path.Text, "./"))
+						if !tr.ExcludePaths[p] && !isSecretFilename(p) && !workspace.IsGitInternalPath(p) {
+							if count >= limit {
+								fmt.Fprintf(&out, "... [capped at %d matches]\n", limit)
+								truncated = true
+								cancelSearch()
+								break
+							}
+							text := strings.TrimRight(env.Data.Lines.Text, "\r\n")
+							if multiline {
+								text = verifier.TruncateUTF8Prefix(text, maxMultilineMatchBytes, "...")
+							}
+							fmt.Fprintf(&out, "%s:%d: %s\n", p, env.Data.LineNumber, text)
+							count++
 						}
-						text := strings.TrimRight(env.Data.Lines.Text, "\r\n")
-						fmt.Fprintf(&out, "%s:%d: %s\n", p, env.Data.LineNumber, text)
-						count++
 					}
 				}
 			}
-		}
-		if bytesRead >= maxSearchStdoutBytes {
-			fmt.Fprintf(&out, "... [search output capped]\n")
-			truncated = true
-			cancelSearch()
-			break
-		}
-		if rerr != nil {
-			if !errors.Is(rerr, io.EOF) {
-				readErr = rerr
+			if bytesRead >= maxSearchStdoutBytes {
+				fmt.Fprintf(&out, "... [search output capped]\n")
+				truncated = true
+				cancelSearch()
+				break
 			}
-			break
+			if rerr != nil {
+				if !errors.Is(rerr, io.EOF) {
+					readErr = rerr
+				}
+				break
+			}
 		}
 	}
 	waitErr := cmd.Wait()
+	zeroMsg := "(0 matches)"
+	if args.FilesOnly {
+		zeroMsg = "(0 files)"
+	}
 	if !truncated {
 		if err := ctx.Err(); err != nil {
 			return ToolOutput{Content: "error: search canceled: " + err.Error()}
@@ -702,7 +803,7 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 		if waitErr != nil {
 			var exitErr *exec.ExitError
 			if errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 1 {
-				return ToolOutput{Content: "(0 matches)", OK: true}
+				return ToolOutput{Content: zeroMsg, OK: true}
 			}
 			if errMsg := strings.TrimSpace(stderr.String()); errMsg != "" {
 				return ToolOutput{Content: "error: search failed: " + errMsg}
@@ -714,7 +815,7 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 		}
 	}
 	if count == 0 && !truncated {
-		return ToolOutput{Content: "(0 matches)", OK: true}
+		return ToolOutput{Content: zeroMsg, OK: true}
 	}
 	return ToolOutput{Content: out.String(), OK: true}
 }

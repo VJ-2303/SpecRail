@@ -15,10 +15,10 @@ import (
 
 const (
 	maxProseNudges   = 2
-	defaultMaxTurns  = 40
-	defaultKeepTools = 3
-	exploreNudgeTurn = 8
-	maxExploreTurns  = 12
+	defaultMaxTurns  = 64
+	defaultKeepTools = 6
+	exploreNudgeTurn = 12
+	maxExploreTurns  = 24
 )
 
 // Client is the minimal inference contract required by the worker loop.
@@ -339,7 +339,11 @@ func (l *Loop) runAttempt(
 			return rec
 		}
 
-		masked, _ := MaskOldObservations(*msgs, l.tools, softBudget, defaultKeepTools)
+		masked, nMasked := MaskOldObservations(*msgs, l.tools, softBudget, defaultKeepTools)
+		if nMasked > 0 {
+			// Allow legitimately re-reading tool outputs that masking evicted.
+			clear(seenReadCalls)
+		}
 		*msgs = masked
 
 		resp, err := l.cfg.Client.StreamChat(ctx, inference.ChatRequest{
@@ -566,7 +570,7 @@ func (l *Loop) runAttempt(
 			if exploreTurns == exploreNudgeTurn {
 				*msgs = append(*msgs, inference.Message{
 					Role:    "user",
-					Content: fmt.Sprintf("You have spent %d turns exploring without editing or verifying. Outline your plan and issue your first edit tool call, or call blocked if the step cannot be completed.", exploreTurns),
+					Content: fmt.Sprintf("You have spent %d turns exploring without editing or verifying. If you have enough context, batch your planned edits now; if missing dependencies or scope conflicts prevent progress, call blocked.", exploreTurns),
 				})
 			} else if exploreTurns >= maxExploreTurns {
 				rec.Outcome = verifier.OutcomeReset

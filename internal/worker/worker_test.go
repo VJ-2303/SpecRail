@@ -441,7 +441,7 @@ func TestTruncateUTF8PrefixAndRalphBrief(t *testing.T) {
 		plan.Step{ID: "s1", Objective: "o", VerifyCmd: []string{"go", "test"}},
 		nil, nil, "src.go | 1 +\n", "diff --git a/src.go b/src.go\n+ok\n", "abcdef0123456789", input, nil,
 	)
-	if !utf8.ValidString(brief) || !strings.Contains(brief, "Deduplicated Error Tail") || !strings.Contains(brief, "Current Diff (<= 2.5 KB)") {
+	if !utf8.ValidString(brief) || !strings.Contains(brief, "Deduplicated Error Tail") || !strings.Contains(brief, "Current Diff (<= 8 KB)") {
 		t.Fatalf("invalid Ralph brief: %q", brief)
 	}
 }
@@ -838,10 +838,10 @@ func TestLoop_InitialErrorAttempt2DiffTruncatedCallsAndDupEdit(t *testing.T) {
 	if client.calls[4].ReasoningEffort != inference.EffortXHigh {
 		t.Fatalf("Attempt 2 effort=%s, want xhigh", client.calls[4].ReasoningEffort)
 	}
-	if !strings.Contains(att2Brief, "### Current Diff (<= 2.5 KB)") || !strings.Contains(att2Brief, "+var X = 9") {
+	if !strings.Contains(att2Brief, "### Current Diff (<= 8 KB)") || !strings.Contains(att2Brief, "+var X = 9") {
 		t.Fatalf("Attempt 2 missing compact diff:\n%s", att2Brief)
 	}
-	_, diffSection, _ := strings.Cut(att2Brief, "### Current Diff (<= 2.5 KB)")
+	_, diffSection, _ := strings.Cut(att2Brief, "### Current Diff (<= 8 KB)")
 	diffSection, _, _ = strings.Cut(diffSection, "### Deduplicated Error Tail")
 	if strings.Contains(diffSection, "LEAKED_SECRET") || strings.Contains(diffSection, "secret.txt") {
 		t.Fatalf("Attempt 2 leaked excluded file in Current Diff:\n%s", diffSection)
@@ -943,8 +943,8 @@ func TestLoop_ResumeSeedsInitialErrorTailAndInitialDiff(t *testing.T) {
 		t.Fatalf("expected Attempt 3 error tail to update to live_verify_err:\n%s", att3Brief)
 	}
 
-	// diffStat is clamped at 1024 bytes.
-	longStat := strings.Repeat("a/file.go | 10 ++++++++++\n", 80)
+	// diffStat is clamped at 2048 bytes.
+	longStat := strings.Repeat("a/file.go | 10 ++++++++++\n", 120)
 	resetBrief := BuildRalphResetBrief(step, nil, nil, longStat, "", "", "", nil)
 	if !strings.Contains(resetBrief, "... [diff stat truncated]") {
 		t.Fatalf("expected diffStat truncation marker in reset brief:\n%s", resetBrief)
@@ -1202,5 +1202,234 @@ func TestLoop_ProductiveExplorationDoesNotTripIdleGuard(t *testing.T) {
 	dupRes := dupLoop.RunStep(context.Background())
 	if dupRes.Outcome != verifier.OutcomeFailed || dupRes.PauseReason != "idle_loop" {
 		t.Fatalf("expected idle_loop on repeated identical reads, got outcome=%s reason=%s", dupRes.Outcome, dupRes.PauseReason)
+	}
+}
+
+func TestToolRouter_SearchFilesOnlyMultilineAndReadHint(t *testing.T) {
+	if !needsMultilineRegex(`=\s*\n`) || !needsMultilineRegex("a\nb") || !needsMultilineRegex(`a\\\nb`) {
+		t.Fatal("expected needsMultilineRegex=true for real/escaped newlines")
+	}
+	if needsMultilineRegex(`a\\nb`) || needsMultilineRegex(`plain`) {
+		t.Fatal("expected needsMultilineRegex=false for literal backslash-n or plain query")
+	}
+
+	dir, sha, root := setupWorkerRepo(t, map[string]string{
+		"src/keep.go":     "package src\nvar A = \"one\"\nvar B = \"two\"\n",
+		"src/sub/deep.go": "package sub\nfunc F() {\n\treturn\n}\n",
+		"src/.env.local":  "TOKEN=1\n",
+		"src/id.pem":      "PEM\n",
+		".env":            "TOP=1\n",
+		"src/excluded.go": "package src\n// excluded\n",
+	})
+	_ = dir
+	step := plan.Step{ID: "s1", Objective: "o", WritableGlobs: []string{"src/**"}, VerifyCmd: []string{"true"}}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	v, _ := verifier.New(verifier.Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			return sandbox.ExecResult{ExitCode: 0}, nil
+		}},
+	})
+	router := &ToolRouter{
+		WorktreeRoot: root,
+		Policy:       pe,
+		Verifier:     v,
+		ExcludePaths: map[string]bool{"src/excluded.go": true},
+	}
+
+	// Empty query with files_only=true lists paths while skipping secrets and ExcludePaths.
+	listOut := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "f1", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "search",
+			Arguments: `{"query":"","glob":"src/**","fixed_strings":false,"case_sensitive":false,"files_only":true,"max_results":10}`,
+		},
+	})
+	if !listOut.OK || !strings.Contains(listOut.Content, "src/keep.go") || !strings.Contains(listOut.Content, "src/sub/deep.go") {
+		t.Fatalf("expected files_only listing to include go files, got %+v", listOut)
+	}
+	for _, banned := range []string{"id.pem", ".env", "excluded.go"} {
+		if strings.Contains(listOut.Content, banned) {
+			t.Fatalf("files_only listing leaked %s: %q", banned, listOut.Content)
+		}
+	}
+
+	// Non-empty query with files_only=true uses --files-with-matches (including multiline regex).
+	fwmOut := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "f2", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "search",
+			Arguments: `{"query":"one\"\nvar B","glob":"src/**","fixed_strings":false,"case_sensitive":true,"files_only":true,"max_results":10}`,
+		},
+	})
+	if !fwmOut.OK || strings.TrimSpace(fwmOut.Content) != "src/keep.go" {
+		t.Fatalf("expected multiline files_only match src/keep.go, got %+v", fwmOut)
+	}
+
+	// Content search auto-enables --multiline for unescaped \n regexes.
+	mlOut := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "m1", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "search",
+			Arguments: `{"query":"one\"\\nvar B","glob":"src/*.go","fixed_strings":false,"case_sensitive":true,"files_only":false,"max_results":10}`,
+		},
+	})
+	if !mlOut.OK || !strings.Contains(mlOut.Content, "src/keep.go:2:") {
+		t.Fatalf("expected multiline content match in src/keep.go:2, got %+v", mlOut)
+	}
+
+	// Empty query with files_only=false stays rejected.
+	emptyOut := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "e1", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "search",
+			Arguments: `{"query":"","glob":null,"fixed_strings":false,"case_sensitive":false,"files_only":false,"max_results":10}`,
+		},
+	})
+	if emptyOut.OK || !strings.Contains(emptyOut.Content, "files_only=true") {
+		t.Fatalf("expected empty query error mentioning files_only=true, got %+v", emptyOut)
+	}
+
+	// read ErrNotFound hints at search files_only=true.
+	readOut := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "r1", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "read",
+			Arguments: `{"path":"src/missing.go","start_line":null,"end_line":null}`,
+		},
+	})
+	if readOut.OK || !strings.Contains(readOut.Content, "files_only=true") {
+		t.Fatalf("expected missing read hint mentioning files_only=true, got %+v", readOut)
+	}
+
+	// Mask label clearly names files_only searches.
+	lbl := formatMaskedLabel("search", `{"query":"","glob":"src/**","fixed_strings":false,"case_sensitive":false,"files_only":true,"max_results":10}`, "src/keep.go\n")
+	if lbl != `search files glob="src/**"` {
+		t.Fatalf("unexpected masked label: %q", lbl)
+	}
+}
+
+func TestToolRouter_EditDeleteEnforcesPolicyAndGate(t *testing.T) {
+	dir, sha, root := setupWorkerRepo(t, map[string]string{
+		"src/dead.go":      "package src\n",
+		"src/keep.go":      "package src\n",
+		"src/keep_test.go": "package src\n",
+		"other/ext.go":     "package other\n",
+	})
+	if err := os.Symlink("keep.go", filepath.Join(dir, "src/link.go")); err != nil {
+		t.Fatal(err)
+	}
+	step := plan.Step{
+		ID:             "s1",
+		Objective:      "o",
+		WritableGlobs:  []string{"src/**"},
+		ProtectedGlobs: []string{"**/*_test.go"},
+		VerifyCmd:      []string{"true"},
+		OracleTests:    []plan.OracleTest{{Path: "src/oracle_test.go", Content: "package src\n"}},
+	}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	v, _ := verifier.New(verifier.Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			return sandbox.ExecResult{ExitCode: 0}, nil
+		}},
+	})
+	if _, err := v.MaterializeOracleTests(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	router := &ToolRouter{WorktreeRoot: root, Policy: pe, Verifier: v}
+
+	for _, tc := range []struct {
+		name string
+		args string
+		want string
+	}{
+		{"protected", `{"path":"src/keep_test.go","mode":"delete","edits":[],"content":null}`, "write rejected"},
+		{"oracle", `{"path":"src/oracle_test.go","mode":"delete","edits":[],"content":null}`, "write rejected"},
+		{"outside scope", `{"path":"other/ext.go","mode":"delete","edits":[],"content":null}`, "write rejected"},
+		{"symlink", `{"path":"src/link.go","mode":"delete","edits":[],"content":null}`, "delete failed"},
+		{"non-empty content", `{"path":"src/dead.go","mode":"delete","edits":[],"content":"x"}`, "null or empty content"},
+		{"non-empty edits", `{"path":"src/dead.go","mode":"delete","edits":[{"old_text":"a","new_text":"b"}],"content":null}`, "empty edits array"},
+	} {
+		out := router.DispatchTool(context.Background(), inference.ToolCall{
+			ID: tc.name, Type: "function", Function: inference.ToolCallFunction{Name: "edit", Arguments: tc.args},
+		})
+		if out.EditOK || !strings.Contains(out.Content, tc.want) {
+			t.Fatalf("%s: got %+v, want substring %q", tc.name, out, tc.want)
+		}
+	}
+
+	delOut := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "ok", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "edit",
+			Arguments: `{"path":"src/dead.go","mode":"delete","edits":[],"content":null}`,
+		},
+	})
+	if !delOut.EditOK || !strings.Contains(delOut.Content, "deleted src/dead.go") {
+		t.Fatalf("expected delete success, got %+v", delOut)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "src/dead.go")); !os.IsNotExist(err) {
+		t.Fatalf("src/dead.go still exists: %v", err)
+	}
+	// Remove the untracked symlink fixture inside writable_globs before RunGate (strict HashFiles).
+	if err := os.Remove(filepath.Join(dir, "src/link.go")); err != nil {
+		t.Fatal(err)
+	}
+
+	gr, err := v.RunGate(context.Background(), "", 0)
+	if err != nil || gr.Outcome != verifier.OutcomePassed {
+		t.Fatalf("expected verify gate pass after delete, got gr=%+v err=%v", gr, err)
+	}
+}
+
+func TestLoop_ReReadAfterMaskingDoesNotTripIdleGuard(t *testing.T) {
+	big := strings.Repeat("x", 18000)
+	_, sha, root := setupWorkerRepo(t, map[string]string{
+		"a.go": "package p\nvar A = \"" + big + "\"\n",
+		"b.go": "package p\nvar B = \"" + big + "\"\n",
+		"c.go": "package p\nvar C = \"" + big + "\"\n",
+		"d.go": "package p\nvar D = \"" + big + "\"\n",
+		"e.go": "package p\nvar E = \"" + big + "\"\n",
+		"f.go": "package p\nvar F = \"" + big + "\"\n",
+		"g.go": "package p\nvar G = \"" + big + "\"\n",
+	})
+	step := plan.Step{ID: "s1", Objective: "o", WritableGlobs: []string{"a.go"}, VerifyCmd: []string{"true"}}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	v, _ := verifier.New(verifier.Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			return sandbox.ExecResult{ExitCode: 0}, nil
+		}},
+	})
+	router := &ToolRouter{WorktreeRoot: root, Policy: pe, Verifier: v}
+
+	// Small ContextWindow forces MaskOldObservations to mask a.go before it is re-read.
+	client := &scriptedClient{
+		responses: []*inference.ChatResponse{
+			{ToolCalls: []inference.ToolCall{{ID: "1", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"a.go","start_line":null,"end_line":null}`}}}},
+			{ToolCalls: []inference.ToolCall{{ID: "2", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"b.go","start_line":null,"end_line":null}`}}}},
+			{ToolCalls: []inference.ToolCall{{ID: "3", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"c.go","start_line":null,"end_line":null}`}}}},
+			{ToolCalls: []inference.ToolCall{{ID: "4", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"d.go","start_line":null,"end_line":null}`}}}},
+			{ToolCalls: []inference.ToolCall{{ID: "4e", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"e.go","start_line":null,"end_line":null}`}}}},
+			{ToolCalls: []inference.ToolCall{{ID: "4f", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"f.go","start_line":null,"end_line":null}`}}}},
+			{ToolCalls: []inference.ToolCall{{ID: "4g", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"g.go","start_line":null,"end_line":null}`}}}},
+			{ToolCalls: []inference.ToolCall{{ID: "5", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"a.go","start_line":null,"end_line":null}`}}}},
+			{ToolCalls: []inference.ToolCall{{ID: "6", Type: "function", Function: inference.ToolCallFunction{Name: "edit", Arguments: `{"path":"a.go","mode":"replace","edits":[{"old_text":"package p","new_text":"package p\n// ok"}],"content":null}`}}}},
+			{ToolCalls: []inference.ToolCall{{ID: "7", Type: "function", Function: inference.ToolCallFunction{Name: "verify", Arguments: `{"command_id":null,"timeout_sec":null}`}}}},
+		},
+	}
+	loop, err := NewLoop(Config{
+		Client:           client,
+		Router:           router,
+		Step:             step,
+		MaxIdleTurns:     1,
+		MaxFailedAttempt: 1,
+		ContextWindow:    16000,
+		MaxOutputTokens:  1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := loop.RunStep(context.Background())
+	if res.Outcome != verifier.OutcomePassed {
+		t.Fatalf("expected pass when re-reading masked a.go (MaxIdleTurns=1), got outcome=%s reason=%s", res.Outcome, res.PauseReason)
 	}
 }

@@ -601,4 +601,17 @@ func TestParseSSEStream_ReasoningTokensFallback(t *testing.T) {
 	if respZero.Usage.ReasoningTokens != 0 {
 		t.Fatalf("expected explicit server reasoning_tokens=0 preserved, got %+v", respZero.Usage)
 	}
+
+	clamped := strings.Join([]string{
+		`data: {"choices":[{"index":0,"delta":{"reasoning_content":"` + strings.Repeat("word ", 400) + `"}}]}`,
+		`data: {"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":12}}`,
+		`data: [DONE]`,
+	}, "\n\n")
+	respClamped, err := parseSSEStream(strings.NewReader(clamped), 99, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if respClamped.Usage.ReasoningTokens != 12 {
+		t.Fatalf("expected fallback reasoning_tokens clamped to completion_tokens=12, got %+v", respClamped.Usage)
+	}
 }

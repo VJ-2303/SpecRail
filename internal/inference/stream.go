@@ -218,14 +218,15 @@ func parseSSEStream(r io.Reader, promptEstimate int, onDelta func(StreamDelta)) 
 	}
 
 	if !sawUsage || (usage.PromptTokens == 0 && usage.CompletionTokens == 0) {
+		estComp := estimateTokenCount(completionTextLen)
 		usage = Usage{
 			PromptTokens:     promptEstimate,
-			CompletionTokens: estimateTokenCount(completionTextLen),
-			ReasoningTokens:  EstimateTokens(reasoningBuf.String()),
+			CompletionTokens: estComp,
+			ReasoningTokens:  min(EstimateTokens(reasoningBuf.String()), estComp),
 			Source:           UsageSourceEstimated,
 		}
 	} else if !sawReasoningTokens && reasoningBuf.Len() > 0 {
-		usage.ReasoningTokens = EstimateTokens(reasoningBuf.String())
+		usage.ReasoningTokens = min(EstimateTokens(reasoningBuf.String()), usage.CompletionTokens)
 	}
 
 	return &ChatResponse{
