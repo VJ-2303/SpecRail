@@ -7,7 +7,6 @@ import (
 	"fmt"
 )
 
-// StepState mirrors a row of the step_states table.
 type StepState struct {
 	StepPK              string
 	RunID               string
@@ -85,7 +84,6 @@ func (s *Store) UpsertStepState(ctx context.Context, st StepState) error {
 	return nil
 }
 
-// GetStepState returns the step state with stepPK or ErrNotFound.
 func (s *Store) GetStepState(ctx context.Context, stepPK string) (*StepState, error) {
 	st, err := scanStepState(s.reader.QueryRowContext(ctx,
 		"SELECT "+stepStateColumns+" FROM step_states WHERE step_pk = ?", stepPK,
@@ -99,8 +97,6 @@ func (s *Store) GetStepState(ctx context.Context, stepPK string) (*StepState, er
 	return st, nil
 }
 
-// ListStepStatesForRevision returns the step states for a run revision ordered
-// by step_index ascending.
 func (s *Store) ListStepStatesForRevision(ctx context.Context, runID string, revisionID int64) ([]StepState, error) {
 	rows, err := s.reader.QueryContext(ctx,
 		"SELECT "+stepStateColumns+" FROM step_states WHERE run_id = ? AND revision_id = ? ORDER BY step_index ASC",
@@ -126,8 +122,6 @@ func (s *Store) ListStepStatesForRevision(ctx context.Context, runID string, rev
 	return out, nil
 }
 
-// IncrementStepAttemptFailure atomically increments failed_attempts, adds
-// elapsedDeltaS to active_elapsed_s, and updates last_error_hash.
 func (s *Store) IncrementStepAttemptFailure(ctx context.Context, stepPK, lastErrorHash string, elapsedDeltaS float64) error {
 	return s.updateStep(ctx, "increment step attempt failure", stepPK,
 		`UPDATE step_states
@@ -140,7 +134,6 @@ func (s *Store) IncrementStepAttemptFailure(ctx context.Context, stepPK, lastErr
 	)
 }
 
-// AddStepElapsed adds elapsedDeltaS to active_elapsed_s.
 func (s *Store) AddStepElapsed(ctx context.Context, stepPK string, elapsedDeltaS float64) error {
 	return s.updateStep(ctx, "add step elapsed", stepPK,
 		`UPDATE step_states
@@ -150,7 +143,6 @@ func (s *Store) AddStepElapsed(ctx context.Context, stepPK string, elapsedDeltaS
 	)
 }
 
-// ExtendStepBudget adds extendS to budget_extension_s.
 func (s *Store) ExtendStepBudget(ctx context.Context, stepPK string, extendS float64) error {
 	return s.updateStep(ctx, "extend step budget", stepPK,
 		`UPDATE step_states
@@ -160,7 +152,6 @@ func (s *Store) ExtendStepBudget(ctx context.Context, stepPK string, extendS flo
 	)
 }
 
-// SetStepProtectedHashes stores protected_hashes_json for the step.
 func (s *Store) SetStepProtectedHashes(ctx context.Context, stepPK, hashesJSON string) error {
 	return s.updateStep(ctx, "set step protected hashes", stepPK,
 		`UPDATE step_states
@@ -170,7 +161,6 @@ func (s *Store) SetStepProtectedHashes(ctx context.Context, stepPK, hashesJSON s
 	)
 }
 
-// SetStepStatus updates the step's status (pending, active, or completed).
 func (s *Store) SetStepStatus(ctx context.Context, stepPK, status string) error {
 	return s.updateStep(ctx, "set step status", stepPK,
 		`UPDATE step_states

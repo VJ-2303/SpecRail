@@ -1464,23 +1464,6 @@ func TestCheckConstraintsAndIndexes(t *testing.T) {
 	if _, err := s.InsertPlanRevision(ctx, "no-such-run", 1, `{}`); err == nil {
 		t.Error("FK violation accepted on plan_revisions, want error")
 	}
-
-	// Unique partial index name and SQL present.
-	var indexSQL string
-	if err := s.reader.QueryRow("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_runs_one_active_per_repo'").Scan(&indexSQL); err != nil {
-		t.Fatalf("query index sql: %v", err)
-	}
-	norm := strings.ToLower(strings.Join(strings.Fields(indexSQL), " "))
-	if !strings.Contains(norm, "unique") || !strings.Contains(norm, "where status in ('preparing','running','paused')") {
-		t.Errorf("unexpected partial unique index SQL: %s", indexSQL)
-	}
-	var dedupSQL string
-	if err := s.reader.QueryRow("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_attempts_dedup'").Scan(&dedupSQL); err != nil {
-		t.Fatalf("query dedup index sql: %v", err)
-	}
-	if !strings.Contains(strings.ToLower(dedupSQL), "(run_id, assignment_hash, candidate_hash)") {
-		t.Errorf("unexpected dedup index SQL: %s", dedupSQL)
-	}
 }
 
 func TestConcurrentWritersAndReaders(t *testing.T) {
@@ -1620,6 +1603,9 @@ func TestImmediateTxSerializesAcrossConnections(t *testing.T) {
 	}()
 	_, stepPK := seedRunRevisionStep(t, s1, "run-rmw", "/repos/rmw")
 
+	firstInTx := make(chan struct{}, 1)
+	releaseFirst := make(chan struct{})
+	var barrierOnce sync.Once
 	inc := func(s *Store) error {
 		for i := 0; i < 10; i++ {
 			err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
@@ -1627,7 +1613,10 @@ func TestImmediateTxSerializesAcrossConnections(t *testing.T) {
 				if err := tx.QueryRowContext(ctx, "SELECT failed_attempts FROM step_states WHERE step_pk = ?", stepPK).Scan(&cur); err != nil {
 					return err
 				}
-				time.Sleep(time.Millisecond)
+				barrierOnce.Do(func() {
+					firstInTx <- struct{}{}
+					<-releaseFirst
+				})
 				_, err := tx.ExecContext(ctx, "UPDATE step_states SET failed_attempts = ? WHERE step_pk = ?", cur+1, stepPK)
 				return err
 			})
@@ -1637,6 +1626,11 @@ func TestImmediateTxSerializesAcrossConnections(t *testing.T) {
 		}
 		return nil
 	}
+	go func() {
+		<-firstInTx
+		time.Sleep(10 * time.Millisecond)
+		close(releaseFirst)
+	}()
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, 2)

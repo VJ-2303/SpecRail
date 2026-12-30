@@ -23,7 +23,7 @@ const (
 	OutcomeInterrupted Outcome = "interrupted"
 )
 
-// Pause reason constants emitted by the verifier and coordinator.
+// Pause reason constants emitted by the verifier, worker, and coordinator.
 const (
 	PausePreEditAlreadyPassed = "pre_edit_already_passed"
 	PauseScopeViolation       = "scope_violation"
@@ -31,12 +31,22 @@ const (
 	PauseInfraUnavailable     = "infra_unavailable"
 	PauseFlakyTestDetected    = "flaky_test_detected"
 	PauseOracleConflict       = "oracle_conflict"
+	PauseIdleLoop             = "idle_loop"
+	PauseNoChangeLoop         = "no_change_loop"
+	PauseMaxAttemptsExhausted = "max_attempts_exhausted"
+	PauseWorkerBlocked        = "worker_blocked"
+	PauseInterrupted          = "interrupted"
+	PauseInitFailed           = "init_failed"
+	PauseMaxStepsReached      = "max_steps_reached"
+	PauseStepBudgetExceeded   = "step_budget_exceeded"
+	PauseCommitFailed         = "commit_failed"
+	PauseWallBudgetExceeded   = "wall_budget_exceeded"
 )
 
-// Default bounded tail sizes.
+// Default bounded output and tail sizes.
 const (
-	DefaultErrorTailBytes = 4096 // <= ~1,200 tokens for escalation packets
-	RalphErrorTailBytes   = 1024 // <= 1 KB for fresh-context reset ledger
+	DefaultErrorTailBytes = 4096      // <= ~1,200 tokens for persisted reports and escalation packets
+	MaxVerifyOutputBytes  = 16 * 1024 // <= 16 KB delivered to the live worker verify tool
 )
 
 // GateResult summarizes one pre-edit or verification gate invocation.

@@ -8,7 +8,6 @@ import (
 	"io"
 	"os/exec"
 	"runtime"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -222,33 +221,16 @@ func (r *reaper) run(ctx context.Context, cmd *exec.Cmd, timeout time.Duration, 
 		}
 		// Graceful process-group termination: SIGTERM -> grace -> SIGKILL -> reap.
 		killProcessGroup(pgid, unix.SIGTERM)
-		timer := time.NewTimer(r.killGrace)
-		select {
-		case waitErr = <-waitCh:
-			if !timer.Stop() {
-				<-timer.C
-			}
-		case <-timer.C:
+		var done bool
+		if waitErr, done = waitOrTimeout(waitCh, r.killGrace); !done {
 			killProcessGroup(pgid, unix.SIGKILL)
-			killTimer := time.NewTimer(postKillWaitTimeout)
-			select {
-			case waitErr = <-waitCh:
-				if !killTimer.Stop() {
-					<-killTimer.C
-				}
-			case <-killTimer.C:
+			if waitErr, done = waitOrTimeout(waitCh, postKillWaitTimeout); !done {
 				// A detached grandchild may still hold stdout/stderr open; close the
 				// read ends so copy goroutines unblock and cmd.Wait() can reap the child.
 				_ = stdoutPipe.Close()
 				_ = stderrPipe.Close()
-				drainTimer := time.NewTimer(postCloseWaitGrace)
-				select {
-				case waitErr = <-waitCh:
-					if !drainTimer.Stop() {
-						<-drainTimer.C
-					}
-				case <-drainTimer.C:
-					waitErr = fmt.Errorf("process group %d did not exit within %v after SIGKILL", pgid, postKillWaitTimeout)
+				if waitErr, done = waitOrTimeout(waitCh, postCloseWaitGrace); !done {
+					waitErr = fmt.Errorf("process group %d did not exit within %v after SIGKILL", pgid, postKillWaitTimeout+postCloseWaitGrace)
 				}
 			}
 		}
@@ -282,18 +264,25 @@ func (r *reaper) run(ctx context.Context, cmd *exec.Cmd, timeout time.Duration, 
 		} else if outcome.exitCode == 137 && !timedOut && ctx.Err() == nil {
 			outcome.oomKilled = true
 		}
-		if !outcome.oomKilled && !timedOut {
-			lower := strings.ToLower(outcome.stderr)
-			if strings.Contains(lower, "oom-kill") || strings.Contains(lower, "out of memory") {
-				outcome.oomKilled = true
-			}
-		}
 		return outcome, nil
 	}
 
 	outcome.exitCode = -1
 	outcome.err = waitErr
 	return outcome, waitErr
+}
+
+func waitOrTimeout(ch <-chan error, d time.Duration) (error, bool) {
+	t := time.NewTimer(d)
+	select {
+	case err := <-ch:
+		if !t.Stop() {
+			<-t.C
+		}
+		return err, true
+	case <-t.C:
+		return nil, false
+	}
 }
 
 func killProcessGroup(pgid int, sig syscall.Signal) {

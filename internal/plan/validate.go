@@ -614,7 +614,6 @@ func shellHasCommandString(rest []string) bool {
 	return false
 }
 
-// isShellCommandFlag reports whether arg is --command or --command=....
 func isShellCommandFlag(arg string) bool {
 	return arg == "--command" || strings.HasPrefix(arg, "--command=")
 }

@@ -7,7 +7,6 @@ import (
 	"fmt"
 )
 
-// PlanRevision mirrors a row of the plan_revisions table.
 type PlanRevision struct {
 	RevisionID int64
 	RunID      string
@@ -52,8 +51,6 @@ func (s *Store) InsertPlanRevision(ctx context.Context, runID string, revNum int
 	return id, nil
 }
 
-// GetLatestPlanRevision returns the highest rev_num revision for runID or
-// ErrNotFound.
 func (s *Store) GetLatestPlanRevision(ctx context.Context, runID string) (*PlanRevision, error) {
 	rev, err := scanPlanRevision(s.reader.QueryRowContext(ctx,
 		"SELECT "+planRevisionColumns+" FROM plan_revisions WHERE run_id = ? ORDER BY rev_num DESC LIMIT 1",
@@ -68,7 +65,6 @@ func (s *Store) GetLatestPlanRevision(ctx context.Context, runID string) (*PlanR
 	return rev, nil
 }
 
-// GetPlanRevision returns the revision with revNum for runID or ErrNotFound.
 func (s *Store) GetPlanRevision(ctx context.Context, runID string, revNum int) (*PlanRevision, error) {
 	rev, err := scanPlanRevision(s.reader.QueryRowContext(ctx,
 		"SELECT "+planRevisionColumns+" FROM plan_revisions WHERE run_id = ? AND rev_num = ?",

@@ -29,33 +29,49 @@ type WorktreeInfo struct {
 	IncludedPaths map[string]bool
 }
 
+var blockedGitEnv = map[string]bool{
+	"GIT_DIR":                          true,
+	"GIT_WORK_TREE":                    true,
+	"GIT_INDEX_FILE":                   true,
+	"GIT_OBJECT_DIRECTORY":             true,
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES": true,
+	"GIT_COMMON_DIR":                   true,
+	"GIT_CEILING_DIRECTORIES":          true,
+	"GIT_LITERAL_PATHSPECS":            true,
+	"GIT_ICASE_PATHSPECS":              true,
+	"GIT_GLOB_PATHSPECS":               true,
+	"GIT_NOGLOB_PATHSPECS":             true,
+	"GIT_EXTERNAL_DIFF":                true,
+	"GIT_PREFIX":                       true,
+	"GIT_ATTR_SOURCE":                  true,
+	"GIT_CONFIG_COUNT":                 true,
+	"GIT_CONFIG_PARAMETERS":            true,
+	"GIT_CONFIG_GLOBAL":                true,
+	"GIT_CONFIG_SYSTEM":                true,
+	"GIT_CONFIG_NOSYSTEM":              true,
+	"GIT_ASKPASS":                      true,
+	"GIT_PAGER":                        true,
+	"GIT_SSH_COMMAND":                  true,
+	"GIT_TERMINAL_PROMPT":              true,
+}
+
+func buildNulStdin(paths []string) []byte {
+	var buf bytes.Buffer
+	for _, p := range paths {
+		buf.WriteString(p)
+		buf.WriteByte(0)
+	}
+	return buf.Bytes()
+}
+
 // SanitizedGitEnv returns os.Environ() with hostile GIT_* overrides stripped,
 // GIT_TERMINAL_PROMPT=0 and GIT_LITERAL_PATHSPECS=1 forced, plus any extra entries.
 func SanitizedGitEnv(extra ...string) []string {
-	blocked := map[string]bool{
-		"GIT_DIR":                          true,
-		"GIT_WORK_TREE":                    true,
-		"GIT_INDEX_FILE":                   true,
-		"GIT_OBJECT_DIRECTORY":             true,
-		"GIT_ALTERNATE_OBJECT_DIRECTORIES": true,
-		"GIT_COMMON_DIR":                   true,
-		"GIT_CEILING_DIRECTORIES":          true,
-		"GIT_LITERAL_PATHSPECS":            true,
-		"GIT_ICASE_PATHSPECS":              true,
-		"GIT_GLOB_PATHSPECS":               true,
-		"GIT_NOGLOB_PATHSPECS":             true,
-		"GIT_EXTERNAL_DIFF":                true,
-		"GIT_PREFIX":                       true,
-		"GIT_ATTR_SOURCE":                  true,
-		"GIT_CONFIG_COUNT":                 true,
-		"GIT_CONFIG_PARAMETERS":            true,
-		"GIT_TERMINAL_PROMPT":              true,
-	}
 	env := os.Environ()
 	out := make([]string, 0, len(env)+2+len(extra))
 	for _, entry := range env {
 		key, _, ok := strings.Cut(entry, "=")
-		if !ok || blocked[key] {
+		if !ok || blockedGitEnv[key] {
 			continue
 		}
 		out = append(out, entry)
@@ -266,12 +282,7 @@ func copyWorktreeIncludes(ctx context.Context, repoRoot, worktreePath string, re
 	// non-ignored untracked files are never copied as worktree includes.
 	// Use `git check-ignore -z --stdin` so large ignored trees (e.g. node_modules)
 	// are not crawled unnecessarily.
-	var candStdin bytes.Buffer
-	for _, p := range candidates {
-		candStdin.WriteString(p)
-		candStdin.WriteByte(0)
-	}
-	ignoredOut, _, exitCode, err := runGit(ctx, repoRoot, candStdin.Bytes(), "--no-literal-pathspecs", "check-ignore", "-z", "--stdin")
+	ignoredOut, _, exitCode, err := runGit(ctx, repoRoot, buildNulStdin(candidates), "--no-literal-pathspecs", "check-ignore", "-z", "--stdin")
 	if err != nil {
 		if exitCode == 1 && ctx.Err() == nil {
 			// Exit code 1 means none of the candidate paths are gitignored.
@@ -317,7 +328,7 @@ func copyWorktreeIncludes(ctx context.Context, repoRoot, worktreePath string, re
 				continue
 			}
 			// Skip non-regular files (e.g. sockets/FIFOs) without aborting worktree setup.
-			if errors.Is(err, ErrInvalidPath) {
+			if errors.Is(err, ErrNotRegular) {
 				continue
 			}
 			return fmt.Errorf("copy .worktreeinclude file %q: %w", rel, err)
@@ -437,9 +448,10 @@ func untrackedDiffs(ctx context.Context, worktreeDir, filterPath string) (string
 	return builder.String(), nil
 }
 
-// DiffStatVsHead returns `git diff --stat` against HEAD.
+// DiffStatVsHead returns a wide, non-renamed `git diff --stat` against HEAD
+// so excluded paths are never truncated or rewritten as `old => new`.
 func DiffStatVsHead(ctx context.Context, worktreeDir string) (string, error) {
-	out, _, _, err := runGit(ctx, worktreeDir, nil, "diff", "--stat", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD")
+	out, _, _, err := runGit(ctx, worktreeDir, nil, "diff", "--stat", "--stat-name-width=1000", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD")
 	if err != nil {
 		return "", err
 	}
@@ -473,12 +485,7 @@ func WriteTree2PC(ctx context.Context, worktreeDir string, stagePaths []string) 
 	}
 
 	if len(unique) > 0 {
-		var stdin bytes.Buffer
-		for _, p := range unique {
-			stdin.WriteString(p)
-			stdin.WriteByte(0)
-		}
-		if _, _, _, err := runGit(ctx, worktreeDir, stdin.Bytes(), "--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
+		if _, _, _, err := runGit(ctx, worktreeDir, buildNulStdin(unique), "--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
 			return "", err
 		}
 	}
@@ -635,8 +642,8 @@ func BuildSnapshot(ctx context.Context, worktreeRoot *Root, dstDir string, exclu
 			continue
 		}
 		if err := worktreeRoot.CopyInto(dstRoot, rel); err != nil {
-			if errors.Is(err, ErrNotFound) || errors.Is(err, ErrIsDir) {
-				// File deleted in working tree or git submodule directory.
+			if errors.Is(err, ErrNotFound) || errors.Is(err, ErrIsDir) || errors.Is(err, ErrNotRegular) {
+				// Deleted file, git submodule directory, or non-regular file (FIFO/socket).
 				continue
 			}
 			if errors.Is(err, ErrSymlinkEncountered) {

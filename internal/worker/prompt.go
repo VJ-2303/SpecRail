@@ -9,6 +9,7 @@ import (
 )
 
 const (
+	defaultBriefMaxFiles   = 200
 	maxBriefErrorTailBytes = verifier.DefaultErrorTailBytes
 	maxBriefDiffBytes      = 8192
 	maxBriefDiffStatBytes  = 2048
@@ -42,7 +43,7 @@ func BuildStepBriefWithContext(
 	initialDiff string,
 ) string {
 	if maxFiles <= 0 {
-		maxFiles = 200
+		maxFiles = defaultBriefMaxFiles
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Step: %s\n\n", step.ID)
@@ -117,7 +118,7 @@ func BuildRalphResetBrief(
 	failedHypotheses []string,
 ) string {
 	var b strings.Builder
-	b.WriteString(BuildStepBriefWithContext(step, fileList, contextItems, 200, "", ""))
+	b.WriteString(BuildStepBriefWithContext(step, fileList, contextItems, defaultBriefMaxFiles, "", ""))
 	if repeatedErrorHash != "" {
 		b.WriteString("\n## Fresh-Context Reset (Repeated Failure)\n")
 		fmt.Fprintf(&b, "The same normalized error_hash (%s) repeated twice. Change strategy. If the failure is an unfixable environment/permission/scope blocker outside writable_globs, call blocked instead of re-running verify.\n", repeatedErrorHash[:min(len(repeatedErrorHash), 12)])
@@ -129,11 +130,11 @@ func BuildRalphResetBrief(
 		fmt.Fprintf(&b, "\n### Current Diff Stat\n%s\n", diffStat)
 	}
 	if currentDiff = strings.TrimSpace(currentDiff); currentDiff != "" {
-		fmt.Fprintf(&b, "\n### Current Diff (<= 8 KB)\n%s\n", verifier.TruncateUTF8Prefix(currentDiff, maxBriefDiffBytes, "\n... [diff truncated]"))
+		fmt.Fprintf(&b, "\n### Current Diff (<= %d KB)\n%s\n", maxBriefDiffBytes/1024, verifier.TruncateUTF8Prefix(currentDiff, maxBriefDiffBytes, "\n... [diff truncated]"))
 	}
 	if errorTail = strings.TrimSpace(errorTail); errorTail != "" {
 		errorTail = verifier.TruncateHeadTailUTF8(errorTail, maxBriefErrorTailBytes)
-		fmt.Fprintf(&b, "\n### Deduplicated Error Tail (<= 4 KB)\n%s\n", errorTail)
+		fmt.Fprintf(&b, "\n### Deduplicated Error Tail (<= %d KB)\n%s\n", maxBriefErrorTailBytes/1024, errorTail)
 	}
 	if len(failedHypotheses) > 0 {
 		b.WriteString("\n### Do Not Repeat\n")

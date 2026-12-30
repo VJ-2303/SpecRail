@@ -273,10 +273,13 @@ func TestSeedStepStates_CarriesForwardBudgetsOnSameHash(t *testing.T) {
 	if err := db.ExtendStepBudget(context.Background(), prevStates[0].StepPK, 60); err != nil {
 		t.Fatal(err)
 	}
+	if err := db.SetStepProtectedHashes(context.Background(), prevStates[0].StepPK, `{"a.go":"abc"}`); err != nil {
+		t.Fatal(err)
+	}
 	prevStates, _ = db.ListStepStatesForRevision(context.Background(), "run_carry", rev1)
 	carry := map[string]store.StepState{ah: prevStates[0]}
 
-	// Rename step.ID cosmetically -> same assignment_hash -> budgets carried forward!
+	// Rename step.ID cosmetically -> same assignment_hash -> budgets, error hash, and protected hashes carried forward.
 	p.Steps[0].ID = "cosmetic-rename"
 	rev2, _ := db.InsertPlanRevision(context.Background(), "run_carry", 2, "{}")
 	if err := coord.seedStepStates(context.Background(), "run_carry", rev2, p, 0, carry); err != nil {
@@ -285,6 +288,12 @@ func TestSeedStepStates_CarriesForwardBudgetsOnSameHash(t *testing.T) {
 	nextStates, _ := db.ListStepStatesForRevision(context.Background(), "run_carry", rev2)
 	if len(nextStates) != 1 || nextStates[0].FailedAttempts != 1 || nextStates[0].ActiveElapsedS != 12.5 || nextStates[0].BudgetExtensionS != 60 {
 		t.Fatalf("expected budgets carried forward on cosmetic rename, got %+v", nextStates)
+	}
+	if nextStates[0].LastErrorHash == nil || *nextStates[0].LastErrorHash != "eh1" {
+		t.Fatalf("expected LastErrorHash carried forward, got %+v", nextStates[0].LastErrorHash)
+	}
+	if nextStates[0].ProtectedHashesJSON == nil || *nextStates[0].ProtectedHashesJSON != `{"a.go":"abc"}` {
+		t.Fatalf("expected ProtectedHashesJSON carried forward, got %+v", nextStates[0].ProtectedHashesJSON)
 	}
 }
 

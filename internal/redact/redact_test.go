@@ -92,7 +92,16 @@ func TestJSONEscapedLiteralForms(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	// Raw byte-level redaction of JSON text must keep valid JSON.
+	// Raw byte-level fallback (invalid JSON wrapper) must still redact JSON-escaped forms.
+	wrapped := append([]byte("LOG_PREFIX "), raw...)
+	redactedRaw := string(r.RedactBytes(wrapped))
+	if strings.Contains(redactedRaw, `pa\"ss\\word`) || strings.Contains(redactedRaw, `\u003ctag\u003e`) {
+		t.Fatalf("JSON-escaped secret leaked in raw fallback redaction: %s", redactedRaw)
+	}
+	if !strings.Contains(redactedRaw, Replacement) {
+		t.Fatalf("raw fallback redaction missing marker: %s", redactedRaw)
+	}
+	// Valid JSON byte-level redaction must stay valid JSON and redact values.
 	redacted := r.RedactBytes(raw)
 	if !json.Valid(redacted) {
 		t.Fatalf("RedactBytes produced invalid JSON: %s", redacted)

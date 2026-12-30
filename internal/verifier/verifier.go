@@ -149,7 +149,7 @@ func (v *Verifier) RunPreEdit(ctx context.Context) (*GateResult, error) {
 	if isAbnormalResult(res) {
 		out.Outcome = OutcomeInfraError
 		out.PauseReason = PauseInfraUnavailable
-		out.ErrorTail = DeduplicatedErrorTail(res.Stdout, res.Stderr, DefaultErrorTailBytes)
+		out.ErrorTail = DeduplicatedErrorTail(res.Stdout, res.Stderr, MaxVerifyOutputBytes)
 		out.ErrorHash = NormalizeErrorHash(v.cfg.Step.VerifyCmd, res.Stdout+"\n"+res.Stderr)
 		return out, nil
 	}
@@ -163,42 +163,34 @@ func (v *Verifier) RunPreEdit(ctx context.Context) (*GateResult, error) {
 
 	out.Outcome = OutcomePassed
 	out.ErrorHash = NormalizeErrorHash(v.cfg.Step.VerifyCmd, res.Stdout+"\n"+res.Stderr)
-	out.ErrorTail = DeduplicatedErrorTail(res.Stdout, res.Stderr, DefaultErrorTailBytes)
+	out.ErrorTail = DeduplicatedErrorTail(res.Stdout, res.Stderr, MaxVerifyOutputBytes)
 	return out, nil
 }
 
-// RunGate executes the universal verification pipeline:
-// scope validation -> candidate dedup -> pre/post snapshot hash drift check ->
-// sandboxed verify_cmd (and optional regression_cmd) -> control probe on abnormal exit.
-//
-// commandID may be "", "verify" (verify_cmd + regression_cmd if configured),
-// "verify_only" (verify_cmd only), or "regression" (regression_cmd only).
-func (v *Verifier) RunGate(ctx context.Context, commandID string, timeoutOverride time.Duration) (*GateResult, error) {
-	start := time.Now()
-	runRegressionOnly := false
-	runRegressionAfter := len(v.cfg.Step.RegressionCmd) > 0
-
+func (v *Verifier) validateCommandID(commandID string) (runRegressionOnly, runRegressionAfter bool, err error) {
+	runRegressionAfter = len(v.cfg.Step.RegressionCmd) > 0
 	switch commandID {
 	case "", "verify":
+		return false, runRegressionAfter, nil
 	case "verify_only":
-		runRegressionAfter = false
+		return false, false, nil
 	case "regression":
 		if len(v.cfg.Step.RegressionCmd) == 0 {
-			return nil, errors.New("verifier: step has no regression_cmd configured")
+			return false, false, errors.New("verifier: step has no regression_cmd configured")
 		}
-		runRegressionOnly = true
-		runRegressionAfter = false
+		return true, false, nil
 	default:
-		return nil, fmt.Errorf("verifier: unknown command_id %q (expected verify, verify_only, or regression)", commandID)
+		return false, false, fmt.Errorf("verifier: unknown command_id %q (expected verify, verify_only, or regression)", commandID)
 	}
+}
 
+func (v *Verifier) checkScopeAndChanges(ctx context.Context, start time.Time) (effectiveChanged []string, failResult *GateResult, err error) {
 	changed, err := workspace.ChangedPaths(ctx, v.cfg.WorktreeRoot.Dir(), v.cfg.ExcludePaths)
 	if err != nil {
-		return nil, fmt.Errorf("list changed paths: %w", err)
+		return nil, nil, fmt.Errorf("list changed paths: %w", err)
 	}
-
 	if err := VerifyOracleIntegrity(v.cfg.WorktreeRoot, v.cfg.Policy.OraclePaths(), v.oracleDigest); err != nil {
-		return &GateResult{
+		return nil, &GateResult{
 			Outcome:         OutcomeFailed,
 			PauseReason:     PauseScopeViolation,
 			ChangedPaths:    changed,
@@ -210,7 +202,7 @@ func (v *Verifier) RunGate(ctx context.Context, commandID string, timeoutOverrid
 	}
 
 	// Separate untouched harness-materialized oracle tests (already verified above) from worker edits.
-	effectiveChanged := make([]string, 0, len(changed))
+	effectiveChanged = make([]string, 0, len(changed))
 	var violations []string
 	for _, p := range changed {
 		clean := path.Clean(p)
@@ -223,9 +215,8 @@ func (v *Verifier) RunGate(ctx context.Context, commandID string, timeoutOverrid
 		}
 		effectiveChanged = append(effectiveChanged, clean)
 	}
-
 	if len(violations) > 0 {
-		return &GateResult{
+		return nil, &GateResult{
 			Outcome:         OutcomeFailed,
 			PauseReason:     PauseScopeViolation,
 			ChangedPaths:    changed,
@@ -235,13 +226,74 @@ func (v *Verifier) RunGate(ctx context.Context, commandID string, timeoutOverrid
 			Duration:        time.Since(start),
 		}, nil
 	}
-
 	if len(effectiveChanged) == 0 {
-		return &GateResult{
+		return nil, &GateResult{
 			Outcome:      OutcomeNoChange,
 			ChangedPaths: effectiveChanged,
 			Duration:     time.Since(start),
 		}, nil
+	}
+	return effectiveChanged, nil, nil
+}
+
+func (v *Verifier) lookupCachedGate(ctx context.Context, candHash string, effectiveChanged []string, runRegressionAfter bool, start time.Time) (*GateResult, bool, error) {
+	if v.cfg.LookupCache == nil {
+		return nil, false, nil
+	}
+	cached, hit, err := v.cfg.LookupCache(ctx, v.cfg.AssignmentHash, candHash)
+	if err != nil {
+		return nil, false, fmt.Errorf("lookup cached attempt: %w", err)
+	}
+	if !hit || cached == nil {
+		return nil, false, nil
+	}
+	cp := *cached
+	cp.FromCache = true
+	cp.ChangedPaths = effectiveChanged
+	cp.CandidateHash = candHash
+	// Only full verify runs regression after verify_cmd. Preserve the cached
+	// value for full verify instead of claiming regression ran for failures.
+	cp.RegressionRan = cp.RegressionRan && runRegressionAfter
+	cp.Duration = time.Since(start)
+	return &cp, true, nil
+}
+
+func (v *Verifier) verifyDrift(ctx context.Context, effectiveChanged []string, preHashes map[string]string, gateOut *GateResult) error {
+	trackedAfter, err := v.allMonitoredPaths(ctx, effectiveChanged)
+	if err != nil {
+		return err
+	}
+	postHashes, err := workspace.HashMonitoredFiles(v.cfg.WorktreeRoot, trackedAfter)
+	if err != nil {
+		return fmt.Errorf("hash files after verification: %w", err)
+	}
+	drifted := diffHashMaps(preHashes, postHashes)
+	if len(drifted) > 0 {
+		gateOut.Outcome = OutcomeInfraError
+		gateOut.PauseReason = PauseMidVerificationDrift
+		gateOut.DriftedPaths = drifted
+		gateOut.ErrorTail = "mid-verification drift detected on: " + strings.Join(drifted, ", ")
+		gateOut.ErrorHash = NormalizeErrorHash([]string{"mid_verification_drift"}, strings.Join(drifted, "\n"))
+	}
+	return nil
+}
+
+// RunGate executes the universal verification pipeline:
+// scope validation -> candidate dedup -> pre/post snapshot hash drift check ->
+// sandboxed verify_cmd (and optional regression_cmd) -> control probe on abnormal exit.
+//
+// commandID may be "", "verify" (verify_cmd + regression_cmd if configured),
+// "verify_only" (verify_cmd only), or "regression" (regression_cmd only).
+func (v *Verifier) RunGate(ctx context.Context, commandID string, timeoutOverride time.Duration) (*GateResult, error) {
+	start := time.Now()
+	runRegressionOnly, runRegressionAfter, err := v.validateCommandID(commandID)
+	if err != nil {
+		return nil, err
+	}
+
+	effectiveChanged, earlyRes, err := v.checkScopeAndChanges(ctx, start)
+	if err != nil || earlyRes != nil {
+		return earlyRes, err
 	}
 
 	fileHashes, err := workspace.HashFiles(v.cfg.WorktreeRoot, effectiveChanged)
@@ -258,20 +310,10 @@ func (v *Verifier) RunGate(ctx context.Context, commandID string, timeoutOverrid
 		return nil, fmt.Errorf("compute candidate hash: %w", err)
 	}
 
-	if v.cfg.LookupCache != nil {
-		if cached, hit, err := v.cfg.LookupCache(ctx, v.cfg.AssignmentHash, candHash); err != nil {
-			return nil, fmt.Errorf("lookup cached attempt: %w", err)
-		} else if hit && cached != nil {
-			cp := *cached
-			cp.FromCache = true
-			cp.ChangedPaths = effectiveChanged
-			cp.CandidateHash = candHash
-			// Only full verify runs regression after verify_cmd. Preserve the cached
-			// value for full verify instead of claiming regression ran for failures.
-			cp.RegressionRan = cp.RegressionRan && runRegressionAfter
-			cp.Duration = time.Since(start)
-			return &cp, nil
-		}
+	if cached, hit, err := v.lookupCachedGate(ctx, candHash, effectiveChanged, runRegressionAfter, start); err != nil {
+		return nil, err
+	} else if hit {
+		return cached, nil
 	}
 
 	// Capture pre-verification digests across source + protected + oracle files.
@@ -326,24 +368,9 @@ func (v *Verifier) RunGate(ctx context.Context, commandID string, timeoutOverrid
 		}
 	}
 
-	// Post-verification drift check on live worktree.
-	trackedAfter, err := v.allMonitoredPaths(ctx, effectiveChanged)
-	if err != nil {
+	if err := v.verifyDrift(ctx, effectiveChanged, preHashes, gateOut); err != nil {
 		return nil, err
 	}
-	postHashes, err := workspace.HashMonitoredFiles(v.cfg.WorktreeRoot, trackedAfter)
-	if err != nil {
-		return nil, fmt.Errorf("hash files after verification: %w", err)
-	}
-	drifted := diffHashMaps(preHashes, postHashes)
-	if len(drifted) > 0 {
-		gateOut.Outcome = OutcomeInfraError
-		gateOut.PauseReason = PauseMidVerificationDrift
-		gateOut.DriftedPaths = drifted
-		gateOut.ErrorTail = "mid-verification drift detected on: " + strings.Join(drifted, ", ")
-		gateOut.ErrorHash = NormalizeErrorHash([]string{"mid_verification_drift"}, strings.Join(drifted, "\n"))
-	}
-
 	gateOut.Duration = time.Since(start)
 	return gateOut, nil
 }
@@ -396,7 +423,7 @@ func (v *Verifier) runCommandWithControlProbe(
 
 	combined := res.Stdout + "\n" + res.Stderr
 	out.ErrorHash = NormalizeErrorHash(argv, combined)
-	out.ErrorTail = DeduplicatedErrorTail(res.Stdout, res.Stderr, DefaultErrorTailBytes)
+	out.ErrorTail = DeduplicatedErrorTail(res.Stdout, res.Stderr, MaxVerifyOutputBytes)
 
 	if !isAbnormalResult(res) {
 		out.Outcome = OutcomeFailed

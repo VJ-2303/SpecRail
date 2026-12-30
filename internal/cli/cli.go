@@ -34,7 +34,6 @@ type Root struct {
 	Schema   SchemaCmd   `cmd:"" help:"Print the canonical JSON Schema for plan.json."`
 }
 
-// RunCmd executes `rail run`.
 type RunCmd struct {
 	Plan       string        `arg:"" help:"Path to plan.json."`
 	JSON       bool          `help:"Emit machine-readable JSON summary to stdout."`
@@ -42,7 +41,6 @@ type RunCmd struct {
 	MaxSteps   int           `name:"max-steps" default:"0" help:"Maximum steps to execute in this invocation (0 = all)."`
 }
 
-// ResumeCmd executes `rail resume`.
 type ResumeCmd struct {
 	RunID        string        `arg:"" help:"Run ID to resume."`
 	Plan         string        `help:"Optional updated plan.json (completed steps are immutable)."`
@@ -51,7 +49,6 @@ type ResumeCmd struct {
 	JSON         bool          `help:"Emit machine-readable JSON summary to stdout."`
 }
 
-// InspectCmd executes `rail inspect`.
 type InspectCmd struct {
 	RunID    string `arg:"" help:"Run ID to inspect."`
 	Page     int    `default:"1" help:"1-indexed page number."`
@@ -60,17 +57,14 @@ type InspectCmd struct {
 	JSON     bool   `help:"Emit machine-readable JSON payload to stdout."`
 }
 
-// CheckEnvCmd executes `rail check-env`.
 type CheckEnvCmd struct {
 	JSON bool `help:"Emit machine-readable JSON report to stdout."`
 }
 
-// QualifyCmd executes `rail qualify`.
 type QualifyCmd struct {
 	JSON bool `help:"Emit machine-readable JSON report to stdout."`
 }
 
-// SchemaCmd executes `rail schema`.
 type SchemaCmd struct{}
 
 // Execute parses args and runs the selected subcommand, returning the semantic exit code.

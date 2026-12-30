@@ -61,16 +61,16 @@ func classifyEOL(hasLF, hasCRLF bool) LineEnding {
 // NormalizeLineEndings converts data to match target line endings while preserving
 // mixed or line-ending-free inputs unchanged.
 func NormalizeLineEndings(data []byte, target LineEnding) []byte {
-	out := make([]byte, len(data))
-	copy(out, data)
 	switch target {
 	case LineEndingCRLF:
 		// Collapse existing CRLF to LF first so we never produce CRCRLF.
-		lf := strings.ReplaceAll(string(out), "\r\n", "\n")
+		lf := strings.ReplaceAll(string(data), "\r\n", "\n")
 		return []byte(strings.ReplaceAll(lf, "\n", "\r\n"))
 	case LineEndingLF:
-		return []byte(strings.ReplaceAll(string(out), "\r\n", "\n"))
+		return []byte(strings.ReplaceAll(string(data), "\r\n", "\n"))
 	default:
+		out := make([]byte, len(data))
+		copy(out, data)
 		return out
 	}
 }

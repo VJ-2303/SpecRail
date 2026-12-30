@@ -12,8 +12,6 @@ import (
 	"rail/internal/workspace"
 )
 
-// DefaultConfigPath returns $XDG_CONFIG_HOME/rail/config.toml, falling back to
-// ~/.config/rail/config.toml.
 func DefaultConfigPath() (string, error) {
 	base, err := xdgBase("XDG_CONFIG_HOME", ".config")
 	if err != nil {
@@ -22,8 +20,6 @@ func DefaultConfigPath() (string, error) {
 	return filepath.Join(base, "rail", "config.toml"), nil
 }
 
-// StateDir returns $XDG_STATE_HOME/rail, falling back to
-// ~/.local/state/rail.
 func StateDir() (string, error) {
 	base, err := xdgBase("XDG_STATE_HOME", filepath.Join(".local", "state"))
 	if err != nil {
@@ -32,7 +28,6 @@ func StateDir() (string, error) {
 	return filepath.Join(base, "rail"), nil
 }
 
-// StateDBPath returns $XDG_STATE_HOME/rail/state.db.
 func StateDBPath() (string, error) {
 	dir, err := StateDir()
 	if err != nil {
@@ -41,7 +36,6 @@ func StateDBPath() (string, error) {
 	return filepath.Join(dir, "state.db"), nil
 }
 
-// RunsDir returns $XDG_STATE_HOME/rail/runs.
 func RunsDir() (string, error) {
 	dir, err := StateDir()
 	if err != nil {
@@ -50,7 +44,6 @@ func RunsDir() (string, error) {
 	return filepath.Join(dir, "runs"), nil
 }
 
-// LocksDir returns $XDG_STATE_HOME/rail/locks.
 func LocksDir() (string, error) {
 	dir, err := StateDir()
 	if err != nil {
@@ -77,7 +70,6 @@ func LockPath(repoRoot string) (string, error) {
 	return filepath.Join(dir, hex.EncodeToString(sum[:])+".lock"), nil
 }
 
-// CacheBaseDir returns $XDG_CACHE_HOME/rail, falling back to ~/.cache/rail.
 func CacheBaseDir() (string, error) {
 	base, err := xdgBase("XDG_CACHE_HOME", ".cache")
 	if err != nil {

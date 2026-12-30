@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -90,11 +91,11 @@ func validateSandboxEnv(env map[string]string, cacheDir string) (map[string]stri
 	}
 	out := make(map[string]string, len(env))
 	for k, v := range env {
-		if k == "" || strings.ContainsAny(k, "=\x00") || strings.ContainsRune(v, '\x00') {
+		if strings.ContainsRune(v, '\x00') {
 			return nil, fmt.Errorf("%w: malformed entry %q", ErrInvalidEnv, k)
 		}
-		if plan.IsForbiddenEnvKey(k) {
-			return nil, fmt.Errorf("%w: forbidden override %q", ErrInvalidEnv, k)
+		if err := plan.ValidateEnvKeyWithForbidden(k); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidEnv, err)
 		}
 		out[k] = plan.ExpandRailCache(v, cacheDir)
 	}
@@ -316,15 +317,16 @@ func sensitiveHostPaths(homeDir string) []string {
 		}
 	}
 
-	if xdgState := os.Getenv("XDG_STATE_HOME"); xdgState != "" {
+	// Per the XDG Base Directory spec, relative paths in XDG_* are invalid and ignored.
+	if xdgState := os.Getenv("XDG_STATE_HOME"); xdgState != "" && filepath.IsAbs(xdgState) {
 		add(filepath.Join(xdgState, "rail"))
 	}
-	if xdgConfig := os.Getenv("XDG_CONFIG_HOME"); xdgConfig != "" {
+	if xdgConfig := os.Getenv("XDG_CONFIG_HOME"); xdgConfig != "" && filepath.IsAbs(xdgConfig) {
 		for _, c := range maskedConfigDirs {
 			add(filepath.Join(xdgConfig, c))
 		}
 	}
-	if xdgData := os.Getenv("XDG_DATA_HOME"); xdgData != "" {
+	if xdgData := os.Getenv("XDG_DATA_HOME"); xdgData != "" && filepath.IsAbs(xdgData) {
 		add(filepath.Join(xdgData, "keyrings"))
 	}
 
@@ -371,12 +373,7 @@ func buildStandardEnvPairs(homeDir, tmpDir, cacheDir, safePATH string, extra map
 	if len(extra) == 0 {
 		return pairs
 	}
-	keys := make([]string, 0, len(extra))
-	for k := range extra {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
+	for _, k := range slices.Sorted(maps.Keys(extra)) {
 		pairs = append(pairs, [2]string{k, extra[k]})
 	}
 	return pairs

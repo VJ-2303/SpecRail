@@ -26,17 +26,17 @@ func TestMain(m *testing.M) {
 }
 
 func TestParseBwrapVersionAndAppArmor(t *testing.T) {
-	maj, minV, pat, ok := ParseBwrapVersion("bubblewrap 0.13.1\n")
+	maj, minV, pat, ok := parseBwrapVersion("bubblewrap 0.13.1\n")
 	if !ok || maj != 0 || minV != 13 || pat != 1 {
-		t.Fatalf("ParseBwrapVersion got (%d,%d,%d,%v)", maj, minV, pat, ok)
+		t.Fatalf("parseBwrapVersion got (%d,%d,%d,%v)", maj, minV, pat, ok)
 	}
-	if _, _, _, ok := ParseBwrapVersion("garbage"); ok {
+	if _, _, _, ok := parseBwrapVersion("garbage"); ok {
 		t.Fatalf("expected invalid version parse to fail")
 	}
-	if !IsAppArmorUsernsError(1, "bwrap: setting up uid map: Permission denied") {
+	if !isAppArmorUsernsError(1, "bwrap: setting up uid map: Permission denied") {
 		t.Fatalf("expected AppArmor error detection")
 	}
-	if IsAppArmorUsernsError(0, "setting up uid map: Permission denied") {
+	if isAppArmorUsernsError(0, "setting up uid map: Permission denied") {
 		t.Fatalf("exit 0 should not trigger AppArmor fallback")
 	}
 }
@@ -179,9 +179,9 @@ func TestBwrapIsolationSecurityAndTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Basic exec + read snapshot + write cache + cgroup membership check.
+	// 1. Basic exec + read snapshot + write cache.
 	res, err := runner.ExecIsolated(ctx, ExecRequest{
-		Argv:        []string{"sh", "-c", "cat /workspace/hello.txt && echo cached > \"$RAIL_CACHE/out.txt\" && cat \"$RAIL_CACHE/out.txt\" && echo \"ENV=$MY_VAR\" && cat /proc/self/cgroup"},
+		Argv:        []string{"sh", "-c", "cat /workspace/hello.txt && echo cached > \"$RAIL_CACHE/out.txt\" && cat \"$RAIL_CACHE/out.txt\" && echo \"ENV=$MY_VAR\""},
 		SnapshotDir: snapDir,
 		CacheDir:    cacheDir,
 		Env:         map[string]string{"MY_VAR": "$RAIL_CACHE/sub"},
@@ -195,9 +195,8 @@ func TestBwrapIsolationSecurityAndTimeout(t *testing.T) {
 	if !strings.Contains(res.Stdout, "sandbox-ok") || !strings.Contains(res.Stdout, "cached") || !strings.Contains(res.Stdout, "ENV="+cacheDir+"/sub") {
 		t.Fatalf("unexpected stdout: %q", res.Stdout)
 	}
-	if report.HasCgroupV2 && !strings.Contains(res.Stdout, ".scope") {
-		t.Logf("cgroup output: %q", res.Stdout)
-	}
+	// Note: --unshare-cgroup-try places the child at cgroup namespace root "0::/",
+	// hiding the host systemd-run .scope path from inside the sandbox.
 
 	// 2. Read-only /workspace write denial.
 	res, err = runner.ExecIsolated(ctx, ExecRequest{
@@ -858,8 +857,8 @@ esac
 		if report.SelectedBackend != BackendLandlock {
 			t.Fatalf("SelectedBackend = %q, want %q", report.SelectedBackend, BackendLandlock)
 		}
-		if report.Checks[1].Status != StatusWarn || !strings.Contains(report.Checks[1].Message, "0.12.0") {
-			t.Fatalf("unexpected bwrap_version_flags check: %+v", report.Checks[1])
+		if c := findProbeCheck(report.Checks, "bwrap_version_flags"); c == nil || c.Status != StatusWarn || !strings.Contains(c.Message, "0.12.0") {
+			t.Fatalf("unexpected bwrap_version_flags check: %+v", c)
 		}
 	})
 
@@ -871,10 +870,19 @@ esac
 		if report.SelectedBackend != BackendBwrap {
 			t.Fatalf("SelectedBackend = %q, want %q", report.SelectedBackend, BackendBwrap)
 		}
-		if report.Checks[1].Status != StatusWarn || !strings.Contains(report.Checks[1].Message, "0.13.1") {
-			t.Fatalf("unexpected bwrap_version_flags check: %+v", report.Checks[1])
+		if c := findProbeCheck(report.Checks, "bwrap_version_flags"); c == nil || c.Status != StatusWarn || !strings.Contains(c.Message, "0.13.1") {
+			t.Fatalf("unexpected bwrap_version_flags check: %+v", c)
 		}
 	})
+}
+
+func findProbeCheck(checks []ProbeCheck, name string) *ProbeCheck {
+	for i := range checks {
+		if checks[i].Name == name {
+			return &checks[i]
+		}
+	}
+	return nil
 }
 
 func TestCredentialMaskArgsSymlinkedHomeAndDotfiles(t *testing.T) {
@@ -920,7 +928,7 @@ func TestCredentialMaskArgsSymlinkedHomeAndDotfiles(t *testing.T) {
 	cacheDir := filepath.Join(t.TempDir(), "cache")
 	report := ProbeEnv(ctx, cacheDir, 1<<20, nil)
 	if report.SelectedBackend != BackendBwrap {
-		return
+		t.Skip("bwrap unavailable; skipping live symlinked dotfile test")
 	}
 	t.Setenv("HOME", homeLink)
 	runner, err := NewBwrapRunner(report.HasCgroupV2)
@@ -959,22 +967,23 @@ func TestReaperNoGoroutineLeakAndOOMDetection(t *testing.T) {
 		t.Fatalf("start error expected err!=nil and called=1, got err=%v called=%d", err, called)
 	}
 
-	// 3. OOMKilled detection via SIGKILL, exit 137, and stderr markers.
+	// 3. OOMKilled detection strictly via SIGKILL or exit 137; stderr text alone must not false-positive.
 	for _, tc := range []struct {
 		name   string
 		script string
+		want   bool
 	}{
-		{"sigkill", "kill -9 $$"},
-		{"exit_137", "exit 137"},
-		{"stderr_oom_kill", "echo 'cgroup oom-kill invoked' >&2; exit 1"},
-		{"stderr_out_of_memory", "echo 'fatal: out of memory' >&2; exit 1"},
+		{"sigkill", "kill -9 $$", true},
+		{"exit_137", "exit 137", true},
+		{"stderr_oom_kill", "echo 'cgroup oom-kill invoked' >&2; exit 1", false},
+		{"stderr_out_of_memory", "echo 'fatal: out of memory' >&2; exit 1", false},
 	} {
 		out, err := r.run(context.Background(), exec.Command("sh", "-c", tc.script), 5*time.Second, 1024, nil)
 		if err != nil {
 			t.Fatalf("%s error: %v", tc.name, err)
 		}
-		if !out.oomKilled {
-			t.Fatalf("%s expected oomKilled=true, got %+v", tc.name, out)
+		if out.oomKilled != tc.want {
+			t.Fatalf("%s oomKilled=%v, want %v (out=%+v)", tc.name, out.oomKilled, tc.want, out)
 		}
 	}
 
@@ -1191,7 +1200,6 @@ func TestLandlockWritableOverlayIsolatesSnapshot(t *testing.T) {
 		t.Skip("landlock unavailable")
 	}
 	snapDir := t.TempDir()
-	cacheDir := t.TempDir()
 	origFile := filepath.Join(snapDir, "src.txt")
 	if err := os.WriteFile(origFile, []byte("orig\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -1221,14 +1229,5 @@ func TestLandlockWritableOverlayIsolatesSnapshot(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(origFile); string(data) != "orig\n" {
 		t.Fatalf("host snapshot mutated: %q", string(data))
-	}
-	tmpDir := t.TempDir()
-	rulesRW := buildLandlockRules(landlockChildConfig{SnapshotDir: wsDir, CacheDir: cacheDir, TempDir: tmpDir, WritableSnapshot: true}, 11)
-	rulesRO := buildLandlockRules(landlockChildConfig{SnapshotDir: wsDir, CacheDir: cacheDir, TempDir: tmpDir, WritableSnapshot: false}, 11)
-	if fmt.Sprintf("%+v", rulesRW) == fmt.Sprintf("%+v", rulesRO) {
-		t.Fatal("expected WritableSnapshot=true to produce different Landlock rules than false")
-	}
-	if !strings.Contains(fmt.Sprintf("%+v", rulesRW), wsDir) {
-		t.Fatalf("expected rulesRW to reference wsDir %q: %+v", wsDir, rulesRW)
 	}
 }

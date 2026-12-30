@@ -60,6 +60,18 @@ func (s *thinkTagSplitter) Flush() (content, reasoning string) {
 	return rem, ""
 }
 
+// StripThinkTags removes inline <think>...</think> blocks (including an
+// unclosed trailing <think>) using the same splitter as SSE streaming.
+func StripThinkTags(s string) string {
+	if !strings.Contains(s, thinkOpenTag) {
+		return s
+	}
+	var sp thinkTagSplitter
+	vis, _ := sp.Feed(s)
+	tail, _ := sp.Flush()
+	return strings.TrimSpace(vis + tail)
+}
+
 func partialTagSuffixLen(s, tag string) int {
 	maxLen := min(len(s), len(tag)-1)
 	for n := maxLen; n > 0; n-- {

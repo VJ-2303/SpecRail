@@ -9,10 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os/exec"
 	"path"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,17 +27,15 @@ const (
 	defaultReadMaxBytes    = 36 * 1024
 	defaultSearchResults   = 50
 	maxSearchResults       = 200
+	maxSearchPerFile       = 10
+	maxSearchColumns       = 2000
 	maxMultilineMatchBytes = 2000
 	maxDiffOutputBytes     = 36 * 1024
 	maxToolResultBytes     = 48 * 1024
-	maxVerifyStdoutInTool  = 16 * 1024
+	maxVerifyStdoutInTool  = verifier.MaxVerifyOutputBytes
 	maxVerifyTimeoutSec    = 600
 	maxSearchStdoutBytes   = 4 * 1024 * 1024
-	maxEditReceiptBytes    = 1536
 )
-
-// Match toolRead's "%4d| " format strictly (space prefix, pipe+space or EOL).
-var reReadLinePrefix = regexp.MustCompile(`^ *\d+\|(?: |$)`)
 
 // ToolDefs returns the canonical, flat, lexicographically sorted 6-tool surface
 // (blocked, diff, edit, read, search, verify) with zero $ref/anyOf/oneOf and
@@ -86,7 +82,7 @@ func ToolDefs() []inference.ToolDef {
 			Type: "function",
 			Function: inference.FunctionDef{
 				Name:        "edit",
-				Description: "Atomically replace exact unique substrings, create a new file, or delete a regular file inside writable_globs.",
+				Description: "Atomically modify a file inside writable_globs. mode=replace requires non-empty edits and content=null; mode=create requires edits=[] and string content; mode=delete requires edits=[] and content=null.",
 				Parameters: jsontext.Value(`{
   "type": "object",
   "additionalProperties": false,
@@ -115,7 +111,7 @@ func ToolDefs() []inference.ToolDef {
 			Type: "function",
 			Function: inference.FunctionDef{
 				Name:        "read",
-				Description: "Read a line-numbered slice of a file (max 600 lines / 36 KB).",
+				Description: fmt.Sprintf("Read a line-numbered slice of a file (max %d lines / %d KB).", defaultReadMaxLines, defaultReadMaxBytes/1024),
 				Parameters: jsontext.Value(`{
   "type": "object",
   "additionalProperties": false,
@@ -132,7 +128,7 @@ func ToolDefs() []inference.ToolDef {
 			Type: "function",
 			Function: inference.FunctionDef{
 				Name:        "search",
-				Description: "Search repository files with ripgrep. Set files_only=true to list matching file paths (empty query lists files matching glob); multiline regexes with \\n auto-enable --multiline.",
+				Description: fmt.Sprintf("Search repository files (including dotfiles, excluding secrets/.git/node_modules) with ripgrep (up to %d matches per file). Set files_only=true to list matching file paths (empty query lists files matching glob); multiline regexes with \\n auto-enable --multiline.", maxSearchPerFile),
 				Parameters: jsontext.Value(`{
   "type": "object",
   "additionalProperties": false,
@@ -152,12 +148,12 @@ func ToolDefs() []inference.ToolDef {
 			Type: "function",
 			Function: inference.FunctionDef{
 				Name:        "verify",
-				Description: `Run the step verification gate in the isolated Linux sandbox. command_id: null or "verify" runs verify_cmd and regression_cmd; "verify_only" runs verify_cmd only; "regression" runs regression_cmd only. timeout_sec: default 120, max 600 (also bounded by step budget).`,
+				Description: fmt.Sprintf(`Run the step verification gate in the isolated Linux sandbox. command_id: null or "verify" runs verify_cmd and regression_cmd; "verify_only" runs verify_cmd only; "regression" runs regression_cmd only. timeout_sec: default 120, max %d (also bounded by step budget).`, maxVerifyTimeoutSec),
 				Parameters: jsontext.Value(`{
   "type": "object",
   "additionalProperties": false,
   "properties": {
-    "command_id": { "type": ["string", "null"] },
+    "command_id": { "type": ["string", "null"], "enum": ["verify", "verify_only", "regression", null] },
     "timeout_sec": { "type": ["integer", "null"] }
   },
   "required": ["command_id", "timeout_sec"]
@@ -180,6 +176,7 @@ type ToolOutput struct {
 	Content    string
 	OK         bool
 	EditOK     bool
+	EditedPath string
 	GateResult *verifier.GateResult
 	Blocked    *BlockedSignal
 }
@@ -190,10 +187,10 @@ type ToolRouter struct {
 	Policy       *plan.PolicyEngine
 	Verifier     *verifier.Verifier
 	ExcludePaths map[string]bool
+	Redact       func(string) string
 }
 
 // DispatchTool parses arguments strictly and executes a single tool call.
-// Calling this directly also powers rail qualify's protection probe.
 func (tr *ToolRouter) DispatchTool(ctx context.Context, tc inference.ToolCall) ToolOutput {
 	var out ToolOutput
 	switch tc.Function.Name {
@@ -217,6 +214,20 @@ func (tr *ToolRouter) DispatchTool(ctx context.Context, tc inference.ToolCall) T
 	}
 	out.Content = verifier.TruncateUTF8Prefix(out.Content, maxToolResultBytes, "\n... [output truncated]")
 	return out
+}
+
+func (tr *ToolRouter) isExcludedFromDiff(clean string) bool {
+	return workspace.IsGitInternalPath(clean) || tr.ExcludePaths[clean] || isSecretFilename(clean)
+}
+
+func (tr *ToolRouter) isForbiddenReadPath(clean string) string {
+	if workspace.IsGitInternalPath(clean) {
+		return "error: .git paths are forbidden"
+	}
+	if tr.ExcludePaths[clean] || isSecretFilename(clean) {
+		return "error: file is excluded from worker access"
+	}
+	return ""
 }
 
 func (tr *ToolRouter) toolBlocked(raw string) ToolOutput {
@@ -255,20 +266,15 @@ func (tr *ToolRouter) toolDiff(ctx context.Context, raw string) ToolOutput {
 			return ToolOutput{Content: "error: " + err.Error()}
 		}
 		relPath = path.Clean(*args.Path)
-		if workspace.IsGitInternalPath(relPath) {
-			return ToolOutput{Content: "error: .git paths are forbidden"}
-		}
-		if tr.ExcludePaths[relPath] {
-			return ToolOutput{Content: "error: file is excluded from worker access"}
+		if msg := tr.isForbiddenReadPath(relPath); msg != "" {
+			return ToolOutput{Content: msg}
 		}
 	}
 	diff, err := workspace.DiffVsHead(ctx, tr.WorktreeRoot.Dir(), relPath, args.Staged, !args.Staged)
 	if err != nil {
 		return ToolOutput{Content: "error: diff failed: " + err.Error()}
 	}
-	if len(tr.ExcludePaths) > 0 {
-		diff = workspace.StripExcludedDiffs(diff, tr.ExcludePaths)
-	}
+	diff = workspace.StripExcludedDiffsFunc(diff, tr.isExcludedFromDiff)
 	if strings.TrimSpace(diff) == "" {
 		return ToolOutput{Content: "(no diff)", OK: true}
 	}
@@ -291,11 +297,8 @@ func (tr *ToolRouter) toolRead(raw string) ToolOutput {
 		return ToolOutput{Content: "error: " + err.Error()}
 	}
 	clean := path.Clean(args.Path)
-	if workspace.IsGitInternalPath(clean) {
-		return ToolOutput{Content: "error: .git paths are forbidden"}
-	}
-	if tr.ExcludePaths[clean] {
-		return ToolOutput{Content: "error: file is excluded from worker access"}
+	if msg := tr.isForbiddenReadPath(clean); msg != "" {
+		return ToolOutput{Content: msg}
 	}
 	start, end := 1, 0
 	if args.StartLine != nil {
@@ -358,238 +361,263 @@ func (tr *ToolRouter) toolEdit(raw string) ToolOutput {
 
 	switch args.Mode {
 	case "create":
-		if args.Content == nil {
-			return ToolOutput{Content: "error: mode=create requires non-null content"}
-		}
-		if len(args.Edits) > 0 {
-			return ToolOutput{Content: "error: mode=create must pass empty edits array"}
-		}
-		if _, err := tr.WorktreeRoot.StatFile(clean); err == nil {
-			return ToolOutput{Content: fmt.Sprintf("error: file %s already exists; use mode=replace", clean)}
-		} else if !errors.Is(err, workspace.ErrNotFound) {
-			return ToolOutput{Content: "error: stat failed: " + err.Error()}
-		}
-		if err := tr.WorktreeRoot.WriteFileAtomic(clean, []byte(*args.Content), 0o644); err != nil {
-			return ToolOutput{Content: "error: create failed: " + err.Error()}
-		}
-		return ToolOutput{
-			Content: fmt.Sprintf("created %s (%d bytes)", clean, len(*args.Content)),
-			OK:      true,
-			EditOK:  true,
-		}
-
+		return tr.editCreate(clean, args)
 	case "replace":
-		if args.Content != nil && *args.Content != "" {
-			return ToolOutput{Content: "error: mode=replace requires null or empty content"}
-		}
-		if len(args.Edits) == 0 {
-			return ToolOutput{Content: "error: mode=replace requires at least one edit"}
-		}
-		origBytes, err := tr.WorktreeRoot.ReadFile(clean, 8<<20)
-		if err != nil {
-			return ToolOutput{Content: "error: read target failed: " + err.Error()}
-		}
-		if bytes.IndexByte(origBytes, 0) >= 0 {
-			return ToolOutput{Content: fmt.Sprintf("error: %s appears to be a binary file (contains NUL bytes); cannot edit in text mode", clean)}
-		}
-		fi, err := tr.WorktreeRoot.StatFile(clean)
-		if err != nil {
-			return ToolOutput{Content: "error: stat target failed: " + err.Error()}
-		}
-		origEOL, origEOFNL := workspace.DetectEOL(origBytes)
-		// For MIXED-EOL files, match and replace directly against raw bytes so
-		// untouched lines keep their exact original endings.
-		working := string(origBytes)
-		normalizeSpan := origEOL != workspace.LineEndingMixed
-		if normalizeSpan {
-			working = strings.ReplaceAll(working, "\r\n", "\n")
-		}
-		fileLines := splitIndexedLines(working)
-
-		// Validate ALL edits against original content before modifying any byte.
-		type span struct {
-			start, end int
-			newText    string
-		}
-		spans := make([]span, 0, len(args.Edits))
-		autoStrippedPrefixes := false
-		normalizedIndent := false
-		for i, e := range args.Edits {
-			if e.OldText == "" {
-				return ToolOutput{Content: fmt.Sprintf("error: edit[%d].old_text must not be empty", i)}
-			}
-			oldTarget := e.OldText
-			newTarget := e.NewText
-			if normalizeSpan {
-				oldTarget = strings.ReplaceAll(e.OldText, "\r\n", "\n")
-				newTarget = strings.ReplaceAll(e.NewText, "\r\n", "\n")
-			}
-			matches := findAllOccurrences(working, oldTarget)
-			if len(matches) == 0 {
-				if strippedOld, ok := stripReadLinePrefixes(oldTarget); ok {
-					candMatches := findAllOccurrences(working, strippedOld)
-					if len(candMatches) > 0 {
-						oldTarget = strippedOld
-						autoStrippedPrefixes = true
-						if strippedNew, okNew := stripReadLinePrefixes(newTarget); okNew {
-							newTarget = strippedNew
-						}
-						matches = candMatches
-					}
-				}
-			}
-			switch len(matches) {
-			case 0:
-				oldBody := oldTarget
-				oldHasTrailingNL := false
-				if !normalizeSpan && strings.HasSuffix(oldBody, "\r\n") {
-					oldBody = strings.TrimSuffix(oldBody, "\r\n")
-					oldHasTrailingNL = true
-				} else if strings.HasSuffix(oldBody, "\n") {
-					oldBody = strings.TrimSuffix(oldBody, "\n")
-					oldHasTrailingNL = true
-				}
-				oldLines := strings.Split(oldBody, "\n")
-				if !normalizeSpan {
-					for idx := range oldLines {
-						oldLines[idx] = strings.TrimSuffix(oldLines[idx], "\r")
-					}
-				}
-				trimmedMatches := findTrimmedMatches(fileLines, oldLines)
-				if len(trimmedMatches) == 1 {
-					mIdx := trimmedMatches[0]
-					endLine := fileLines[mIdx+len(oldLines)-1]
-					block := formatLineNumberedBlock(fileLines, mIdx, len(oldLines))
-					mismatchErr := fmt.Sprintf("error: edit[%d].old_text not found in %s: indentation mismatch — copy exact leading whitespace shown below:\n%s", i, clean, block)
-					if !normalizeSpan && strings.Contains(newTarget, "\n") {
-						return ToolOutput{Content: mismatchErr}
-					}
-					if oldHasTrailingNL && (endLine.eol == "" || (newTarget != "" && !strings.HasSuffix(newTarget, "\n"))) {
-						return ToolOutput{Content: mismatchErr}
-					}
-					mode, delta, ok := computeUniformIndentDelta(fileLines, mIdx, oldLines)
-					if !ok {
-						return ToolOutput{Content: mismatchErr}
-					}
-					adjustedNew, ok := applyIndentDelta(newTarget, mode, delta)
-					if !ok {
-						return ToolOutput{Content: mismatchErr}
-					}
-					spanEnd := endLine.start + len(endLine.content)
-					if oldHasTrailingNL {
-						spanEnd = endLine.end
-					}
-					spans = append(spans, span{start: fileLines[mIdx].start, end: spanEnd, newText: adjustedNew})
-					normalizedIndent = true
-					continue
-				}
-				if len(trimmedMatches) > 1 {
-					lineNums := make([]string, 0, len(trimmedMatches))
-					for _, idx := range trimmedMatches {
-						lineNums = append(lineNums, strconv.Itoa(idx+1))
-					}
-					return ToolOutput{
-						Content: fmt.Sprintf("error: edit[%d].old_text matched %d times in %s ignoring indentation (lines %s); include more surrounding context", i, len(trimmedMatches), clean, strings.Join(lineNums, ", ")),
-					}
-				}
-				hint := nearestLineHint(working, oldTarget)
-				return ToolOutput{
-					Content: fmt.Sprintf("error: edit[%d].old_text not found in %s%s", i, clean, hint),
-				}
-			case 1:
-				spans = append(spans, span{start: matches[0], end: matches[0] + len(oldTarget), newText: newTarget})
-			default:
-				lineNums := make([]string, 0, len(matches))
-				for _, idx := range matches {
-					lineNums = append(lineNums, strconv.Itoa(lineNumberAt(working, idx)))
-				}
-				return ToolOutput{
-					Content: fmt.Sprintf("error: edit[%d].old_text matched %d times in %s (lines %s); include more surrounding context", i, len(matches), clean, strings.Join(lineNums, ", ")),
-				}
-			}
-		}
-
-		// Sort spans and reject overlapping edits before applying.
-		slices.SortFunc(spans, func(a, b span) int {
-			if a.start != b.start {
-				return a.start - b.start
-			}
-			return a.end - b.end
-		})
-		for i := 1; i < len(spans); i++ {
-			if spans[i].start < spans[i-1].end {
-				return ToolOutput{Content: fmt.Sprintf("error: edits overlap in %s", clean)}
-			}
-		}
-
-		var outBuf strings.Builder
-		applied := make([][2]int, 0, len(spans))
-		cursor := 0
-		for _, sp := range spans {
-			outBuf.WriteString(working[cursor:sp.start])
-			newStart := outBuf.Len()
-			outBuf.WriteString(sp.newText)
-			newEnd := outBuf.Len()
-			applied = append(applied, [2]int{newStart, newEnd})
-			cursor = sp.end
-		}
-		outBuf.WriteString(working[cursor:])
-		resultText := outBuf.String()
-
-		var finalBytes []byte
-		if normalizeSpan {
-			finalBytes = workspace.NormalizeLineEndings([]byte(resultText), origEOL)
-		} else {
-			finalBytes = []byte(resultText)
-		}
-		_, newEOFNL := workspace.DetectEOL(finalBytes)
-
-		perm := fi.Mode.Perm()
-		if perm == 0 {
-			perm = 0o644
-		}
-		if err := tr.WorktreeRoot.WriteFileAtomic(clean, finalBytes, perm); err != nil {
-			return ToolOutput{Content: "error: atomic write failed: " + err.Error()}
-		}
-
-		msg := fmt.Sprintf("updated %s (%d edit(s), eol=%s)", clean, len(args.Edits), origEOL)
-		if autoStrippedPrefixes {
-			msg += " [auto-stripped read line prefixes]"
-		}
-		if normalizedIndent {
-			msg += " [normalized indentation]"
-		}
-		if origEOFNL != newEOFNL {
-			msg += fmt.Sprintf(" [warning: eof_newline changed %t -> %t]", origEOFNL, newEOFNL)
-		}
-		if len(args.Edits) <= 4 {
-			msg += buildEditReceipt(resultText, applied)
-		}
-		msg = verifier.TruncateUTF8Prefix(msg, maxEditReceiptBytes, "\n... [receipt truncated]")
-		return ToolOutput{Content: msg, OK: true, EditOK: true}
-
+		return tr.editReplace(clean, args)
 	case "delete":
-		if args.Content != nil && *args.Content != "" {
-			return ToolOutput{Content: "error: mode=delete requires null or empty content"}
-		}
-		if len(args.Edits) > 0 {
-			return ToolOutput{Content: "error: mode=delete must pass empty edits array"}
-		}
-		if err := tr.WorktreeRoot.RemoveFile(clean); err != nil {
-			if errors.Is(err, workspace.ErrNotFound) {
-				return ToolOutput{Content: fmt.Sprintf("error: file %s not found", clean)}
-			}
-			return ToolOutput{Content: "error: delete failed: " + err.Error()}
-		}
-		return ToolOutput{
-			Content: fmt.Sprintf("deleted %s", clean),
-			OK:      true,
-			EditOK:  true,
-		}
-
+		return tr.editDelete(clean, args)
 	default:
 		return ToolOutput{Content: fmt.Sprintf("error: invalid edit mode %q (expected replace, create, or delete)", args.Mode)}
 	}
+}
+
+func (tr *ToolRouter) editCreate(clean string, args editArgs) ToolOutput {
+	if args.Content == nil {
+		return ToolOutput{Content: "error: mode=create requires non-null content"}
+	}
+	if len(args.Edits) > 0 {
+		return ToolOutput{Content: "error: mode=create must pass empty edits array"}
+	}
+	if _, err := tr.WorktreeRoot.StatFile(clean); err == nil {
+		return ToolOutput{Content: fmt.Sprintf("error: file %s already exists; use mode=replace", clean)}
+	} else if !errors.Is(err, workspace.ErrNotFound) {
+		return ToolOutput{Content: "error: stat failed: " + err.Error()}
+	}
+	data := []byte(*args.Content)
+	if err := tr.WorktreeRoot.WriteFileAtomic(clean, data, 0o644); err != nil {
+		return ToolOutput{Content: "error: create failed: " + err.Error()}
+	}
+	return ToolOutput{
+		Content:    fmt.Sprintf("created %s (%d bytes)%s", clean, len(data), syntaxNote(clean, data)),
+		OK:         true,
+		EditOK:     true,
+		EditedPath: clean,
+	}
+}
+
+func (tr *ToolRouter) editDelete(clean string, args editArgs) ToolOutput {
+	if args.Content != nil && *args.Content != "" {
+		return ToolOutput{Content: "error: mode=delete requires null or empty content"}
+	}
+	if len(args.Edits) > 0 {
+		return ToolOutput{Content: "error: mode=delete must pass empty edits array"}
+	}
+	if err := tr.WorktreeRoot.RemoveFile(clean); err != nil {
+		if errors.Is(err, workspace.ErrNotFound) {
+			return ToolOutput{Content: fmt.Sprintf("error: file %s not found", clean)}
+		}
+		return ToolOutput{Content: "error: delete failed: " + err.Error()}
+	}
+	return ToolOutput{
+		Content:    fmt.Sprintf("deleted %s", clean),
+		OK:         true,
+		EditOK:     true,
+		EditedPath: clean,
+	}
+}
+
+type editSpan struct {
+	start, end int
+	newText    string
+}
+
+func (tr *ToolRouter) editReplace(clean string, args editArgs) ToolOutput {
+	if args.Content != nil && *args.Content != "" {
+		return ToolOutput{Content: "error: mode=replace requires null or empty content"}
+	}
+	if len(args.Edits) == 0 {
+		return ToolOutput{Content: "error: mode=replace requires at least one edit"}
+	}
+	origBytes, err := tr.WorktreeRoot.ReadFile(clean, 8<<20)
+	if err != nil {
+		return ToolOutput{Content: "error: read target failed: " + err.Error()}
+	}
+	if bytes.IndexByte(origBytes, 0) >= 0 {
+		return ToolOutput{Content: fmt.Sprintf("error: %s appears to be a binary file (contains NUL bytes); cannot edit in text mode", clean)}
+	}
+	fi, err := tr.WorktreeRoot.StatFile(clean)
+	if err != nil {
+		return ToolOutput{Content: "error: stat target failed: " + err.Error()}
+	}
+	origEOL, origEOFNL := workspace.DetectEOL(origBytes)
+	// For MIXED-EOL files, match and replace directly against raw bytes so
+	// untouched lines keep their exact original endings.
+	working := string(origBytes)
+	normalizeSpan := origEOL != workspace.LineEndingMixed
+	if normalizeSpan {
+		working = strings.ReplaceAll(working, "\r\n", "\n")
+	}
+	fileLines := splitIndexedLines(working)
+
+	spans, autoStrippedPrefixes, normalizedIndent, errMsg := resolveEditSpans(clean, working, fileLines, normalizeSpan, args.Edits)
+	if errMsg != "" {
+		return ToolOutput{Content: errMsg}
+	}
+
+	resultText, applied := applyEditSpans(working, spans)
+	var finalBytes []byte
+	if normalizeSpan {
+		finalBytes = workspace.NormalizeLineEndings([]byte(resultText), origEOL)
+	} else {
+		finalBytes = []byte(resultText)
+	}
+	_, newEOFNL := workspace.DetectEOL(finalBytes)
+
+	perm := fi.Mode.Perm()
+	if perm == 0 {
+		perm = 0o644
+	}
+	if err := tr.WorktreeRoot.WriteFileAtomic(clean, finalBytes, perm); err != nil {
+		return ToolOutput{Content: "error: atomic write failed: " + err.Error()}
+	}
+
+	msg := fmt.Sprintf("updated %s (%d edit(s), eol=%s)", clean, len(args.Edits), origEOL)
+	if autoStrippedPrefixes {
+		msg += " [auto-stripped read line prefixes]"
+	}
+	if normalizedIndent {
+		msg += " [normalized indentation]"
+	}
+	if origEOFNL != newEOFNL {
+		msg += fmt.Sprintf(" [warning: eof_newline changed %t -> %t]", origEOFNL, newEOFNL)
+	}
+	msg += syntaxNote(clean, finalBytes)
+	if len(args.Edits) <= 8 {
+		msg += buildEditReceipt(resultText, applied)
+	}
+	msg = verifier.TruncateUTF8Prefix(msg, maxEditReceiptBytes, "\n... [receipt truncated]")
+	return ToolOutput{Content: msg, OK: true, EditOK: true, EditedPath: clean}
+}
+
+func resolveEditSpans(clean, working string, fileLines []indexedLine, normalizeSpan bool, edits []editPatch) (spans []editSpan, autoStripped, normalizedIndent bool, errMsg string) {
+	spans = make([]editSpan, 0, len(edits))
+	for i, e := range edits {
+		if e.OldText == "" {
+			return nil, false, false, fmt.Sprintf("error: edit[%d].old_text must not be empty", i)
+		}
+		oldTarget := e.OldText
+		newTarget := e.NewText
+		if normalizeSpan {
+			oldTarget = strings.ReplaceAll(e.OldText, "\r\n", "\n")
+			newTarget = strings.ReplaceAll(e.NewText, "\r\n", "\n")
+		}
+		matches := findAllOccurrences(working, oldTarget)
+		if len(matches) == 0 {
+			if strippedOld, ok := stripReadLinePrefixes(oldTarget); ok {
+				if candMatches := findAllOccurrences(working, strippedOld); len(candMatches) > 0 {
+					oldTarget = strippedOld
+					autoStripped = true
+					if strippedNew, okNew := stripReadLinePrefixes(newTarget); okNew {
+						newTarget = strippedNew
+					}
+					matches = candMatches
+				}
+			}
+		}
+		switch len(matches) {
+		case 0:
+			sp, errText := resolveIndentFallback(i, clean, fileLines, normalizeSpan, oldTarget, newTarget)
+			if errText != "" {
+				return nil, false, false, errText
+			}
+			spans = append(spans, sp)
+			normalizedIndent = true
+		case 1:
+			spans = append(spans, editSpan{start: matches[0], end: matches[0] + len(oldTarget), newText: newTarget})
+		default:
+			lineIdxs := make([]int, 0, len(matches))
+			lineNums := make([]string, 0, len(matches))
+			for _, idx := range matches {
+				ln := lineNumberAt(working, idx)
+				lineIdxs = append(lineIdxs, ln-1)
+				lineNums = append(lineNums, strconv.Itoa(ln))
+			}
+			snippets := formatDisambigSnippets(fileLines, lineIdxs)
+			return nil, false, false, fmt.Sprintf("error: edit[%d].old_text matched %d times in %s (lines %s); include more surrounding context%s", i, len(matches), clean, strings.Join(lineNums, ", "), snippets)
+		}
+	}
+
+	slices.SortFunc(spans, func(a, b editSpan) int {
+		if a.start != b.start {
+			return a.start - b.start
+		}
+		return a.end - b.end
+	})
+	for i := 1; i < len(spans); i++ {
+		if spans[i].start < spans[i-1].end {
+			return nil, false, false, fmt.Sprintf("error: edits overlap in %s", clean)
+		}
+	}
+	return spans, autoStripped, normalizedIndent, ""
+}
+
+func resolveIndentFallback(i int, clean string, fileLines []indexedLine, normalizeSpan bool, oldTarget, newTarget string) (editSpan, string) {
+	oldBody := oldTarget
+	oldHasTrailingNL := false
+	if !normalizeSpan && strings.HasSuffix(oldBody, "\r\n") {
+		oldBody = strings.TrimSuffix(oldBody, "\r\n")
+		oldHasTrailingNL = true
+	} else if strings.HasSuffix(oldBody, "\n") {
+		oldBody = strings.TrimSuffix(oldBody, "\n")
+		oldHasTrailingNL = true
+	}
+	oldLines := strings.Split(oldBody, "\n")
+	if !normalizeSpan {
+		for idx := range oldLines {
+			oldLines[idx] = strings.TrimSuffix(oldLines[idx], "\r")
+		}
+	}
+	trimmedMatches := findTrimmedMatches(fileLines, oldLines)
+	if len(trimmedMatches) == 1 {
+		mIdx := trimmedMatches[0]
+		endLine := fileLines[mIdx+len(oldLines)-1]
+		block := formatLineNumberedBlock(fileLines, mIdx, len(oldLines))
+		mismatchErr := fmt.Sprintf("error: edit[%d].old_text not found in %s: indentation mismatch — copy exact leading whitespace shown below:\n%s", i, clean, block)
+		if !normalizeSpan && strings.Contains(newTarget, "\n") {
+			return editSpan{}, mismatchErr
+		}
+		if oldHasTrailingNL && (endLine.eol == "" || (newTarget != "" && !strings.HasSuffix(newTarget, "\n"))) {
+			return editSpan{}, mismatchErr
+		}
+		mode, delta, ok := computeUniformIndentDelta(fileLines, mIdx, oldLines)
+		if !ok {
+			return editSpan{}, mismatchErr
+		}
+		adjustedNew, ok := applyIndentDelta(newTarget, mode, delta)
+		if !ok {
+			return editSpan{}, mismatchErr
+		}
+		spanEnd := endLine.start + len(endLine.content)
+		if oldHasTrailingNL {
+			spanEnd = endLine.end
+		}
+		return editSpan{start: fileLines[mIdx].start, end: spanEnd, newText: adjustedNew}, ""
+	}
+	if len(trimmedMatches) > 1 {
+		lineNums := make([]string, 0, len(trimmedMatches))
+		for _, idx := range trimmedMatches {
+			lineNums = append(lineNums, strconv.Itoa(idx+1))
+		}
+		snippets := formatDisambigSnippets(fileLines, trimmedMatches)
+		return editSpan{}, fmt.Sprintf("error: edit[%d].old_text matched %d times in %s ignoring indentation (lines %s); include more surrounding context%s", i, len(trimmedMatches), clean, strings.Join(lineNums, ", "), snippets)
+	}
+	return editSpan{}, fmt.Sprintf("error: edit[%d].old_text not found in %s%s", i, clean, nearestLineHint(fileLines, oldTarget))
+}
+
+func applyEditSpans(working string, spans []editSpan) (string, [][2]int) {
+	var outBuf strings.Builder
+	applied := make([][2]int, 0, len(spans))
+	cursor := 0
+	for _, sp := range spans {
+		outBuf.WriteString(working[cursor:sp.start])
+		newStart := outBuf.Len()
+		outBuf.WriteString(sp.newText)
+		newEnd := outBuf.Len()
+		applied = append(applied, [2]int{newStart, newEnd})
+		cursor = sp.end
+	}
+	outBuf.WriteString(working[cursor:])
+	return outBuf.String(), applied
 }
 
 type searchArgs struct {
@@ -649,16 +677,17 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 	multiline := !args.FixedStrings && args.Query != "" && needsMultilineRegex(args.Query)
 	if args.FilesOnly {
 		if args.Query == "" {
-			rgArgs = []string{"--files", "--null", "--no-config"}
+			rgArgs = []string{"--files", "--null", "--no-config", "--hidden"}
 		} else {
-			rgArgs = []string{"--files-with-matches", "--null", "--no-config"}
+			rgArgs = []string{"--files-with-matches", "--null", "--no-config", "--hidden"}
 		}
 	} else {
 		rgArgs = []string{
 			"--json",
 			"--no-config",
-			"--max-count=10",
-			"--max-columns=240",
+			"--hidden",
+			fmt.Sprintf("--max-count=%d", maxSearchPerFile),
+			fmt.Sprintf("--max-columns=%d", maxSearchColumns),
 		}
 	}
 	// Place caller glob BEFORE mandatory '!' exclusions so ripgrep exclusions always win.
@@ -671,10 +700,17 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 	rgArgs = append(rgArgs,
 		"--glob", "!.git",
 		"--glob", "!node_modules",
-		"--glob", "!.env",
-		"--glob", "!.env.*",
-		"--glob", "!*.pem",
-		"--glob", "!*.key",
+		"--glob", "!.ssh",
+		"--glob", "!.aws",
+		"--glob", "!.gnupg",
+		"--glob", "!.npmrc",
+		"--glob", "!.netrc",
+		"--glob", "!.pypirc",
+		"--glob", "!.git-credentials",
+		"--glob", "!.[eE][nN][vV]",
+		"--glob", "!.[eE][nN][vV].*",
+		"--glob", "!*.[pP][eE][mM]",
+		"--glob", "!*.[kK][eE][yY]",
 	)
 	if args.Query != "" {
 		if args.FixedStrings {
@@ -712,90 +748,80 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 		return ToolOutput{Content: "error: search failed: " + err.Error()}
 	}
 
+	delim := byte('\n')
+	noun := "matches"
+	zeroMsg := "(0 matches)"
+	if args.FilesOnly {
+		delim = 0
+		noun = "files"
+		zeroMsg = "(0 files)"
+	}
+
 	var out strings.Builder
 	count := 0
 	bytesRead := 0
 	truncated := false
 	var readErr error
 	br := bufio.NewReaderSize(stdoutPipe, 32*1024)
-	if args.FilesOnly {
-		for {
-			rec, rerr := br.ReadBytes(0)
-			bytesRead += len(rec)
-			rawPath := string(bytes.TrimSuffix(rec, []byte{0}))
-			if rawPath != "" {
+
+	emitItem := func(rawRel, formatted string) bool {
+		p := path.Clean(strings.TrimPrefix(rawRel, "./"))
+		if tr.isForbiddenReadPath(p) != "" {
+			return false
+		}
+		if count >= limit {
+			fmt.Fprintf(&out, "... [capped at %d %s]\n", limit, noun)
+			truncated = true
+			cancelSearch()
+			return true
+		}
+		out.WriteString(formatted)
+		out.WriteByte('\n')
+		count++
+		return false
+	}
+
+	for {
+		rec, rerr := br.ReadBytes(delim)
+		bytesRead += len(rec)
+		if args.FilesOnly {
+			if rawPath := string(bytes.TrimSuffix(rec, []byte{0})); rawPath != "" {
 				p := path.Clean(strings.TrimPrefix(rawPath, "./"))
-				if !tr.ExcludePaths[p] && !isSecretFilename(p) && !workspace.IsGitInternalPath(p) {
-					if count >= limit {
-						fmt.Fprintf(&out, "... [capped at %d files]\n", limit)
-						truncated = true
-						cancelSearch()
+				if emitItem(rawPath, p) {
+					break
+				}
+			}
+		} else if len(bytes.TrimSpace(rec)) > 0 {
+			var env rgEnvelope
+			if err := jsonv2.Unmarshal(rec, &env); err == nil && env.Type == "match" {
+				// Skip non-UTF8 matches emitted under lines.bytes cleanly.
+				if env.Data.Lines.Bytes == "" && env.Data.Path.Text != "" {
+					p := path.Clean(strings.TrimPrefix(env.Data.Path.Text, "./"))
+					text := strings.TrimRight(env.Data.Lines.Text, "\r\n")
+					if multiline {
+						text = verifier.TruncateUTF8Prefix(text, maxMultilineMatchBytes, "...")
+					}
+					if emitItem(env.Data.Path.Text, fmt.Sprintf("%s:%d: %s", p, env.Data.LineNumber, text)) {
 						break
 					}
-					out.WriteString(p)
-					out.WriteByte('\n')
-					count++
 				}
-			}
-			if bytesRead >= maxSearchStdoutBytes {
-				fmt.Fprintf(&out, "... [search output capped]\n")
-				truncated = true
-				cancelSearch()
-				break
-			}
-			if rerr != nil {
-				if !errors.Is(rerr, io.EOF) {
-					readErr = rerr
-				}
-				break
 			}
 		}
-	} else {
-		for {
-			line, rerr := br.ReadBytes('\n')
-			bytesRead += len(line)
-			if len(bytes.TrimSpace(line)) > 0 {
-				var env rgEnvelope
-				if err := jsonv2.Unmarshal(line, &env); err == nil && env.Type == "match" {
-					// Skip non-UTF8 matches emitted under lines.bytes cleanly.
-					if env.Data.Lines.Bytes == "" && env.Data.Path.Text != "" {
-						p := path.Clean(strings.TrimPrefix(env.Data.Path.Text, "./"))
-						if !tr.ExcludePaths[p] && !isSecretFilename(p) && !workspace.IsGitInternalPath(p) {
-							if count >= limit {
-								fmt.Fprintf(&out, "... [capped at %d matches]\n", limit)
-								truncated = true
-								cancelSearch()
-								break
-							}
-							text := strings.TrimRight(env.Data.Lines.Text, "\r\n")
-							if multiline {
-								text = verifier.TruncateUTF8Prefix(text, maxMultilineMatchBytes, "...")
-							}
-							fmt.Fprintf(&out, "%s:%d: %s\n", p, env.Data.LineNumber, text)
-							count++
-						}
-					}
-				}
+		if bytesRead >= maxSearchStdoutBytes {
+			fmt.Fprintf(&out, "... [search output capped]\n")
+			truncated = true
+			cancelSearch()
+			break
+		}
+		if rerr != nil {
+			if !errors.Is(rerr, io.EOF) {
+				readErr = rerr
 			}
-			if bytesRead >= maxSearchStdoutBytes {
-				fmt.Fprintf(&out, "... [search output capped]\n")
-				truncated = true
-				cancelSearch()
-				break
-			}
-			if rerr != nil {
-				if !errors.Is(rerr, io.EOF) {
-					readErr = rerr
-				}
-				break
-			}
+			break
 		}
 	}
+
 	waitErr := cmd.Wait()
-	zeroMsg := "(0 matches)"
-	if args.FilesOnly {
-		zeroMsg = "(0 files)"
-	}
 	if !truncated {
 		if err := ctx.Err(); err != nil {
 			return ToolOutput{Content: "error: search canceled: " + err.Error()}
@@ -859,7 +885,11 @@ func (tr *ToolRouter) toolVerify(ctx context.Context, raw string) ToolOutput {
 	}
 	b.WriteByte('\n')
 	if res.ErrorTail != "" {
-		tail := verifier.TruncateHeadTailUTF8(res.ErrorTail, maxVerifyStdoutInTool)
+		tail := res.ErrorTail
+		if tr.Redact != nil {
+			tail = tr.Redact(tail)
+		}
+		tail = verifier.TruncateHeadTailUTF8(tail, maxVerifyStdoutInTool)
 		b.WriteString(tail)
 		b.WriteByte('\n')
 	}
@@ -868,336 +898,4 @@ func (tr *ToolRouter) toolVerify(ctx context.Context, raw string) ToolOutput {
 		OK:         res.Outcome == verifier.OutcomePassed,
 		GateResult: res,
 	}
-}
-
-func findAllOccurrences(haystack, needle string) []int {
-	if needle == "" {
-		return nil
-	}
-	var out []int
-	off := 0
-	for {
-		idx := strings.Index(haystack[off:], needle)
-		if idx < 0 {
-			return out
-		}
-		out = append(out, off+idx)
-		off += idx + 1
-	}
-}
-
-func lineNumberAt(s string, byteIdx int) int {
-	return 1 + strings.Count(s[:byteIdx], "\n")
-}
-
-type indexedLine struct {
-	start   int
-	end     int
-	content string
-	eol     string
-}
-
-func splitIndexedLines(s string) []indexedLine {
-	if s == "" {
-		return nil
-	}
-	var out []indexedLine
-	start := 0
-	for start < len(s) {
-		nl := strings.IndexByte(s[start:], '\n')
-		if nl < 0 {
-			content := s[start:]
-			eol := ""
-			if strings.HasSuffix(content, "\r") {
-				content = strings.TrimSuffix(content, "\r")
-				eol = "\r"
-			}
-			out = append(out, indexedLine{start: start, end: len(s), content: content, eol: eol})
-			break
-		}
-		end := start + nl + 1
-		content := s[start : start+nl]
-		eol := "\n"
-		if strings.HasSuffix(content, "\r") {
-			content = strings.TrimSuffix(content, "\r")
-			eol = "\r\n"
-		}
-		out = append(out, indexedLine{start: start, end: end, content: content, eol: eol})
-		start = end
-	}
-	return out
-}
-
-func stripReadLinePrefixes(s string) (string, bool) {
-	lines := strings.Split(s, "\n")
-	stripped := make([]string, len(lines))
-	matchedCount := 0
-	for i, line := range lines {
-		if strings.TrimRight(line, "\r") == "" {
-			stripped[i] = line
-			continue
-		}
-		loc := reReadLinePrefix.FindStringIndex(line)
-		if loc == nil {
-			return s, false
-		}
-		matchedCount++
-		stripped[i] = line[loc[1]:]
-	}
-	// Require at least 2 prefixed non-empty lines to avoid accidentally stripping
-	// legitimate single-line pipe expressions (e.g., "1|2").
-	if matchedCount < 2 {
-		return s, false
-	}
-	out := strings.Join(stripped, "\n")
-	if out == "" {
-		return s, false
-	}
-	return out, true
-}
-
-func findTrimmedMatches(fileLines []indexedLine, oldLines []string) []int {
-	if len(oldLines) == 0 || len(oldLines) > len(fileLines) {
-		return nil
-	}
-	hasNonEmpty := false
-	oldTrimmed := make([]string, len(oldLines))
-	for i, l := range oldLines {
-		t := strings.TrimSpace(l)
-		if t != "" {
-			hasNonEmpty = true
-		}
-		oldTrimmed[i] = t
-	}
-	if !hasNonEmpty {
-		return nil
-	}
-	var out []int
-	for i := 0; i <= len(fileLines)-len(oldTrimmed); i++ {
-		match := true
-		for j, want := range oldTrimmed {
-			if strings.TrimSpace(fileLines[i+j].content) != want {
-				match = false
-				break
-			}
-		}
-		if match {
-			out = append(out, i)
-		}
-	}
-	return out
-}
-
-func leadingWhitespace(s string) string {
-	i := 0
-	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
-		i++
-	}
-	return s[:i]
-}
-
-func trailingWhitespace(s string) string {
-	i := len(s)
-	for i > 0 && (s[i-1] == ' ' || s[i-1] == '\t') {
-		i--
-	}
-	return s[i:]
-}
-
-func computeUniformIndentDelta(fileLines []indexedLine, matchIdx int, oldLines []string) (int, string, bool) {
-	mode := 0
-	delta := ""
-	seen := false
-	for j, oldLine := range oldLines {
-		if strings.TrimSpace(oldLine) == "" {
-			continue
-		}
-		fileLine := fileLines[matchIdx+j].content
-		if trailingWhitespace(fileLine) != trailingWhitespace(oldLine) {
-			return 0, "", false
-		}
-		fIndent := leadingWhitespace(fileLine)
-		oIndent := leadingWhitespace(oldLine)
-		var curMode int
-		var curDelta string
-		switch {
-		case fIndent == oIndent:
-			curMode = 0
-			curDelta = ""
-		case strings.HasPrefix(fIndent, oIndent):
-			curMode = 1
-			curDelta = fIndent[len(oIndent):]
-		case strings.HasPrefix(oIndent, fIndent):
-			curMode = -1
-			curDelta = oIndent[len(fIndent):]
-		default:
-			return 0, "", false
-		}
-		if !seen {
-			seen = true
-			mode = curMode
-			delta = curDelta
-			continue
-		}
-		if curMode != mode || curDelta != delta {
-			return 0, "", false
-		}
-	}
-	if !seen || mode == 0 || delta == "" {
-		return 0, "", false
-	}
-	return mode, delta, true
-}
-
-func applyIndentDelta(newText string, mode int, delta string) (string, bool) {
-	if newText == "" || mode == 0 || delta == "" {
-		return newText, true
-	}
-	// Never rewrite indentation inside multiline raw/triple-quoted/heredoc literals.
-	if mode > 0 {
-		for _, delim := range []string{"`", `"""`, `'''`, "<<"} {
-			if strings.Contains(newText, delim) {
-				return "", false
-			}
-		}
-	}
-	deltaHasTab := strings.ContainsRune(delta, '\t')
-	deltaHasSpace := strings.ContainsRune(delta, ' ')
-	lines := strings.Split(newText, "\n")
-	for i, line := range lines {
-		if strings.TrimSpace(strings.TrimRight(line, "\r")) == "" {
-			continue
-		}
-		if mode > 0 {
-			// Refuse shifts that would mix tabs and spaces on indented lines.
-			if (deltaHasTab && strings.HasPrefix(line, " ")) || (deltaHasSpace && strings.HasPrefix(line, "\t")) {
-				return "", false
-			}
-			lines[i] = delta + line
-			continue
-		}
-		if !strings.HasPrefix(line, delta) {
-			return "", false
-		}
-		lines[i] = line[len(delta):]
-	}
-	return strings.Join(lines, "\n"), true
-}
-
-func formatLineNumberedBlock(fileLines []indexedLine, startIdx, count int) string {
-	endIdx := min(startIdx+count, len(fileLines))
-	var b strings.Builder
-	for i := startIdx; i < endIdx; i++ {
-		fmt.Fprintf(&b, "%4d| %s\n", i+1, fileLines[i].content)
-	}
-	return verifier.TruncateUTF8Prefix(strings.TrimSuffix(b.String(), "\n"), 1200, "\n... [block truncated]")
-}
-
-func buildEditReceipt(resultText string, applied [][2]int) string {
-	if resultText == "" || len(applied) == 0 {
-		return ""
-	}
-	lines := strings.Split(resultText, "\n")
-	if strings.HasSuffix(resultText, "\n") && len(lines) > 0 {
-		lines = lines[:len(lines)-1]
-	}
-	if len(lines) == 0 {
-		return ""
-	}
-	type win struct{ start, end int }
-	wins := make([]win, 0, len(applied))
-	for _, sp := range applied {
-		sIdx := min(sp[0], len(resultText))
-		eIdx := min(sp[1], len(resultText))
-		if eIdx > sIdx && resultText[eIdx-1] == '\n' {
-			eIdx--
-		}
-		startLine := lineNumberAt(resultText, sIdx)
-		endLine := lineNumberAt(resultText, eIdx)
-		lo := max(1, startLine-2)
-		hi := min(len(lines), endLine+2)
-		if len(wins) > 0 && lo <= wins[len(wins)-1].end {
-			wins[len(wins)-1].end = max(wins[len(wins)-1].end, hi)
-		} else {
-			wins = append(wins, win{start: lo, end: hi})
-		}
-	}
-	var b strings.Builder
-	for _, w := range wins {
-		fmt.Fprintf(&b, "\n--- lines %d-%d ---\n", w.start, w.end)
-		for ln := w.start; ln <= w.end; ln++ {
-			text := strings.TrimSuffix(lines[ln-1], "\r")
-			fmt.Fprintf(&b, "%4d| %s\n", ln, text)
-		}
-	}
-	return b.String()
-}
-
-// nearestLineHint returns a short similarity hint pointing at the closest
-// matching window when edit.old_text misses verbatim.
-func nearestLineHint(content, needle string) string {
-	fileLines := strings.Split(content, "\n")
-	needleLines := strings.Split(needle, "\n")
-	if len(fileLines) == 0 || len(needleLines) == 0 {
-		return ""
-	}
-	win := len(needleLines)
-	if win > len(fileLines) {
-		win = len(fileLines)
-	}
-	needleNorm := strings.TrimSpace(strings.Join(needleLines, "\n"))
-	if needleNorm == "" {
-		return ""
-	}
-	needleTokens := tokenSet(needleNorm)
-
-	bestScore := 0.0
-	bestStart := 0
-	for i := 0; i <= len(fileLines)-win; i++ {
-		cand := strings.TrimSpace(strings.Join(fileLines[i:i+win], "\n"))
-		score := jaccardScore(needleTokens, tokenSet(cand))
-		if score > bestScore {
-			bestScore = score
-			bestStart = i
-		}
-	}
-	if bestScore < 0.25 {
-		return ""
-	}
-	end := min(bestStart+win, len(fileLines))
-	snippet := strings.Join(fileLines[bestStart:end], "\n")
-	snippet = verifier.TruncateUTF8Prefix(snippet, 400, "...")
-	return fmt.Sprintf(" (closest match at lines %d-%d, similarity=%.0f%%):\n%s", bestStart+1, end, math.Round(bestScore*100), snippet)
-}
-
-func tokenSet(s string) map[string]struct{} {
-	fields := strings.Fields(s)
-	out := make(map[string]struct{}, len(fields))
-	for _, f := range fields {
-		out[f] = struct{}{}
-	}
-	return out
-}
-
-func jaccardScore(a, b map[string]struct{}) float64 {
-	if len(a) == 0 && len(b) == 0 {
-		return 1
-	}
-	if len(a) == 0 || len(b) == 0 {
-		return 0
-	}
-	inter := 0
-	for k := range a {
-		if _, ok := b[k]; ok {
-			inter++
-		}
-	}
-	union := len(a) + len(b) - inter
-	return float64(inter) / float64(union)
-}
-
-func isSecretFilename(clean string) bool {
-	base := path.Base(clean)
-	return base == ".env" || strings.HasPrefix(base, ".env.") ||
-		strings.HasSuffix(base, ".pem") || strings.HasSuffix(base, ".key")
 }

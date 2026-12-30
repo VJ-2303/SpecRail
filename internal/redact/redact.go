@@ -111,8 +111,6 @@ func New(environ []string, extraSecrets ...string) *Redactor {
 	return &Redactor{trie: root}
 }
 
-// NewFromEnv builds a Redactor from the current process environment plus any
-// extraSecrets.
 func NewFromEnv(extraSecrets ...string) *Redactor {
 	return New(os.Environ(), extraSecrets...)
 }
@@ -216,6 +214,9 @@ func (r *Redactor) RedactBytes(b []byte) []byte {
 // contains a secret) value-by-value, and re-marshals it so the output is
 // guaranteed to be valid JSON. Numbers are preserved via json.Number.
 func (r *Redactor) RedactJSON(raw []byte) ([]byte, error) {
+	if r == nil {
+		return nil, errors.New("redact: nil redactor")
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var value any

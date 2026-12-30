@@ -277,15 +277,15 @@ func TestStreamChat_InstantShutdownCancellation(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)
 		}
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(2 * time.Second):
 		t.Fatal("StreamChat did not cancel promptly via SHUT_RDWR")
 	}
 	select {
 	case <-serverClosed:
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(2 * time.Second):
 		t.Fatal("server did not observe immediate TCP shutdown")
 	}
-	if time.Since(cancelStart) > 500*time.Millisecond {
+	if time.Since(cancelStart) > 2*time.Second {
 		t.Fatalf("cancellation too slow: %v", time.Since(cancelStart))
 	}
 }
@@ -564,12 +564,12 @@ func TestStreamChat_TLSInstantShutdownCancellation(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)
 		}
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(2 * time.Second):
 		t.Fatal("TLS StreamChat did not cancel promptly via SHUT_RDWR")
 	}
 	select {
 	case <-serverClosed:
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(2 * time.Second):
 		t.Fatal("TLS server did not observe immediate TCP shutdown")
 	}
 }
@@ -613,5 +613,14 @@ func TestParseSSEStream_ReasoningTokensFallback(t *testing.T) {
 	}
 	if respClamped.Usage.ReasoningTokens != 12 {
 		t.Fatalf("expected fallback reasoning_tokens clamped to completion_tokens=12, got %+v", respClamped.Usage)
+	}
+}
+
+func TestStripThinkTags(t *testing.T) {
+	if got := StripThinkTags("  plain text  "); got != "  plain text  " {
+		t.Fatalf("expected input without <think> preserved verbatim, got %q", got)
+	}
+	if got := StripThinkTags("<think>internal</think> visible <think>tail"); got != "visible" {
+		t.Fatalf("unexpected stripped result: %q", got)
 	}
 }

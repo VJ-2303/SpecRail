@@ -31,7 +31,6 @@ var (
 	ErrPendingCommitMismatch = errors.New("store: pending commit mismatch")
 )
 
-// Run statuses.
 const (
 	RunStatusPreparing = "preparing"
 	RunStatusRunning   = "running"
@@ -40,14 +39,12 @@ const (
 	RunStatusStopped   = "stopped"
 )
 
-// Step statuses.
 const (
 	StepStatusPending   = "pending"
 	StepStatusActive    = "active"
 	StepStatusCompleted = "completed"
 )
 
-// Reasoning effort values accepted by local endpoints.
 const (
 	ReasoningOff   = "off"
 	ReasoningLow   = "low"
@@ -55,7 +52,6 @@ const (
 	ReasoningXHigh = "xhigh"
 )
 
-// Attempt outcomes.
 const (
 	OutcomePassed      = "passed"
 	OutcomeFailed      = "failed"
@@ -67,13 +63,11 @@ const (
 	OutcomeInterrupted = "interrupted"
 )
 
-// Usage event sources.
 const (
 	UsageSourceServer    = "server"
 	UsageSourceEstimated = "estimated"
 )
 
-// PauseReasonInterrupted is recorded by MarkInterruptedRunsPaused.
 const PauseReasonInterrupted = "interrupted"
 
 //go:embed schema/*.sql
@@ -175,9 +169,7 @@ func enableOFDLocking() error {
 		switch {
 		case err == nil:
 		case errors.Is(err, sqlite.ErrOFDLockingUnavailable):
-			// Graceful fallback to POSIX locks.
 		case errors.Is(err, sqlite.ErrOFDLockingTooLate) && sqlite.OFDLockingEnabled():
-			// Already enabled earlier in this process.
 		default:
 			ofdErr = fmt.Errorf("store: enable OFD locking: %w", err)
 		}
@@ -276,6 +268,19 @@ func verifyPragmas(ctx context.Context, db *sql.DB, label string) error {
 	return nil
 }
 
+func checkSchemaVersion(v int, where string) error {
+	if v == schemaVersion {
+		return nil
+	}
+	if v > schemaVersion {
+		return fmt.Errorf("store: database schema version %d is newer than supported version %d%s", v, schemaVersion, where)
+	}
+	if v != 0 {
+		return fmt.Errorf("store: unsupported database schema version %d%s", v, where)
+	}
+	return nil
+}
+
 func (s *Store) migrate(ctx context.Context) error {
 	schemaSQL, err := schemaFS.ReadFile("schema/001_init.sql")
 	if err != nil {
@@ -288,11 +293,8 @@ func (s *Store) migrate(ctx context.Context) error {
 	if current == schemaVersion {
 		return nil
 	}
-	if current > schemaVersion {
-		return fmt.Errorf("store: database schema version %d is newer than supported version %d", current, schemaVersion)
-	}
-	if current != 0 {
-		return fmt.Errorf("store: unsupported database schema version %d", current)
+	if err := checkSchemaVersion(current, ""); err != nil {
+		return err
 	}
 	if err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
 		var inside int
@@ -302,8 +304,8 @@ func (s *Store) migrate(ctx context.Context) error {
 		if inside == schemaVersion {
 			return nil
 		}
-		if inside != 0 {
-			return fmt.Errorf("store: unsupported database schema version %d inside migration tx", inside)
+		if err := checkSchemaVersion(inside, " inside migration tx"); err != nil {
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, string(schemaSQL)); err != nil {
 			return fmt.Errorf("store: apply schema: %w", err)
@@ -341,7 +343,6 @@ func (s *Store) withImmediateTx(ctx context.Context, fn func(tx *sql.Tx) error) 
 	return nil
 }
 
-// SQLiteVersion returns the SQLite library version reported at Open.
 func (s *Store) SQLiteVersion() string {
 	if s == nil {
 		return ""
@@ -349,7 +350,6 @@ func (s *Store) SQLiteVersion() string {
 	return s.ver
 }
 
-// Close closes the reader and writer pools. It is safe to call multiple times.
 func (s *Store) Close() error {
 	if s == nil {
 		return nil

@@ -41,7 +41,7 @@ func ResolveCanonicalPath(p string) (string, error) {
 	var resolved []string
 	queue := strings.Split(raw, sep)
 	symlinks := 0
-	const maxSymlinks = 255
+	const maxSymlinks = 40
 	for len(queue) > 0 {
 		comp := queue[0]
 		queue = queue[1:]

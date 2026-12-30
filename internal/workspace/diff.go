@@ -8,10 +8,19 @@ import (
 const diffMnemonicPrefixes = "abcwio12"
 
 // StripExcludedDiffs removes unified diff sections whose source or destination
-// path appears in excluded. It handles quoted C-escaped Git paths, paths with
-// spaces, mnemonic prefixes (a/b, c/w, i/o, 1/2), /dev/null, and Binary files lines.
+// path appears in excluded.
 func StripExcludedDiffs(diff string, excluded map[string]bool) string {
 	if diff == "" || len(excluded) == 0 {
+		return diff
+	}
+	return StripExcludedDiffsFunc(diff, func(p string) bool { return excluded[p] })
+}
+
+// StripExcludedDiffsFunc removes unified diff sections for which drop(path)
+// returns true. It handles quoted C-escaped Git paths, paths with spaces,
+// mnemonic prefixes (a/b, c/w, i/o, 1/2), /dev/null, and Binary files lines.
+func StripExcludedDiffsFunc(diff string, drop func(string) bool) string {
+	if diff == "" || drop == nil {
 		return diff
 	}
 	lines := strings.Split(diff, "\n")
@@ -26,7 +35,7 @@ func StripExcludedDiffs(diff string, excluded map[string]bool) string {
 		for j < len(lines) && !strings.HasPrefix(lines[j], "diff --git ") {
 			j++
 		}
-		if !diffSectionExcluded(lines[i:j], excluded) {
+		if !diffSectionExcluded(lines[i:j], drop) {
 			kept = append(kept, lines[i:j]...)
 		}
 		i = j
@@ -34,7 +43,56 @@ func StripExcludedDiffs(diff string, excluded map[string]bool) string {
 	return strings.Join(kept, "\n")
 }
 
-func diffSectionExcluded(section []string, excluded map[string]bool) bool {
+// StripExcludedDiffStat removes `git diff --stat` lines naming any excluded path
+// and drops the trailing summary line when any entry was filtered so counts stay accurate.
+func StripExcludedDiffStat(stat string, excluded map[string]bool) string {
+	if stat == "" || len(excluded) == 0 {
+		return stat
+	}
+	return StripExcludedDiffStatFunc(stat, func(p string) bool { return excluded[p] })
+}
+
+// StripExcludedDiffStatFunc removes `git diff --stat --no-renames` lines for
+// which drop(path) returns true and drops the trailing summary line if any line
+// was removed.
+func StripExcludedDiffStatFunc(stat string, drop func(string) bool) string {
+	if stat == "" || drop == nil {
+		return stat
+	}
+	lines := strings.Split(stat, "\n")
+	kept := make([]string, 0, len(lines))
+	keptIsSummaryCandidate := make([]bool, 0, len(lines))
+	dropped := false
+	for _, line := range lines {
+		sep := strings.LastIndex(line, " | ")
+		if sep < 0 {
+			kept = append(kept, line)
+			trim := strings.TrimSpace(line)
+			keptIsSummaryCandidate = append(keptIsSummaryCandidate, strings.Contains(trim, "file changed") || strings.Contains(trim, "files changed"))
+			continue
+		}
+		name := parseDiffHeaderToken(line[:sep])
+		if name != "" && drop(name) {
+			dropped = true
+			continue
+		}
+		kept = append(kept, line)
+		keptIsSummaryCandidate = append(keptIsSummaryCandidate, false)
+	}
+	if !dropped {
+		return stat
+	}
+	out := make([]string, 0, len(kept))
+	for i, line := range kept {
+		if keptIsSummaryCandidate[i] {
+			continue
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
+func diffSectionExcluded(section []string, drop func(string) bool) bool {
 	for _, line := range section {
 		if strings.HasPrefix(line, "@@") {
 			break
@@ -42,20 +100,20 @@ func diffSectionExcluded(section []string, excluded map[string]bool) bool {
 		switch {
 		case strings.HasPrefix(line, "diff --git "):
 			a, b := splitDiffGitHeader(strings.TrimPrefix(line, "diff --git "))
-			if (a != "" && excluded[a]) || (b != "" && excluded[b]) {
+			if (a != "" && drop(a)) || (b != "" && drop(b)) {
 				return true
 			}
 		case strings.HasPrefix(line, "--- "):
-			if p := parseDiffFileLine(strings.TrimPrefix(line, "--- ")); p != "" && excluded[p] {
+			if p := parseDiffFileLine(strings.TrimPrefix(line, "--- ")); p != "" && drop(p) {
 				return true
 			}
 		case strings.HasPrefix(line, "+++ "):
-			if p := parseDiffFileLine(strings.TrimPrefix(line, "+++ ")); p != "" && excluded[p] {
+			if p := parseDiffFileLine(strings.TrimPrefix(line, "+++ ")); p != "" && drop(p) {
 				return true
 			}
 		case strings.HasPrefix(line, "Binary files ") && strings.HasSuffix(line, " differ"):
 			body := strings.TrimSuffix(strings.TrimPrefix(line, "Binary files "), " differ")
-			if a, b, ok := splitBinaryFilesLine(body); ok && (excluded[a] || excluded[b]) {
+			if a, b, ok := splitBinaryFilesLine(body); ok && (drop(a) || drop(b)) {
 				return true
 			}
 		}
@@ -162,6 +220,10 @@ func splitDiffGitHeader(rest string) (string, string) {
 			i++
 			for i < len(rest) {
 				if rest[i] == '\\' {
+					if i+1 >= len(rest) {
+						i++
+						break
+					}
 					i += 2
 					continue
 				}

@@ -89,18 +89,12 @@ type StreamDelta struct {
 
 // ChatRequest configures a single streaming chat completion turn.
 type ChatRequest struct {
-	ModelID                          string
-	Messages                         []Message
-	Tools                            []ToolDef
-	ReasoningEffort                  ReasoningEffort
-	MaxOutputTokens                  int
-	Temperature                      *float64
-	TopP                             *float64
-	TopK                             *int
-	PreserveThinking                 *bool
-	MirrorEffortInChatTemplateKwargs *bool
-	CachePrompt                      *bool
-	OnDelta                          func(StreamDelta)
+	Messages         []Message
+	Tools            []ToolDef
+	ReasoningEffort  ReasoningEffort
+	MaxOutputTokens  int
+	PreserveThinking *bool
+	OnDelta          func(StreamDelta)
 }
 
 // ChatResponse is the fully assembled result of one streaming chat turn.

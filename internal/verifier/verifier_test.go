@@ -531,7 +531,7 @@ func TestMaterializeOracleTestsConflictsAndIdempotency(t *testing.T) {
 }
 
 func TestPreEditAbnormalExitOutcomes(t *testing.T) {
-	dir, sha, root := initTestRepo(t, map[string]string{"src.go": "package p\n"})
+	_, sha, root := initTestRepo(t, map[string]string{"src.go": "package p\n"})
 	step := plan.Step{
 		ID:            "s1",
 		Objective:     "o",
@@ -577,7 +577,6 @@ func TestPreEditAbnormalExitOutcomes(t *testing.T) {
 			}
 		})
 	}
-	_ = dir
 }
 
 func TestRunGate_NewUntrackedFileDrift(t *testing.T) {

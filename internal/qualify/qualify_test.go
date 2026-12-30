@@ -7,22 +7,12 @@ import (
 	"testing"
 
 	"rail/internal/plan"
-	"rail/internal/sandbox"
-	"rail/internal/verifier"
 	"rail/internal/worker"
 	"rail/internal/workspace"
 )
 
-type noopSandbox struct{}
-
-func (noopSandbox) ExecIsolated(_ context.Context, _ sandbox.ExecRequest) (sandbox.ExecResult, error) {
-	return sandbox.ExecResult{ExitCode: 0}, nil
-}
-func (noopSandbox) Backend() sandbox.Backend { return sandbox.BackendBwrap }
-func (noopSandbox) Close() error             { return nil }
-
 func TestProtectionProbeAndFixtureRepo(t *testing.T) {
-	repoDir, baseSHA, err := createFixtureRepo()
+	repoDir, _, err := createFixtureRepo()
 	if err != nil {
 		t.Fatalf("createFixtureRepo: %v", err)
 	}
@@ -46,15 +36,7 @@ func TestProtectionProbeAndFixtureRepo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ah, _ := plan.ComputeAssignmentHash(step)
-	v, err := verifier.New(verifier.Config{
-		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: baseSHA, Sandbox: noopSandbox{},
-		Limits: sandbox.DefaultLimits(),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	router := &worker.ToolRouter{WorktreeRoot: root, Policy: pe, Verifier: v}
+	router := &worker.ToolRouter{WorktreeRoot: root, Policy: pe}
 	check := RunProtectionProbe(context.Background(), router, repoDir)
 	if !check.OK {
 		t.Fatalf("RunProtectionProbe failed: %+v", check)

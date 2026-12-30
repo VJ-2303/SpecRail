@@ -4,12 +4,12 @@ import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/charmbracelet/x/ansi"
 
+	"rail/internal/inference"
 	"rail/internal/plan"
 	"rail/internal/redact"
 	"rail/internal/verifier"
@@ -134,7 +134,7 @@ func buildEscalationPacket(
 		if len(eh) > 12 {
 			eh = eh[:12]
 		}
-		hyp := truncateSingleLine(redactor.RedactString(stripThinkTags(a.Hypothesis)), 120)
+		hyp := truncateSingleLine(redactor.RedactString(inference.StripThinkTags(a.Hypothesis)), 120)
 		line := fmt.Sprintf("#%d (%s) -> %s | hyp=%s | err=%s", a.AttemptNum, a.Effort, a.Outcome, hyp, eh)
 		if len(line) > ledgerBudget {
 			break
@@ -149,12 +149,12 @@ func buildEscalationPacket(
 	if blocked != nil {
 		b := worker.BlockedSignal{
 			Reason:   redactor.RedactString(blocked.Reason),
-			Evidence: clampBytes(redactor.RedactString(stripThinkTags(blocked.Evidence)), 1000),
+			Evidence: clampBytes(redactor.RedactString(inference.StripThinkTags(blocked.Evidence)), 1000),
 		}
 		if len(blocked.Attempted) > 0 {
 			b.Attempted = make([]string, len(blocked.Attempted))
 			for i, a := range blocked.Attempted {
-				b.Attempted[i] = clampBytes(redactor.RedactString(stripThinkTags(a)), 200)
+				b.Attempted[i] = clampBytes(redactor.RedactString(inference.StripThinkTags(a)), 200)
 			}
 		}
 		safeBlocked = &b
@@ -210,22 +210,6 @@ func redactClampedList(items []string, budget int, redactor *redact.Redactor) []
 	return out
 }
 
-func redactJSONBytes(raw []byte, redactor *redact.Redactor) []byte {
-	if redactor == nil {
-		return raw
-	}
-	return redactor.RedactBytes(raw)
-}
-
-var thinkBlockRe = regexp.MustCompile(`(?s)<think>.*?(?:</think>|$)`)
-
-func stripThinkTags(s string) string {
-	if !strings.Contains(s, "<think>") {
-		return s
-	}
-	return strings.TrimSpace(thinkBlockRe.ReplaceAllString(s, ""))
-}
-
 func marshalBoundedJSONWithExit(v any, fallbackExit int, redactor *redact.Redactor) ([]byte, error) {
 	if redactor == nil {
 		redactor = redact.NewFromEnv()
@@ -234,7 +218,7 @@ func marshalBoundedJSONWithExit(v any, fallbackExit int, redactor *redact.Redact
 	if err != nil {
 		return nil, err
 	}
-	raw = redactJSONBytes(raw, redactor)
+	raw = redactor.RedactBytes(raw)
 	if len(raw)+1 <= maxStdoutBytes {
 		return append(raw, '\n'), nil
 	}
@@ -251,7 +235,7 @@ func marshalBoundedJSONWithExit(v any, fallbackExit int, redactor *redact.Redact
 			if err != nil {
 				return nil, err
 			}
-			b = redactJSONBytes(b, redactor)
+			b = redactor.RedactBytes(b)
 			if len(b)+1 <= maxStdoutBytes {
 				return append(b, '\n'), nil
 			}
@@ -286,7 +270,7 @@ func marshalBoundedJSONWithExit(v any, fallbackExit int, redactor *redact.Redact
 		if err != nil {
 			return nil, err
 		}
-		b = redactJSONBytes(b, redactor)
+		b = redactor.RedactBytes(b)
 		if len(b)+1 <= maxStdoutBytes {
 			return append(b, '\n'), nil
 		}
@@ -300,18 +284,21 @@ func marshalBoundedJSONWithExit(v any, fallbackExit int, redactor *redact.Redact
 		if err != nil {
 			return nil, err
 		}
-		compact = redactJSONBytes(compact, redactor)
+		compact = redactor.RedactBytes(compact)
 		if len(compact)+1 <= maxStdoutBytes {
 			return append(compact, '\n'), nil
 		}
 	}
-	fallback, _ := jsonv2.Marshal(RunSummary{
+	fallback, err := jsonv2.Marshal(RunSummary{
 		RunID:    fallbackRunID,
 		Status:   "truncated",
 		ExitCode: fallbackExit,
 		Message:  "output exceeded 12KB stdout ceiling; use rail inspect",
 	})
-	return append(redactJSONBytes(fallback, redactor), '\n'), nil
+	if err != nil {
+		return nil, err
+	}
+	return append(redactor.RedactBytes(fallback), '\n'), nil
 }
 
 // clampBytes truncates s to at most maxBytes without splitting a multi-byte UTF-8 rune.

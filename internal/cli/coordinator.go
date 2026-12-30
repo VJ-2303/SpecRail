@@ -279,7 +279,7 @@ func (c *coordinator) runNew(ctx context.Context, sigCtx context.Context, repoRo
 		}
 		cleanupCtx := context.Background()
 		if runRowCreated {
-			reason := "init_failed"
+			reason := verifier.PauseInitFailed
 			summary := "run initialization failed before loop started"
 			code := ExitInfra
 			c.warnDB("mark failed init run stopped", c.db.UpdateRunStatus(cleanupCtx, runID, store.RunStatusStopped, &reason, &summary, &code))
@@ -318,7 +318,7 @@ func (c *coordinator) runNew(ctx context.Context, sigCtx context.Context, repoRo
 	}
 	runRowCreated = true
 
-	redactedPlanJSON := redactJSONBytes(rawPlan, c.redactor)
+	redactedPlanJSON := c.redactor.RedactBytes(rawPlan)
 	revID, err := c.db.InsertPlanRevision(ctx, runID, 1, string(redactedPlanJSON))
 	if err != nil {
 		return infraSummary(runID, "", "insert plan revision: "+err.Error())
@@ -329,7 +329,7 @@ func (c *coordinator) runNew(ctx context.Context, sigCtx context.Context, repoRo
 	}
 
 	cleanupWorktree = false
-	return c.executeLoop(ctx, sigCtx, runRow, revID, p, wtInfo.Path, wtInfo.IncludedPaths, maxSteps)
+	return c.executeLoop(ctx, sigCtx, runRow, revID, p, wtInfo.Path, wtInfo.IncludedPaths, maxSteps, nil)
 }
 
 func (c *coordinator) resumeRun(ctx context.Context, sigCtx context.Context, runID, updatedPlanPath string, extendBudgetS float64) (int, any) {
@@ -342,11 +342,10 @@ func (c *coordinator) resumeRun(ctx context.Context, sigCtx context.Context, run
 		return infraSummary("", "", err.Error())
 	}
 
-	// Re-enforce config-outside-repo against the run's actual RepoRoot.
-	if cfgPath, cerr := config.DefaultConfigPath(); cerr == nil {
-		if _, lerr := config.Load(cfgPath, runRow.RepoRoot); errors.Is(lerr, config.ErrConfigInsideRepo) {
-			return infraSummary(runID, "", lerr.Error())
-		}
+	if cfgPath, cerr := config.DefaultConfigPath(); cerr != nil {
+		c.warnArtifact("resolve default config path", cerr)
+	} else if _, lerr := config.Load(cfgPath, runRow.RepoRoot); errors.Is(lerr, config.ErrConfigInsideRepo) {
+		return infraSummary(runID, "", lerr.Error())
 	}
 
 	lockPath, err := config.LockPath(runRow.RepoRoot)
@@ -388,16 +387,23 @@ func (c *coordinator) resumeRun(ctx context.Context, sigCtx context.Context, run
 		}
 	}
 	if runRow.PauseReason != nil && *runRow.PauseReason == pauseReasonReconciliationMismatch {
+		summary := ""
+		if runRow.PauseSummary != nil {
+			summary = *runRow.PauseSummary
+		}
 		return ExitPaused, RunSummary{
 			RunID:       runRow.RunID,
 			Status:      store.RunStatusPaused,
 			ExitCode:    ExitPaused,
 			PauseReason: pauseReasonReconciliationMismatch,
-			Message:     c.redactor.RedactString(derefStr(runRow.PauseSummary)),
+			Message:     c.redactor.RedactString(summary),
 		}
 	}
 
-	excludePaths := decodeIncludedPaths(runRow.IncludedPathsJSON)
+	excludePaths, decErr := decodeIncludedPaths(runRow.IncludedPathsJSON)
+	if decErr != nil {
+		return infraSummary(runID, "", "decode included_paths_json: "+decErr.Error())
+	}
 
 	rev, err := c.db.GetLatestPlanRevision(ctx, runID)
 	if err != nil {
@@ -426,7 +432,6 @@ func (c *coordinator) resumeRun(ctx context.Context, sigCtx context.Context, run
 	revID := rev.RevisionID
 	revNum := rev.RevNum
 
-	// Determine updated plan & whether the active step's assignment_hash changed.
 	var (
 		mergedPlan        *plan.Plan
 		assignmentChanged bool
@@ -474,7 +479,6 @@ func (c *coordinator) resumeRun(ctx context.Context, sigCtx context.Context, run
 		mergedPlan = merged
 	}
 
-	// Verify protected_hashes_json integrity when resuming an unchanged active step.
 	if !assignmentChanged && runRow.ActiveStepIndex < len(existingPlan.Steps) {
 		if code, payload, paused := c.checkProtectedHashesOnResume(ctx, *runRow, revID, existingPlan.Steps[runRow.ActiveStepIndex], len(existingPlan.Steps), wtPath, excludePaths, art); paused {
 			return code, payload
@@ -506,7 +510,7 @@ func (c *coordinator) resumeRun(ctx context.Context, sigCtx context.Context, run
 		if merr != nil {
 			return infraSummary(runID, "", "marshal merged plan: "+merr.Error())
 		}
-		safeMerged := redactJSONBytes(rawMerged, c.redactor)
+		safeMerged := c.redactor.RedactBytes(rawMerged)
 		revNum++
 		revID, err = c.db.InsertPlanRevision(ctx, runID, revNum, string(safeMerged))
 		if err != nil {
@@ -533,7 +537,7 @@ func (c *coordinator) resumeRun(ctx context.Context, sigCtx context.Context, run
 		return infraSummary(runID, "", "update run status to running: "+err.Error())
 	}
 	runRow.Status = store.RunStatusRunning
-	return c.executeLoop(ctx, sigCtx, *runRow, revID, activePlan, wtPath, excludePaths, 0)
+	return c.executeLoop(ctx, sigCtx, *runRow, revID, activePlan, wtPath, excludePaths, 0, art)
 }
 
 func (c *coordinator) checkProtectedHashesOnResume(
@@ -567,7 +571,11 @@ func (c *coordinator) checkProtectedHashesOnResume(
 		code := ExitPaused
 		c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
 		c.warnArtifact("event", art.appendEvent(map[string]any{"event": "protected_hash_mismatch", "step_id": step.ID, "reason": reason}))
-		pkt := buildEscalationPacket(runRow.RunID, runRow.CurrentRevision, runRow.ActiveStepIndex, step, st.FailedAttempts, c.cfg.Inference.Attempt1ReasoningEffort, reason, "", "", nil, nil, "", detail, nil, nil, c.redactor)
+		effort := c.cfg.Inference.Attempt1ReasoningEffort
+		if st.FailedAttempts > 0 {
+			effort = c.cfg.Inference.RetryReasoningEffort
+		}
+		pkt := buildEscalationPacket(runRow.RunID, runRow.CurrentRevision, runRow.ActiveStepIndex, step, st.FailedAttempts, effort, reason, "", "", nil, nil, "", detail, nil, nil, c.redactor)
 		return ExitPaused, pkt, true
 	}
 	if len(expected) == 0 {
@@ -615,6 +623,8 @@ func (c *coordinator) checkProtectedHashesOnResume(
 	diffStat, dserr := workspace.DiffStatVsHead(ctx, wtPath)
 	if dserr != nil {
 		c.warnArtifact("resume diffstat", dserr)
+	} else if len(excludePaths) > 0 {
+		diffStat = workspace.StripExcludedDiffStat(diffStat, excludePaths)
 	}
 	effort := c.cfg.Inference.Attempt1ReasoningEffort
 	if st.FailedAttempts > 0 {
@@ -658,6 +668,206 @@ func (c *coordinator) seedStepStates(ctx context.Context, runID string, revID in
 	return nil
 }
 
+type runEnv struct {
+	art          *artifactWriter
+	releaseCache func() error
+	cacheDir     string
+	runner       sandbox.Runner
+	client       *inference.Client
+	wtRoot       *workspace.Root
+}
+
+func (e *runEnv) close() {
+	if e.wtRoot != nil {
+		_ = e.wtRoot.Close()
+	}
+	if e.runner != nil {
+		_ = e.runner.Close()
+	}
+	if e.releaseCache != nil {
+		_ = e.releaseCache()
+	}
+}
+
+func (c *coordinator) prepareRunEnv(ctx context.Context, runRow store.Run, wtPath string, existingArt *artifactWriter) (*runEnv, int, *RunSummary) {
+	art := existingArt
+	if art == nil {
+		runsDir, err := config.RunsDir()
+		if err != nil {
+			code, s := infraSummary(runRow.RunID, "", err.Error())
+			return nil, code, &s
+		}
+		art, err = newArtifactWriter(runsDir, runRow.RunID, c.redactor)
+		if err != nil {
+			code, s := infraSummary(runRow.RunID, "", err.Error())
+			return nil, code, &s
+		}
+	}
+
+	cacheBase, err := config.CacheBaseDir()
+	if err != nil {
+		code, s := infraSummary(runRow.RunID, "", err.Error())
+		return nil, code, &s
+	}
+	cacheDir, releaseCache, err := sandbox.AcquireCacheDir(cacheBase, runRow.RepoRoot, c.cfg.Budgets.CacheMaxBytes)
+	if err != nil {
+		code, s := infraSummary(runRow.RunID, "", err.Error())
+		return nil, code, &s
+	}
+	env := &runEnv{art: art, cacheDir: cacheDir, releaseCache: releaseCache}
+
+	envReport := sandbox.ProbeEnv(ctx, cacheBase, c.cfg.Budgets.CacheMaxBytes, nil)
+	if !envReport.OK {
+		reason := verifier.PauseInfraUnavailable
+		summary := c.redactor.RedactString("sandbox environment probe failed")
+		code := ExitInfra
+		c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
+		env.close()
+		_, s := infraSummary(runRow.RunID, reason, summary)
+		return nil, ExitInfra, &s
+	}
+	runner, err := sandbox.NewRunner(envReport)
+	if err != nil {
+		env.close()
+		code, s := infraSummary(runRow.RunID, "", err.Error())
+		return nil, code, &s
+	}
+	env.runner = runner
+
+	client, err := newInferenceClient(c.cfg, c.apiKey)
+	if err != nil {
+		env.close()
+		code, s := infraSummary(runRow.RunID, "", err.Error())
+		return nil, code, &s
+	}
+	env.client = client
+
+	wtRoot, err := workspace.OpenRoot(wtPath)
+	if err != nil {
+		env.close()
+		code, s := infraSummary(runRow.RunID, "", err.Error())
+		return nil, code, &s
+	}
+	env.wtRoot = wtRoot
+	return env, 0, nil
+}
+
+type stepHistory struct {
+	priorAttemptNum     int
+	priorIdleResets     int
+	priorNoChangeResets int
+	priorRecords        []worker.AttemptRecord
+	initialErrorTail    string
+	initialDiff         string
+}
+
+type attemptReport struct {
+	StepID      string                    `json:"step_id"`
+	Attempt     int                       `json:"attempt"`
+	Effort      inference.ReasoningEffort `json:"effort"`
+	Outcome     verifier.Outcome          `json:"outcome"`
+	Hypothesis  string                    `json:"hypothesis"`
+	ErrorHash   string                    `json:"error_hash"`
+	ErrorTail   string                    `json:"error_tail"`
+	TurnsUsed   int                       `json:"turns_used"`
+	ExitCode    int                       `json:"exit_code,omitempty"`
+	CommandArgv []string                  `json:"command_argv,omitempty"`
+	Blocked     *worker.BlockedSignal     `json:"blocked,omitempty"`
+}
+
+func (c *coordinator) loadStepHistory(
+	ctx context.Context,
+	runRow store.Run,
+	stepIdx int,
+	assignmentHash string,
+	startingFailed int,
+	preLabel string,
+	preRes *verifier.GateResult,
+	wtPath string,
+	excludePaths map[string]bool,
+) stepHistory {
+	h := stepHistory{priorAttemptNum: startingFailed}
+	if preLabel == "red" && preRes != nil {
+		h.initialErrorTail = c.redactor.RedactString(preRes.ErrorTail)
+	}
+	stepSuffix := fmt.Sprintf(":%d", stepIdx)
+	// Match by (run_id, step_index, assignment_hash) so cosmetic-rename resumes
+	// (new step_pk, same step index and assignment_hash) preserve reset/attempt
+	// accounting without colliding across distinct steps or objective changes.
+	prevAtts, aerr := c.db.ListAttemptsForRun(ctx, runRow.RunID)
+	if aerr != nil {
+		c.warnDB("list attempts for run", aerr)
+	} else {
+		for _, a := range prevAtts {
+			if a.AssignmentHash != assignmentHash || !strings.HasSuffix(a.StepPK, stepSuffix) {
+				continue
+			}
+			if a.AttemptNum > h.priorAttemptNum {
+				h.priorAttemptNum = a.AttemptNum
+			}
+			switch a.Outcome {
+			case store.OutcomeReset:
+				h.priorIdleResets++
+			case store.OutcomeNoChange:
+				h.priorNoChangeResets++
+			}
+			var rep attemptReport
+			if a.ReportPath != nil && *a.ReportPath != "" {
+				rep = c.readAttemptReport(*a.ReportPath)
+			}
+			if a.Outcome == store.OutcomeFailed && rep.ErrorTail != "" {
+				h.initialErrorTail = rep.ErrorTail
+			}
+			eh := ""
+			if a.ErrorHash != nil {
+				eh = *a.ErrorHash
+			}
+			h.priorRecords = append(h.priorRecords, worker.AttemptRecord{
+				AttemptNum: a.AttemptNum,
+				Effort:     inference.ReasoningEffort(a.ReasoningEffort),
+				Outcome:    verifier.Outcome(a.Outcome),
+				Hypothesis: rep.Hypothesis,
+				ErrorHash:  eh,
+				ErrorTail:  rep.ErrorTail,
+				TurnsUsed:  a.TurnsUsed,
+				Blocked:    rep.Blocked,
+			})
+		}
+	}
+	if h.priorAttemptNum > 0 {
+		if dt, derr := workspace.DiffVsHead(ctx, wtPath, "", false, true); derr != nil {
+			c.warnArtifact("initial resume diff", derr)
+		} else if strings.TrimSpace(dt) != "" {
+			if len(excludePaths) > 0 {
+				dt = workspace.StripExcludedDiffs(dt, excludePaths)
+			}
+			h.initialDiff = c.redactor.RedactString(dt)
+		}
+	}
+	return h
+}
+
+func (c *coordinator) pauseBudget(runRow store.Run, idx, totalSteps int, committedSHAs []string, reason, summary, nextCmd string) (int, RunSummary) {
+	code := ExitBudget
+	c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
+	return ExitBudget, RunSummary{
+		RunID:         runRow.RunID,
+		RequestID:     runRow.RequestID,
+		Status:        store.RunStatusPaused,
+		ExitCode:      ExitBudget,
+		Branch:        runRow.BranchName,
+		BaseCommit:    runRow.BaseCommit,
+		CurrentCommit: runRow.CurrentCommit,
+		CommittedSHAs: committedSHAs,
+		Revision:      runRow.CurrentRevision,
+		ActiveStep:    idx,
+		TotalSteps:    totalSteps,
+		PauseReason:   reason,
+		Message:       summary,
+		NextCmd:       nextCmd,
+	}
+}
+
 func (c *coordinator) executeLoop(
 	ctx context.Context,
 	sigCtx context.Context,
@@ -667,50 +877,13 @@ func (c *coordinator) executeLoop(
 	wtPath string,
 	excludePaths map[string]bool,
 	maxSteps int,
+	existingArt *artifactWriter,
 ) (int, any) {
-	runsDir, err := config.RunsDir()
-	if err != nil {
-		return infraSummary(runRow.RunID, "", err.Error())
+	env, errCode, errSummary := c.prepareRunEnv(ctx, runRow, wtPath, existingArt)
+	if env == nil {
+		return errCode, *errSummary
 	}
-	art, err := newArtifactWriter(runsDir, runRow.RunID, c.redactor)
-	if err != nil {
-		return infraSummary(runRow.RunID, "", err.Error())
-	}
-
-	cacheBase, err := config.CacheBaseDir()
-	if err != nil {
-		return infraSummary(runRow.RunID, "", err.Error())
-	}
-	cacheDir, releaseCache, err := sandbox.AcquireCacheDir(cacheBase, runRow.RepoRoot, c.cfg.Budgets.CacheMaxBytes)
-	if err != nil {
-		return infraSummary(runRow.RunID, "", err.Error())
-	}
-	defer func() { _ = releaseCache() }()
-
-	envReport := sandbox.ProbeEnv(ctx, cacheBase, c.cfg.Budgets.CacheMaxBytes, nil)
-	if !envReport.OK {
-		reason := verifier.PauseInfraUnavailable
-		summary := c.redactor.RedactString("sandbox environment probe failed")
-		code := ExitInfra
-		c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
-		return infraSummary(runRow.RunID, reason, summary)
-	}
-	runner, err := sandbox.NewRunner(envReport)
-	if err != nil {
-		return infraSummary(runRow.RunID, "", err.Error())
-	}
-	defer func() { _ = runner.Close() }()
-
-	client, err := newInferenceClient(c.cfg, c.apiKey)
-	if err != nil {
-		return infraSummary(runRow.RunID, "", err.Error())
-	}
-
-	wtRoot, err := workspace.OpenRoot(wtPath)
-	if err != nil {
-		return infraSummary(runRow.RunID, "", err.Error())
-	}
-	defer func() { _ = wtRoot.Close() }()
+	defer env.close()
 
 	var committedSHAs []string
 	stepsRan := 0
@@ -720,26 +893,12 @@ func (c *coordinator) executeLoop(
 			return c.handleCancellation(sigCtx, runRow, len(p.Steps), committedSHAs)
 		}
 		if maxSteps > 0 && stepsRan >= maxSteps {
-			reason := "max_steps_reached"
-			code := ExitBudget
-			summary := fmt.Sprintf("reached --max-steps=%d at step %d/%d", maxSteps, idx+1, len(p.Steps))
-			c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
-			return ExitBudget, RunSummary{
-				RunID:         runRow.RunID,
-				RequestID:     runRow.RequestID,
-				Status:        store.RunStatusPaused,
-				ExitCode:      ExitBudget,
-				Branch:        runRow.BranchName,
-				BaseCommit:    runRow.BaseCommit,
-				CurrentCommit: runRow.CurrentCommit,
-				CommittedSHAs: committedSHAs,
-				Revision:      runRow.CurrentRevision,
-				ActiveStep:    idx,
-				TotalSteps:    len(p.Steps),
-				PauseReason:   reason,
-				Message:       summary,
-				NextCmd:       fmt.Sprintf("rail resume %s --json --wall-budget 100s", runRow.RunID),
-			}
+			return c.pauseBudget(
+				runRow, idx, len(p.Steps), committedSHAs,
+				verifier.PauseMaxStepsReached,
+				fmt.Sprintf("reached --max-steps=%d at step %d/%d", maxSteps, idx+1, len(p.Steps)),
+				fmt.Sprintf("rail resume %s --json --wall-budget 100s", runRow.RunID),
+			)
 		}
 
 		stepStart := time.Now()
@@ -767,99 +926,33 @@ func (c *coordinator) executeLoop(
 		}
 
 		ver, err := verifier.New(verifier.Config{
-			WorktreeRoot:   wtRoot,
+			WorktreeRoot:   env.wtRoot,
 			Policy:         pe,
 			Step:           step,
 			AssignmentHash: ah,
 			CheckpointSHA:  runRow.CurrentCommit,
-			CacheDir:       cacheDir,
+			CacheDir:       env.cacheDir,
 			ExcludePaths:   excludePaths,
-			Sandbox:        runner,
+			Sandbox:        env.runner,
 			Limits:         sandbox.DefaultLimits(),
-			LookupCache: func(lctx context.Context, assignmentHash, candidateHash string) (*verifier.GateResult, bool, error) {
-				att, err := c.db.FindCachedAttempt(lctx, runRow.RunID, assignmentHash, candidateHash)
-				if errors.Is(err, store.ErrNotFound) || att == nil {
-					return nil, false, nil
-				}
-				if err != nil {
-					return nil, false, err
-				}
-				switch att.Outcome {
-				case store.OutcomePassed, store.OutcomeFailed, store.OutcomeNoChange:
-					var eh, et string
-					if att.ErrorHash != nil {
-						eh = *att.ErrorHash
-					}
-					if att.Outcome == store.OutcomeFailed && att.ReportPath != nil && *att.ReportPath != "" {
-						_, et = c.readAttemptReport(*att.ReportPath)
-					}
-					return &verifier.GateResult{
-						Outcome:       verifier.Outcome(att.Outcome),
-						CandidateHash: candidateHash,
-						ErrorHash:     eh,
-						ErrorTail:     et,
-						RegressionRan: len(step.RegressionCmd) > 0 && att.Outcome == store.OutcomePassed,
-					}, true, nil
-				default:
-					return nil, false, nil
-				}
-			},
+			LookupCache:    c.makeCacheLookup(runRow.RunID, step),
 		})
 		if err != nil {
 			return infraSummary(runRow.RunID, "", err.Error())
 		}
 
-		preRes, preErr := ver.RunPreEdit(ctx)
-		preLabel := "skip"
-		if preErr != nil {
-			if ctx.Err() != nil {
-				return c.handleCancellation(sigCtx, runRow, len(p.Steps), committedSHAs)
-			}
-			reason := verifier.PauseInfraUnavailable
-			if preRes != nil && preRes.PauseReason != "" {
-				reason = preRes.PauseReason
-			}
-			summary := c.redactor.RedactString(preErr.Error())
-			code := ExitInfra
-			c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
-			c.warnArtifact("event", art.appendEvent(map[string]any{"event": "pre_edit_error", "step_id": step.ID, "reason": reason}))
-			return infraSummary(runRow.RunID, reason, summary)
-		}
-
-		protectedHashes := preRes.ProtectedHashes
-		if len(step.OracleTests) > 0 {
-			if preRes.Outcome == verifier.OutcomeInfraError {
-				reason := preRes.PauseReason
-				if reason == "" {
-					reason = verifier.PauseInfraUnavailable
-				}
-				summary := c.redactor.RedactString(preRes.ErrorTail)
-				code := ExitInfra
-				c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
-				return infraSummary(runRow.RunID, reason, summary)
-			}
-			if preRes.Outcome != verifier.OutcomePassed {
-				reason := preRes.PauseReason
-				if reason == "" {
-					reason = verifier.PausePreEditAlreadyPassed
-				}
-				pkt := buildEscalationPacket(runRow.RunID, runRow.CurrentRevision, idx, step, 0, c.cfg.Inference.Attempt1ReasoningEffort, reason, "", "", step.VerifyCmd, ptrInt(preRes), errHashOf(preRes), preRes.ErrorTail, nil, nil, c.redactor)
-				summary := c.redactor.RedactString(preRes.ErrorTail)
-				code := ExitPaused
-				c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
-				c.warnArtifact("event", art.appendEvent(map[string]any{"event": "pre_edit_paused", "step_id": step.ID, "reason": reason}))
-				c.milestone("[%d/%d] %s | pre-edit: FAIL (%s)", idx+1, len(p.Steps), step.ID, reason)
-				return ExitPaused, pkt
-			}
-			preLabel = "red"
+		preRes, preLabel, earlyCode, earlyPayload := c.runPreEditGate(ctx, sigCtx, env.art, ver, runRow, idx, step, len(p.Steps), committedSHAs)
+		if earlyPayload != nil {
+			return earlyCode, earlyPayload
 		}
 
 		allFiles, lfErr := workspace.ListFilesNul(ctx, wtPath)
 		if lfErr != nil {
 			c.warnArtifact("list files", lfErr)
 		}
+		protectedHashes := preRes.ProtectedHashes
 		if len(protectedHashes) == 0 && len(step.ProtectedGlobs) > 0 && lfErr == nil {
-			protectedHashes = c.hashProtectedFiles(wtRoot, allFiles, pe, excludePaths)
+			protectedHashes = c.hashProtectedFiles(env.wtRoot, allFiles, pe, excludePaths)
 		}
 		if len(protectedHashes) > 0 && (stepState == nil || stepState.ProtectedHashesJSON == nil || *stepState.ProtectedHashesJSON == "") {
 			hb, herr := jsonv2.Marshal(protectedHashes)
@@ -871,14 +964,23 @@ func (c *coordinator) executeLoop(
 			}
 		}
 
-		relevantFiles := filterRelevantFiles(allFiles, pe, p.Context)
-		router := &worker.ToolRouter{
-			WorktreeRoot: wtRoot,
-			Policy:       pe,
-			Verifier:     ver,
-			ExcludePaths: excludePaths,
+		stepBudget := time.Duration(c.cfg.Budgets.StepActiveBudgetS) * time.Second
+		if stepState != nil && stepState.BudgetExtensionS > 0 {
+			stepBudget += time.Duration(stepState.BudgetExtensionS * float64(time.Second))
+		}
+		if stepState != nil && stepState.ActiveElapsedS > 0 {
+			stepBudget -= time.Duration(stepState.ActiveElapsedS * float64(time.Second))
+		}
+		if stepBudget <= 0 {
+			return c.pauseBudget(
+				runRow, idx, len(p.Steps), committedSHAs,
+				verifier.PauseStepBudgetExceeded,
+				fmt.Sprintf("step %s exhausted active budget", step.ID),
+				fmt.Sprintf("rail resume %s --extend-budget 300 --json --wall-budget 100s", runRow.RunID),
+			)
 		}
 
+		hist := c.loadStepHistory(ctx, runRow, idx, ah, startingFailed, preLabel, preRes, wtPath, excludePaths)
 		var (
 			attMu        sync.Mutex
 			curAttemptID = make(map[int]string)
@@ -889,209 +991,42 @@ func (c *coordinator) executeLoop(
 			lastEffort = c.cfg.Inference.RetryReasoningEffort
 		}
 
-		stepBudget := time.Duration(c.cfg.Budgets.StepActiveBudgetS) * time.Second
-		if stepState != nil && stepState.BudgetExtensionS > 0 {
-			stepBudget += time.Duration(stepState.BudgetExtensionS * float64(time.Second))
-		}
-		if stepState != nil && stepState.ActiveElapsedS > 0 {
-			stepBudget -= time.Duration(stepState.ActiveElapsedS * float64(time.Second))
-		}
-		if stepBudget <= 0 {
-			reason := "step_budget_exceeded"
-			code := ExitBudget
-			summary := fmt.Sprintf("step %s exhausted active budget", step.ID)
-			c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
-			return ExitBudget, RunSummary{
-				RunID: runRow.RunID, RequestID: runRow.RequestID, Status: store.RunStatusPaused, ExitCode: ExitBudget,
-				Branch: runRow.BranchName, BaseCommit: runRow.BaseCommit, CurrentCommit: runRow.CurrentCommit,
-				CommittedSHAs: committedSHAs, Revision: runRow.CurrentRevision,
-				ActiveStep: idx, TotalSteps: len(p.Steps), PauseReason: reason, Message: summary,
-				NextCmd: fmt.Sprintf("rail resume %s --extend-budget 300 --json --wall-budget 100s", runRow.RunID),
-			}
-		}
-		stepCtx, cancelStep := context.WithTimeout(ctx, stepBudget)
-
-		priorAttemptNum := startingFailed
-		priorIdleResets := 0
-		priorNoChangeResets := 0
-		var priorRecords []worker.AttemptRecord
-		initialErrorTail := ""
-		if preLabel == "red" && preRes != nil {
-			initialErrorTail = c.redactor.RedactString(preRes.ErrorTail)
-		}
-		if prevAtts, aerr := c.db.ListAttemptsForStep(ctx, stepPK); aerr != nil {
-			c.warnDB("list attempts for step", aerr)
-		} else {
-			for _, a := range prevAtts {
-				if a.AttemptNum > priorAttemptNum {
-					priorAttemptNum = a.AttemptNum
-				}
-				switch a.Outcome {
-				case store.OutcomeReset:
-					priorIdleResets++
-				case store.OutcomeNoChange:
-					priorNoChangeResets++
-				}
-				var hyp, et string
-				if a.ReportPath != nil && *a.ReportPath != "" {
-					hyp, et = c.readAttemptReport(*a.ReportPath)
-				}
-				if a.Outcome == store.OutcomeFailed && et != "" {
-					initialErrorTail = et
-				}
-				var eh string
-				if a.ErrorHash != nil {
-					eh = *a.ErrorHash
-				}
-				priorRecords = append(priorRecords, worker.AttemptRecord{
-					AttemptNum: a.AttemptNum,
-					Effort:     inference.ReasoningEffort(a.ReasoningEffort),
-					Outcome:    verifier.Outcome(a.Outcome),
-					Hypothesis: hyp,
-					ErrorHash:  eh,
-					ErrorTail:  et,
-				})
-			}
-		}
-
-		initialDiff := ""
-		if priorAttemptNum > 0 {
-			if dt, derr := workspace.DiffVsHead(ctx, wtPath, "", false, true); derr != nil {
-				c.warnArtifact("initial resume diff", derr)
-			} else if strings.TrimSpace(dt) != "" {
-				if len(excludePaths) > 0 {
-					dt = workspace.StripExcludedDiffs(dt, excludePaths)
-				}
-				initialDiff = c.redactor.RedactString(dt)
-			}
-		}
-
+		onStart, onUsage, onFinish := c.makeLoopCallbacks(env.art, runRow, stepPK, idx, step, ah, wtPath, excludePaths, &attMu, curAttemptID, &totalTurns, &lastEffort)
 		loop, err := worker.NewLoop(worker.Config{
-			Client:                 client,
-			Router:                 router,
+			Client:                 env.client,
+			Router:                 &worker.ToolRouter{WorktreeRoot: env.wtRoot, Policy: pe, Verifier: ver, ExcludePaths: excludePaths, Redact: c.redactor.RedactString},
 			Step:                   step,
 			ContextItems:           p.Context,
-			FileList:               relevantFiles,
-			InitialErrorTail:       initialErrorTail,
-			InitialDiff:            initialDiff,
+			FileList:               filterRelevantFiles(allFiles, pe, p.Context),
+			InitialErrorTail:       hist.initialErrorTail,
+			InitialDiff:            hist.initialDiff,
 			Redact:                 c.redactor.RedactString,
 			Attempt1Effort:         inference.ReasoningEffort(c.cfg.Inference.Attempt1ReasoningEffort),
 			RetryEffort:            inference.ReasoningEffort(c.cfg.Inference.RetryReasoningEffort),
 			MaxFailedAttempt:       c.cfg.Budgets.MaxFailedAttempts,
 			StartingFailed:         startingFailed,
-			StartingAttemptNum:     priorAttemptNum,
-			StartingIdleResets:     priorIdleResets,
-			StartingNoChangeResets: priorNoChangeResets,
+			StartingAttemptNum:     hist.priorAttemptNum,
+			StartingIdleResets:     hist.priorIdleResets,
+			StartingNoChangeResets: hist.priorNoChangeResets,
 			MaxIdleTurns:           c.cfg.Budgets.MaxIdleTurns,
 			ContextWindow:          c.cfg.Inference.ContextWindow,
 			MaxOutputTokens:        c.cfg.Inference.MaxOutputTokens,
 			PreserveThinking:       c.cfg.Inference.PreserveThinking,
-			OnAttemptStart: func(attemptNum int, effort inference.ReasoningEffort) {
-				aid := newID("att_")
-				attMu.Lock()
-				lastEffort = string(effort)
-				attMu.Unlock()
-				if rerr := c.db.RecordAttempt(context.Background(), store.Attempt{
-					AttemptID:       aid,
-					RunID:           runRow.RunID,
-					StepPK:          stepPK,
-					AssignmentHash:  ah,
-					CandidateHash:   "",
-					AttemptNum:      attemptNum,
-					ReasoningEffort: string(effort),
-					Outcome:         store.OutcomeInterrupted,
-					StartedAt:       time.Now().UTC().Format(time.RFC3339Nano),
-				}); rerr != nil {
-					c.warnDB("record attempt", rerr)
-				} else {
-					attMu.Lock()
-					curAttemptID[attemptNum] = aid
-					attMu.Unlock()
-				}
-				c.warnArtifact("event", art.appendEvent(map[string]any{"event": "attempt_start", "step_id": step.ID, "attempt": attemptNum, "effort": effort}))
-			},
-			OnUsage: func(attemptNum, turnNum int, usage inference.Usage, latency time.Duration) {
-				attMu.Lock()
-				aid := curAttemptID[attemptNum]
-				totalTurns++
-				attMu.Unlock()
-				if aid == "" {
-					return
-				}
-				if _, uerr := c.db.RecordUsageEvent(context.Background(), store.UsageEvent{
-					RunID:            runRow.RunID,
-					AttemptID:        aid,
-					TurnNum:          turnNum,
-					PromptTokens:     int64(usage.PromptTokens),
-					CachedTokens:     int64(usage.CachedTokens),
-					CompletionTokens: int64(usage.CompletionTokens),
-					ReasoningTokens:  int64(usage.ReasoningTokens),
-					UsageSource:      usage.Source,
-					LatencyMS:        latency.Milliseconds(),
-				}); uerr != nil {
-					c.warnDB("record usage event", uerr)
-				}
-			},
-			OnAttemptFinish: func(rec worker.AttemptRecord) {
-				attMu.Lock()
-				aid := curAttemptID[rec.AttemptNum]
-				attMu.Unlock()
-				diffText, derr := workspace.DiffVsHead(context.Background(), wtPath, "", false, true)
-				if derr != nil {
-					c.warnArtifact("attempt diff", derr)
-				} else if len(excludePaths) > 0 {
-					diffText = workspace.StripExcludedDiffs(diffText, excludePaths)
-				}
-				dp, rp, werr := art.writeAttemptFiles(idx, runRow.CurrentRevision, rec.AttemptNum, diffText, map[string]any{
-					"step_id":    step.ID,
-					"attempt":    rec.AttemptNum,
-					"effort":     rec.Effort,
-					"outcome":    rec.Outcome,
-					"hypothesis": rec.Hypothesis,
-					"error_hash": rec.ErrorHash,
-					"error_tail": rec.ErrorTail,
-					"turns_used": rec.TurnsUsed,
-				})
-				c.warnArtifact("attempt files", werr)
-				var eh *string
-				if rec.ErrorHash != "" {
-					v := rec.ErrorHash
-					eh = &v
-				}
-				var dpPtr, rpPtr *string
-				if dp != "" {
-					dpPtr = &dp
-				}
-				if rp != "" {
-					rpPtr = &rp
-				}
-				candHash := ""
-				if rec.GateResult != nil {
-					candHash = rec.GateResult.CandidateHash
-				}
-				if aid != "" {
-					c.warnDB("finish attempt", c.db.FinishAttempt(context.Background(), aid, string(rec.Outcome), candHash, eh, dpPtr, rpPtr, rec.TurnsUsed))
-				}
-				elapsedS := rec.FinishedAt.Sub(rec.StartedAt).Seconds()
-				if worker.IsChargeableFailure(rec.Outcome, rec.GateResult) {
-					c.warnDB("increment step failure", c.db.IncrementStepAttemptFailure(context.Background(), stepPK, rec.ErrorHash, elapsedS))
-				} else {
-					c.warnDB("add step elapsed", c.db.AddStepElapsed(context.Background(), stepPK, elapsedS))
-				}
-				c.warnArtifact("event", art.appendEvent(map[string]any{"event": "attempt_finish", "step_id": step.ID, "attempt": rec.AttemptNum, "outcome": rec.Outcome, "error_hash": rec.ErrorHash}))
-			},
+			OnAttemptStart:         onStart,
+			OnUsage:                onUsage,
+			OnAttemptFinish:        onFinish,
 		})
 		if err != nil {
-			cancelStep()
 			return infraSummary(runRow.RunID, "", err.Error())
 		}
 
+		stepCtx, cancelStep := context.WithTimeout(ctx, stepBudget)
 		res := loop.RunStep(stepCtx)
 		stepCtxErr := stepCtx.Err()
 		cancelStep()
 
 		if len(res.Messages) > 0 {
-			c.warnArtifact("conversation", art.writeConversation(res.Messages))
+			c.warnArtifact("conversation", env.art.writeConversation(res.Messages))
 		}
 
 		attMu.Lock()
@@ -1104,113 +1039,39 @@ func (c *coordinator) executeLoop(
 				return c.handleCancellation(sigCtx, runRow, len(p.Steps), committedSHAs)
 			}
 			if errors.Is(stepCtxErr, context.DeadlineExceeded) {
-				reason := "step_budget_exceeded"
-				code := ExitBudget
-				summary := fmt.Sprintf("step %s exceeded active budget", step.ID)
-				c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
-				return ExitBudget, RunSummary{
-					RunID: runRow.RunID, RequestID: runRow.RequestID, Status: store.RunStatusPaused, ExitCode: ExitBudget,
-					Branch: runRow.BranchName, BaseCommit: runRow.BaseCommit, CurrentCommit: runRow.CurrentCommit,
-					CommittedSHAs: committedSHAs, Revision: runRow.CurrentRevision,
-					ActiveStep: idx, TotalSteps: len(p.Steps), PauseReason: reason, Message: summary,
-					NextCmd: fmt.Sprintf("rail resume %s --extend-budget 300 --json --wall-budget 100s", runRow.RunID),
-				}
+				return c.pauseBudget(
+					runRow, idx, len(p.Steps), committedSHAs,
+					verifier.PauseStepBudgetExceeded,
+					fmt.Sprintf("step %s exceeded active budget", step.ID),
+					fmt.Sprintf("rail resume %s --extend-budget 300 --json --wall-budget 100s", runRow.RunID),
+				)
 			}
 		}
 
 		if res.Outcome != verifier.OutcomePassed {
-			reason := res.PauseReason
-			if reason == "" {
-				reason = string(res.Outcome)
-			}
-			var cmdArgv []string
-			var cmdExit *int
-			var errHash, errTail string
-			if res.LastGate != nil {
-				cmdArgv = res.LastGate.CommandArgv
-				if len(cmdArgv) > 0 {
-					ec := res.LastGate.ExitCode
-					cmdExit = &ec
-				}
-				errHash = res.LastGate.ErrorHash
-				errTail = res.LastGate.ErrorTail
-			} else if len(res.Attempts) > 0 {
-				last := res.Attempts[len(res.Attempts)-1]
-				errHash = last.ErrorHash
-				errTail = last.ErrorTail
-			}
-			if res.Outcome == verifier.OutcomeNoChange && errTail == "" {
-				errTail = "no authorized file changes detected relative to checkpoint"
-			}
-
-			if res.Outcome == verifier.OutcomeInfraError && reason != verifier.PauseMidVerificationDrift {
-				summary := c.redactor.RedactString(errTail)
-				code := ExitInfra
-				c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
-				c.milestone("[%d/%d] %s | pre-edit: %s -> worker: %d turns (%s) -> infra_error: %s (%ds)",
-					idx+1, len(p.Steps), step.ID, preLabel, turns, effort, reason, int(time.Since(stepStart).Seconds()))
-				return infraSummary(runRow.RunID, reason, summary)
-			}
-
-			attemptNum := priorAttemptNum
-			pktEffort := effort
-			if len(res.Attempts) > 0 {
-				last := res.Attempts[len(res.Attempts)-1]
-				attemptNum = last.AttemptNum
-				if last.Effort != "" {
-					pktEffort = string(last.Effort)
-				}
-			}
-
-			diffText, derr := workspace.DiffVsHead(context.Background(), wtPath, "", false, true)
-			if derr != nil {
-				c.warnArtifact("escalation diff", derr)
-			} else if len(excludePaths) > 0 {
-				diffText = workspace.StripExcludedDiffs(diffText, excludePaths)
-			}
-			diffStat, dserr := workspace.DiffStatVsHead(context.Background(), wtPath)
-			if dserr != nil {
-				c.warnArtifact("escalation diffstat", dserr)
-			}
-
-			allAttempts := make([]worker.AttemptRecord, 0, len(priorRecords)+len(res.Attempts))
-			allAttempts = append(allAttempts, priorRecords...)
-			allAttempts = append(allAttempts, res.Attempts...)
-			pkt := buildEscalationPacket(
-				runRow.RunID, runRow.CurrentRevision, idx, step, attemptNum, pktEffort,
-				reason, diffStat, diffText, cmdArgv, cmdExit, errHash, errTail,
-				allAttempts, res.Blocked, c.redactor,
-			)
-			summary := c.redactor.RedactString(errTail)
-			code := ExitPaused
-			c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
-			c.milestone("[%d/%d] %s | pre-edit: %s -> worker: %d turns (%s) -> pause: %s (%ds)",
-				idx+1, len(p.Steps), step.ID, preLabel, turns, pktEffort, reason, int(time.Since(stepStart).Seconds()))
-			return ExitPaused, pkt
+			return c.pauseStep(runRow, idx, len(p.Steps), step, preLabel, turns, effort, stepStart, wtPath, excludePaths, hist, res)
 		}
 
 		if ctx.Err() != nil {
 			return c.handleCancellation(sigCtx, runRow, len(p.Steps), committedSHAs)
 		}
 
-		commitSHA, err := c.commitStep2PC(ctx, &runRow, stepPK, idx, step, len(p.Steps), wtRoot, pe, ah, excludePaths, res.LastGate)
+		commitSHA, err := c.commitStep2PC(ctx, &runRow, stepPK, idx, step, len(p.Steps), env.wtRoot, pe, ah, excludePaths, res.LastGate)
 		if err != nil {
 			if errors.Is(err, errCommitScopeViolation) {
 				reason := verifier.PauseScopeViolation
 				summary := c.redactor.RedactString(err.Error())
 				code := ExitPaused
 				c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
-				allAttempts := make([]worker.AttemptRecord, 0, len(priorRecords)+len(res.Attempts))
-				allAttempts = append(allAttempts, priorRecords...)
-				allAttempts = append(allAttempts, res.Attempts...)
-				attemptNum := priorAttemptNum
+				allAttempts := append(slices.Clone(hist.priorRecords), res.Attempts...)
+				attemptNum := hist.priorAttemptNum
 				if len(res.Attempts) > 0 {
 					attemptNum = res.Attempts[len(res.Attempts)-1].AttemptNum
 				}
 				pkt := buildEscalationPacket(runRow.RunID, runRow.CurrentRevision, idx, step, attemptNum, effort, reason, "", "", nil, nil, "", err.Error(), allAttempts, nil, c.redactor)
 				return ExitPaused, pkt
 			}
-			reason := "commit_failed"
+			reason := verifier.PauseCommitFailed
 			summary := c.redactor.RedactString(err.Error())
 			code := ExitInfra
 			c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
@@ -1218,7 +1079,7 @@ func (c *coordinator) executeLoop(
 		}
 		committedSHAs = append(committedSHAs, commitSHA)
 		stepsRan++
-		c.warnArtifact("event", art.appendEvent(map[string]any{"event": "step_committed", "step_id": step.ID, "commit": commitSHA}))
+		c.warnArtifact("event", env.art.appendEvent(map[string]any{"event": "step_committed", "step_id": step.ID, "commit": commitSHA}))
 		c.milestone("[%d/%d] %s | pre-edit: %s -> worker: %d turns (%s) -> verify: pass -> commit %s (%ds)",
 			idx+1, len(p.Steps), step.ID, preLabel, turns, effort, commitSHA[:min(len(commitSHA), 7)], int(time.Since(stepStart).Seconds()))
 	}
@@ -1241,6 +1102,301 @@ func (c *coordinator) executeLoop(
 		ActiveStep:    len(p.Steps),
 		TotalSteps:    len(p.Steps),
 	}
+}
+
+func (c *coordinator) makeCacheLookup(runID string, step plan.Step) verifier.CachedAttemptLookup {
+	return func(lctx context.Context, assignmentHash, candidateHash string) (*verifier.GateResult, bool, error) {
+		att, err := c.db.FindCachedAttempt(lctx, runID, assignmentHash, candidateHash)
+		if errors.Is(err, store.ErrNotFound) || att == nil {
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		switch att.Outcome {
+		case store.OutcomePassed, store.OutcomeFailed:
+			var eh, et string
+			var exitCode int
+			var cmdArgv []string
+			if att.ErrorHash != nil {
+				eh = *att.ErrorHash
+			}
+			if att.Outcome == store.OutcomeFailed && att.ReportPath != nil && *att.ReportPath != "" {
+				rep := c.readAttemptReport(*att.ReportPath)
+				et = rep.ErrorTail
+				exitCode = rep.ExitCode
+				cmdArgv = rep.CommandArgv
+			}
+			return &verifier.GateResult{
+				Outcome:       verifier.Outcome(att.Outcome),
+				CandidateHash: candidateHash,
+				CommandArgv:   cmdArgv,
+				ExitCode:      exitCode,
+				ErrorHash:     eh,
+				ErrorTail:     et,
+				RegressionRan: len(step.RegressionCmd) > 0 && att.Outcome == store.OutcomePassed,
+			}, true, nil
+		default:
+			return nil, false, nil
+		}
+	}
+}
+
+func (c *coordinator) runPreEditGate(
+	ctx, sigCtx context.Context,
+	art *artifactWriter,
+	ver *verifier.Verifier,
+	runRow store.Run,
+	idx int,
+	step plan.Step,
+	totalSteps int,
+	committedSHAs []string,
+) (*verifier.GateResult, string, int, any) {
+	preRes, preErr := ver.RunPreEdit(ctx)
+	if preErr != nil {
+		if ctx.Err() != nil {
+			code, s := c.handleCancellation(sigCtx, runRow, totalSteps, committedSHAs)
+			return nil, "", code, s
+		}
+		reason := verifier.PauseInfraUnavailable
+		if preRes != nil && preRes.PauseReason != "" {
+			reason = preRes.PauseReason
+		}
+		summary := c.redactor.RedactString(preErr.Error())
+		code := ExitInfra
+		c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
+		c.warnArtifact("event", art.appendEvent(map[string]any{"event": "pre_edit_error", "step_id": step.ID, "reason": reason}))
+		code, s := infraSummary(runRow.RunID, reason, summary)
+		return nil, "", code, s
+	}
+	if len(step.OracleTests) == 0 {
+		return preRes, "skip", 0, nil
+	}
+	if preRes.Outcome == verifier.OutcomeInfraError {
+		reason := preRes.PauseReason
+		if reason == "" {
+			reason = verifier.PauseInfraUnavailable
+		}
+		summary := c.redactor.RedactString(preRes.ErrorTail)
+		code := ExitInfra
+		c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
+		code, s := infraSummary(runRow.RunID, reason, summary)
+		return nil, "", code, s
+	}
+	if preRes.Outcome != verifier.OutcomePassed {
+		reason := preRes.PauseReason
+		if reason == "" {
+			reason = verifier.PausePreEditAlreadyPassed
+		}
+		ec := preRes.ExitCode
+		pkt := buildEscalationPacket(runRow.RunID, runRow.CurrentRevision, idx, step, 0, c.cfg.Inference.Attempt1ReasoningEffort, reason, "", "", step.VerifyCmd, &ec, preRes.ErrorHash, preRes.ErrorTail, nil, nil, c.redactor)
+		summary := c.redactor.RedactString(preRes.ErrorTail)
+		code := ExitPaused
+		c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
+		c.warnArtifact("event", art.appendEvent(map[string]any{"event": "pre_edit_paused", "step_id": step.ID, "reason": reason}))
+		c.milestone("[%d/%d] %s | pre-edit: FAIL (%s)", idx+1, totalSteps, step.ID, reason)
+		return nil, "", ExitPaused, pkt
+	}
+	return preRes, "red", 0, nil
+}
+
+func (c *coordinator) makeLoopCallbacks(
+	art *artifactWriter,
+	runRow store.Run,
+	stepPK string,
+	idx int,
+	step plan.Step,
+	ah string,
+	wtPath string,
+	excludePaths map[string]bool,
+	attMu *sync.Mutex,
+	curAttemptID map[int]string,
+	totalTurns *int,
+	lastEffort *string,
+) (func(int, inference.ReasoningEffort), func(int, int, inference.Usage, time.Duration), func(worker.AttemptRecord)) {
+	onStart := func(attemptNum int, effort inference.ReasoningEffort) {
+		aid := newID("att_")
+		attMu.Lock()
+		*lastEffort = string(effort)
+		attMu.Unlock()
+		if rerr := c.db.RecordAttempt(context.Background(), store.Attempt{
+			AttemptID:       aid,
+			RunID:           runRow.RunID,
+			StepPK:          stepPK,
+			AssignmentHash:  ah,
+			CandidateHash:   "",
+			AttemptNum:      attemptNum,
+			ReasoningEffort: string(effort),
+			Outcome:         store.OutcomeInterrupted,
+			StartedAt:       time.Now().UTC().Format(time.RFC3339Nano),
+		}); rerr != nil {
+			c.warnDB("record attempt", rerr)
+		} else {
+			attMu.Lock()
+			curAttemptID[attemptNum] = aid
+			attMu.Unlock()
+		}
+		c.warnArtifact("event", art.appendEvent(map[string]any{"event": "attempt_start", "step_id": step.ID, "attempt": attemptNum, "effort": effort}))
+	}
+	onUsage := func(attemptNum, turnNum int, usage inference.Usage, latency time.Duration) {
+		attMu.Lock()
+		aid := curAttemptID[attemptNum]
+		*totalTurns++
+		attMu.Unlock()
+		if aid == "" {
+			return
+		}
+		if _, uerr := c.db.RecordUsageEvent(context.Background(), store.UsageEvent{
+			RunID:            runRow.RunID,
+			AttemptID:        aid,
+			TurnNum:          turnNum,
+			PromptTokens:     int64(usage.PromptTokens),
+			CachedTokens:     int64(usage.CachedTokens),
+			CompletionTokens: int64(usage.CompletionTokens),
+			ReasoningTokens:  int64(usage.ReasoningTokens),
+			UsageSource:      usage.Source,
+			LatencyMS:        latency.Milliseconds(),
+		}); uerr != nil {
+			c.warnDB("record usage event", uerr)
+		}
+	}
+	onFinish := func(rec worker.AttemptRecord) {
+		attMu.Lock()
+		aid := curAttemptID[rec.AttemptNum]
+		attMu.Unlock()
+		diffText, derr := workspace.DiffVsHead(context.Background(), wtPath, "", false, true)
+		if derr != nil {
+			c.warnArtifact("attempt diff", derr)
+		} else if len(excludePaths) > 0 {
+			diffText = workspace.StripExcludedDiffs(diffText, excludePaths)
+		}
+		rep := attemptReport{
+			StepID:     step.ID,
+			Attempt:    rec.AttemptNum,
+			Effort:     rec.Effort,
+			Outcome:    rec.Outcome,
+			Hypothesis: rec.Hypothesis,
+			ErrorHash:  rec.ErrorHash,
+			ErrorTail:  verifier.TruncateHeadTailUTF8(rec.ErrorTail, verifier.DefaultErrorTailBytes),
+			TurnsUsed:  rec.TurnsUsed,
+			Blocked:    rec.Blocked,
+		}
+		if rec.GateResult != nil {
+			rep.ExitCode = rec.GateResult.ExitCode
+			rep.CommandArgv = rec.GateResult.CommandArgv
+		}
+		dp, rp, werr := art.writeAttemptFiles(idx, runRow.CurrentRevision, rec.AttemptNum, diffText, rep)
+		c.warnArtifact("attempt files", werr)
+		var eh, dpPtr, rpPtr *string
+		if rec.ErrorHash != "" {
+			v := rec.ErrorHash
+			eh = &v
+		}
+		if dp != "" {
+			dpPtr = &dp
+		}
+		if rp != "" {
+			rpPtr = &rp
+		}
+		candHash := ""
+		if rec.GateResult != nil {
+			candHash = rec.GateResult.CandidateHash
+		}
+		if aid != "" {
+			c.warnDB("finish attempt", c.db.FinishAttempt(context.Background(), aid, string(rec.Outcome), candHash, eh, dpPtr, rpPtr, rec.TurnsUsed))
+		}
+		elapsedS := rec.FinishedAt.Sub(rec.StartedAt).Seconds()
+		if worker.IsChargeableFailure(rec.Outcome, rec.GateResult) {
+			c.warnDB("increment step failure", c.db.IncrementStepAttemptFailure(context.Background(), stepPK, rec.ErrorHash, elapsedS))
+		} else {
+			c.warnDB("add step elapsed", c.db.AddStepElapsed(context.Background(), stepPK, elapsedS))
+		}
+		c.warnArtifact("event", art.appendEvent(map[string]any{"event": "attempt_finish", "step_id": step.ID, "attempt": rec.AttemptNum, "outcome": rec.Outcome, "error_hash": rec.ErrorHash}))
+	}
+	return onStart, onUsage, onFinish
+}
+
+func (c *coordinator) pauseStep(
+	runRow store.Run,
+	idx, totalSteps int,
+	step plan.Step,
+	preLabel string,
+	turns int,
+	effort string,
+	stepStart time.Time,
+	wtPath string,
+	excludePaths map[string]bool,
+	hist stepHistory,
+	res worker.StepResult,
+) (int, any) {
+	reason := res.PauseReason
+	if reason == "" {
+		reason = string(res.Outcome)
+	}
+	var cmdArgv []string
+	var cmdExit *int
+	var errHash, errTail string
+	if res.LastGate != nil {
+		cmdArgv = res.LastGate.CommandArgv
+		if len(cmdArgv) > 0 {
+			ec := res.LastGate.ExitCode
+			cmdExit = &ec
+		}
+		errHash = res.LastGate.ErrorHash
+		errTail = res.LastGate.ErrorTail
+	} else if len(res.Attempts) > 0 {
+		last := res.Attempts[len(res.Attempts)-1]
+		errHash = last.ErrorHash
+		errTail = last.ErrorTail
+	}
+	if res.Outcome == verifier.OutcomeNoChange && errTail == "" {
+		errTail = "no authorized file changes detected relative to checkpoint"
+	}
+
+	if res.Outcome == verifier.OutcomeInfraError && reason != verifier.PauseMidVerificationDrift {
+		summary := c.redactor.RedactString(errTail)
+		code := ExitInfra
+		c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
+		c.milestone("[%d/%d] %s | pre-edit: %s -> worker: %d turns (%s) -> infra_error: %s (%ds)",
+			idx+1, totalSteps, step.ID, preLabel, turns, effort, reason, int(time.Since(stepStart).Seconds()))
+		return infraSummary(runRow.RunID, reason, summary)
+	}
+
+	attemptNum := hist.priorAttemptNum
+	pktEffort := effort
+	if len(res.Attempts) > 0 {
+		last := res.Attempts[len(res.Attempts)-1]
+		attemptNum = last.AttemptNum
+		if last.Effort != "" {
+			pktEffort = string(last.Effort)
+		}
+	}
+
+	diffText, derr := workspace.DiffVsHead(context.Background(), wtPath, "", false, true)
+	if derr != nil {
+		c.warnArtifact("escalation diff", derr)
+	} else if len(excludePaths) > 0 {
+		diffText = workspace.StripExcludedDiffs(diffText, excludePaths)
+	}
+	diffStat, dserr := workspace.DiffStatVsHead(context.Background(), wtPath)
+	if dserr != nil {
+		c.warnArtifact("escalation diffstat", dserr)
+	} else if len(excludePaths) > 0 {
+		diffStat = workspace.StripExcludedDiffStat(diffStat, excludePaths)
+	}
+
+	allAttempts := append(slices.Clone(hist.priorRecords), res.Attempts...)
+	pkt := buildEscalationPacket(
+		runRow.RunID, runRow.CurrentRevision, idx, step, attemptNum, pktEffort,
+		reason, diffStat, diffText, cmdArgv, cmdExit, errHash, errTail,
+		allAttempts, res.Blocked, c.redactor,
+	)
+	summary := c.redactor.RedactString(errTail)
+	code := ExitPaused
+	c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
+	c.milestone("[%d/%d] %s | pre-edit: %s -> worker: %d turns (%s) -> pause: %s (%ds)",
+		idx+1, totalSteps, step.ID, preLabel, turns, pktEffort, reason, int(time.Since(stepStart).Seconds()))
+	return ExitPaused, pkt
 }
 
 func (c *coordinator) hashProtectedFiles(wtRoot *workspace.Root, allFiles []string, pe *plan.PolicyEngine, excludePaths map[string]bool) map[string]string {
@@ -1277,7 +1433,7 @@ func (c *coordinator) handleCancellation(sigCtx context.Context, runRow store.Ru
 			Message:       summary,
 		}
 	}
-	reason := "wall_budget_exceeded"
+	reason := verifier.PauseWallBudgetExceeded
 	code := ExitBudget
 	summary := "wall budget reached; progress checkpointed"
 	c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
@@ -1299,15 +1455,15 @@ func (c *coordinator) handleCancellation(sigCtx context.Context, runRow store.Ru
 	}
 }
 
-func decodeIncludedPaths(raw *string) map[string]bool {
+func decodeIncludedPaths(raw *string) (map[string]bool, error) {
 	if raw == nil || *raw == "" {
-		return nil
+		return nil, nil
 	}
 	var out map[string]bool
 	if err := jsonv2.Unmarshal([]byte(*raw), &out); err != nil {
-		return nil
+		return nil, err
 	}
-	return out
+	return out, nil
 }
 
 const maxProtectedFilesInBrief = 20
@@ -1341,52 +1497,43 @@ func filterRelevantFiles(allFiles []string, pe *plan.PolicyEngine, ctxItems []pl
 	return append(priority, protectedOnly...)
 }
 
-func (c *coordinator) readAttemptReport(reportPath string) (hypothesis, errorTail string) {
+func (c *coordinator) readAttemptReport(reportPath string) attemptReport {
 	f, err := os.Open(reportPath)
 	if err != nil {
-		return "", ""
+		c.warnArtifact("open attempt report", err)
+		return attemptReport{}
 	}
 	defer func() { _ = f.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(f, 1<<20))
 	if err != nil {
-		return "", ""
+		c.warnArtifact("read attempt report", err)
+		return attemptReport{}
 	}
-	var report struct {
-		Hypothesis string `json:"hypothesis"`
-		ErrorTail  string `json:"error_tail"`
-	}
+	var report attemptReport
 	if err := jsonv2.Unmarshal(raw, &report); err != nil {
-		return "", ""
+		c.warnArtifact("parse attempt report", err)
+		return attemptReport{}
 	}
-	hyp := c.redactor.RedactString(report.Hypothesis)
-	et := verifier.TruncateHeadTailUTF8(c.redactor.RedactString(report.ErrorTail), verifier.DefaultErrorTailBytes)
-	return hyp, et
+	report.Hypothesis = c.redactor.RedactString(report.Hypothesis)
+	report.ErrorTail = verifier.TruncateHeadTailUTF8(c.redactor.RedactString(report.ErrorTail), verifier.DefaultErrorTailBytes)
+	if report.Blocked != nil {
+		b := *report.Blocked
+		b.Reason = c.redactor.RedactString(b.Reason)
+		b.Evidence = c.redactor.RedactString(b.Evidence)
+		if len(b.Attempted) > 0 {
+			att := make([]string, len(b.Attempted))
+			for i, a := range b.Attempted {
+				att[i] = c.redactor.RedactString(a)
+			}
+			b.Attempted = att
+		}
+		report.Blocked = &b
+	}
+	return report
 }
 
 func newID(prefix string) string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	return prefix + hex.EncodeToString(b[:])
-}
-
-func derefStr(p *string) string {
-	if p == nil {
-		return ""
-	}
-	return *p
-}
-
-func ptrInt(g *verifier.GateResult) *int {
-	if g == nil {
-		return nil
-	}
-	ec := g.ExitCode
-	return &ec
-}
-
-func errHashOf(g *verifier.GateResult) string {
-	if g == nil {
-		return ""
-	}
-	return g.ErrorHash
 }

@@ -208,7 +208,7 @@ func (r *Root) OpenRead(rel string) (*os.File, error) {
 	}
 	if ftype != unix.S_IFREG {
 		_ = unix.Close(fd)
-		return nil, fmt.Errorf("%w: non-regular file %s (mode %#o)", ErrInvalidPath, rel, ftype)
+		return nil, fmt.Errorf("%w: non-regular file %s (mode %#o)", ErrNotRegular, rel, ftype)
 	}
 
 	return os.NewFile(uintptr(fd), filepath.Join(r.dir, filepath.FromSlash(rel))), nil

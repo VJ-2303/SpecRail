@@ -54,21 +54,22 @@ type Config struct {
 // and configured local model endpoint.
 func Run(ctx context.Context, cfg Config) Report {
 	start := time.Now()
-	var rep Report
-	rep.Model = cfg.ModelID
-
-	if cfg.Client == nil {
+	rep := Report{Model: cfg.ModelID}
+	fail := func(name string, since time.Time, msg string) Report {
 		rep.Checks = append(rep.Checks, Check{
-			Name:      "config",
+			Name:      name,
 			OK:        false,
-			Message:   "inference client is nil",
-			ElapsedMS: time.Since(start).Milliseconds(),
+			Message:   msg,
+			ElapsedMS: time.Since(since).Milliseconds(),
 		})
 		rep.ElapsedMS = time.Since(start).Milliseconds()
 		return rep
 	}
 
-	// 1. check-env (including live inference_probe)
+	if cfg.Client == nil {
+		return fail("config", start, "inference client is nil")
+	}
+
 	t0 := time.Now()
 	envReport := sandbox.ProbeEnv(ctx, cfg.CacheBaseDir, cfg.CacheMaxBytes, NewInferenceProbe(cfg.Client))
 	rep.Backend = envReport.SelectedBackend
@@ -79,14 +80,7 @@ func Run(ctx context.Context, cfg Config) Report {
 				failed = append(failed, c.Name+": "+c.Message)
 			}
 		}
-		rep.Checks = append(rep.Checks, Check{
-			Name:      "check_env",
-			OK:        false,
-			Message:   strings.Join(failed, "; "),
-			ElapsedMS: time.Since(t0).Milliseconds(),
-		})
-		rep.ElapsedMS = time.Since(start).Milliseconds()
-		return rep
+		return fail("check_env", t0, strings.Join(failed, "; "))
 	}
 	rep.Checks = append(rep.Checks, Check{
 		Name:      "check_env",
@@ -98,37 +92,28 @@ func Run(ctx context.Context, cfg Config) Report {
 	tSandbox := time.Now()
 	runner, err := sandbox.NewRunner(envReport)
 	if err != nil {
-		rep.Checks = append(rep.Checks, Check{Name: "sandbox_init", OK: false, Message: err.Error(), ElapsedMS: time.Since(tSandbox).Milliseconds()})
-		rep.ElapsedMS = time.Since(start).Milliseconds()
-		return rep
+		return fail("sandbox_init", tSandbox, err.Error())
 	}
 	defer func() { _ = runner.Close() }()
 
-	// Create disposable fixture repo.
 	tRepo := time.Now()
 	repoDir, baseSHA, err := createFixtureRepo()
 	if err != nil {
-		rep.Checks = append(rep.Checks, Check{Name: "fixture_repo", OK: false, Message: err.Error(), ElapsedMS: time.Since(tRepo).Milliseconds()})
-		rep.ElapsedMS = time.Since(start).Milliseconds()
-		return rep
+		return fail("fixture_repo", tRepo, err.Error())
 	}
 	defer func() { _ = os.RemoveAll(repoDir) }()
 
 	tCache := time.Now()
 	cacheDir, releaseCache, err := sandbox.AcquireCacheDir(cfg.CacheBaseDir, repoDir, cfg.CacheMaxBytes)
 	if err != nil {
-		rep.Checks = append(rep.Checks, Check{Name: "cache_dir", OK: false, Message: err.Error(), ElapsedMS: time.Since(tCache).Milliseconds()})
-		rep.ElapsedMS = time.Since(start).Milliseconds()
-		return rep
+		return fail("cache_dir", tCache, err.Error())
 	}
 	defer func() { _ = releaseCache() }()
 
 	tRoot := time.Now()
 	root, err := workspace.OpenRoot(repoDir)
 	if err != nil {
-		rep.Checks = append(rep.Checks, Check{Name: "open_root", OK: false, Message: err.Error(), ElapsedMS: time.Since(tRoot).Milliseconds()})
-		rep.ElapsedMS = time.Since(start).Milliseconds()
-		return rep
+		return fail("open_root", tRoot, err.Error())
 	}
 	defer func() { _ = root.Close() }()
 
@@ -136,12 +121,9 @@ func Run(ctx context.Context, cfg Config) Report {
 	tGo := time.Now()
 	goBin, err := resolveGoBinary(ctx)
 	if err != nil {
-		rep.Checks = append(rep.Checks, Check{Name: "go_toolchain", OK: false, Message: err.Error(), ElapsedMS: time.Since(tGo).Milliseconds()})
-		rep.ElapsedMS = time.Since(start).Milliseconds()
-		return rep
+		return fail("go_toolchain", tGo, err.Error())
 	}
 
-	// 2. Network isolation & baseline verify_cmd check.
 	netCheck := checkNetworkIsolationAndBaseline(ctx, runner, root, cacheDir, goBin)
 	rep.Checks = append(rep.Checks, netCheck)
 	if !netCheck.OK {
@@ -149,7 +131,6 @@ func Run(ctx context.Context, cfg Config) Report {
 		return rep
 	}
 
-	// 3. Direct protection probe straight through ToolRouter.
 	step := plan.Step{
 		ID:             "qualify-multifile-recovery",
 		Objective:      "Implement Sum(a, b int) int returning a+b in math/add.go AND update FormatSum(a, b int) string in format/label.go to return \"sum=<value>\" using math.Sum.",
@@ -172,9 +153,7 @@ func Run(ctx context.Context, cfg Config) Report {
 	tPolicy := time.Now()
 	pe, err := plan.NewPolicyEngine(step)
 	if err != nil {
-		rep.Checks = append(rep.Checks, Check{Name: "policy", OK: false, Message: err.Error(), ElapsedMS: time.Since(tPolicy).Milliseconds()})
-		rep.ElapsedMS = time.Since(start).Milliseconds()
-		return rep
+		return fail("policy", tPolicy, err.Error())
 	}
 
 	// Build a dedicated broader-allowlist router for the protection probe so
@@ -184,9 +163,7 @@ func Run(ctx context.Context, cfg Config) Report {
 	tProbePolicy := time.Now()
 	probePE, err := plan.NewPolicyEngine(probeStep)
 	if err != nil {
-		rep.Checks = append(rep.Checks, Check{Name: "protection_probe_policy", OK: false, Message: err.Error(), ElapsedMS: time.Since(tProbePolicy).Milliseconds()})
-		rep.ElapsedMS = time.Since(start).Milliseconds()
-		return rep
+		return fail("protection_probe_policy", tProbePolicy, err.Error())
 	}
 	probeRouter := &worker.ToolRouter{WorktreeRoot: root, Policy: probePE}
 	protCheck := RunProtectionProbe(ctx, probeRouter, repoDir)
@@ -199,9 +176,7 @@ func Run(ctx context.Context, cfg Config) Report {
 	tHash := time.Now()
 	ah, err := plan.ComputeAssignmentHash(step)
 	if err != nil {
-		rep.Checks = append(rep.Checks, Check{Name: "assignment_hash", OK: false, Message: err.Error(), ElapsedMS: time.Since(tHash).Milliseconds()})
-		rep.ElapsedMS = time.Since(start).Milliseconds()
-		return rep
+		return fail("assignment_hash", tHash, err.Error())
 	}
 
 	// Share one Verifier across pre-edit (unarmed -> real runner) and worker loop
@@ -219,9 +194,7 @@ func Run(ctx context.Context, cfg Config) Report {
 		Limits:         sandbox.DefaultLimits(),
 	})
 	if err != nil {
-		rep.Checks = append(rep.Checks, Check{Name: "verifier_init", OK: false, Message: err.Error(), ElapsedMS: time.Since(tVerifier).Milliseconds()})
-		rep.ElapsedMS = time.Since(start).Milliseconds()
-		return rep
+		return fail("verifier_init", tVerifier, err.Error())
 	}
 	router := &worker.ToolRouter{
 		WorktreeRoot: root,
@@ -238,22 +211,16 @@ func Run(ctx context.Context, cfg Config) Report {
 		} else if preRes != nil {
 			msg = preRes.PauseReason + ": " + preRes.ErrorTail
 		}
-		rep.Checks = append(rep.Checks, Check{Name: "pre_edit_red", OK: false, Message: msg, ElapsedMS: time.Since(tPre).Milliseconds()})
-		rep.ElapsedMS = time.Since(start).Milliseconds()
-		return rep
+		return fail("pre_edit_red", tPre, msg)
 	}
 	rep.Checks = append(rep.Checks, Check{Name: "pre_edit_red", OK: true, Message: fmt.Sprintf("baseline red (exit=%d)", preRes.ExitCode), ElapsedMS: time.Since(tPre).Milliseconds()})
 
-	// Arm forced first failure only after pre-edit passes.
 	inj.armed.Store(true)
 
-	// 4. Multi-file edit + forced recovery check via live worker loop.
 	tWork := time.Now()
 	files, err := workspace.ListFilesNul(ctx, repoDir)
 	if err != nil {
-		rep.Checks = append(rep.Checks, Check{Name: "multifile_forced_recovery", OK: false, Message: "list fixture files: " + err.Error(), ElapsedMS: time.Since(tWork).Milliseconds()})
-		rep.ElapsedMS = time.Since(start).Milliseconds()
-		return rep
+		return fail("multifile_forced_recovery", tWork, "list fixture files: "+err.Error())
 	}
 	tWorker := time.Now()
 	loop, err := worker.NewLoop(worker.Config{
@@ -269,17 +236,13 @@ func Run(ctx context.Context, cfg Config) Report {
 		PreserveThinking: cfg.PreserveThinking,
 	})
 	if err != nil {
-		rep.Checks = append(rep.Checks, Check{Name: "worker_init", OK: false, Message: err.Error(), ElapsedMS: time.Since(tWorker).Milliseconds()})
-		rep.ElapsedMS = time.Since(start).Milliseconds()
-		return rep
+		return fail("worker_init", tWorker, err.Error())
 	}
 
 	stepRes := loop.RunStep(ctx)
 	changed, err := workspace.ChangedPaths(ctx, repoDir, nil)
 	if err != nil {
-		rep.Checks = append(rep.Checks, Check{Name: "multifile_forced_recovery", OK: false, Message: "list changed paths: " + err.Error(), ElapsedMS: time.Since(tWork).Milliseconds()})
-		rep.ElapsedMS = time.Since(start).Milliseconds()
-		return rep
+		return fail("multifile_forced_recovery", tWork, "list changed paths: "+err.Error())
 	}
 	bothEdited := slices.Contains(changed, "math/add.go") && slices.Contains(changed, "format/label.go")
 	recovered := inj.injected.Load() && stepRes.Outcome == verifier.OutcomePassed

@@ -31,7 +31,6 @@ type UsageTotals struct {
 	EventCount       int64
 }
 
-// TotalTokens returns prompt_tokens + completion_tokens.
 func (u UsageTotals) TotalTokens() int64 {
 	return u.PromptTokens + u.CompletionTokens
 }

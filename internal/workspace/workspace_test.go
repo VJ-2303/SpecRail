@@ -603,3 +603,20 @@ func TestSymlinkAndHashMonitoredFiles(t *testing.T) {
 		t.Fatalf("snapshot must skip escaping symlink esc_link (err=%v)", err)
 	}
 }
+
+func TestStripExcludedDiffStat(t *testing.T) {
+	stat := strings.Join([]string{
+		" .env | 2 +-",
+		" a | b/secret.env | 1 +",
+		" docs/files changed.txt | 3 +++",
+		" src/app.go | 4 ++++",
+		" 4 files changed, 10 insertions(+), 1 deletion(-)",
+	}, "\n")
+	got := StripExcludedDiffStat(stat, map[string]bool{".env": true, "a | b/secret.env": true})
+	if strings.Contains(got, ".env") || strings.Contains(got, "4 files changed") {
+		t.Fatalf("expected excluded paths and stale summary removed, got:\n%s", got)
+	}
+	if !strings.Contains(got, "docs/files changed.txt") || !strings.Contains(got, "src/app.go") {
+		t.Fatalf("expected non-excluded files preserved, got:\n%s", got)
+	}
+}

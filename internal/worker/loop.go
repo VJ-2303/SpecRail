@@ -3,7 +3,10 @@ package worker
 import (
 	"context"
 	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"fmt"
+	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,11 +17,14 @@ import (
 )
 
 const (
-	maxProseNudges   = 2
-	defaultMaxTurns  = 64
-	defaultKeepTools = 6
-	exploreNudgeTurn = 12
-	maxExploreTurns  = 24
+	maxProseNudges      = 2
+	defaultMaxTurns     = 64
+	defaultKeepTools    = 6
+	exploreNudgeTurn    = 12
+	maxExploreTurns     = 24
+	maskTriggerPct      = 75
+	maskTargetPct       = 55
+	maxTrackedReadEdits = 16
 )
 
 // Client is the minimal inference contract required by the worker loop.
@@ -49,7 +55,7 @@ type StepResult struct {
 	LastGate    *verifier.GateResult
 	Blocked     *BlockedSignal
 	Attempts    []AttemptRecord
-	Messages    []inference.Message // Final transcript for redacted artifact persistence
+	Messages    []inference.Message
 }
 
 // Config configures one worker Loop execution for a single active step.
@@ -79,8 +85,9 @@ type Config struct {
 	OnAttemptFinish        func(rec AttemptRecord)
 }
 
-// Loop drives the local 30B-35B coding worker across attempts with effort
-// escalation (high -> xhigh), observation masking, loop guards, and Ralph resets.
+// Loop drives the local 30B-35B coding worker across attempts with in-context
+// error repair, effort escalation, hysteresis observation masking, loop guards,
+// and fresh-context Ralph resets when identical failures repeat or stalls occur.
 type Loop struct {
 	cfg   Config
 	tools []inference.ToolDef
@@ -129,223 +136,280 @@ func IsChargeableFailure(outcome verifier.Outcome, gate *verifier.GateResult) bo
 	return gate == nil || (gate.PauseReason != verifier.PauseScopeViolation && gate.PauseReason != verifier.PausePreEditAlreadyPassed)
 }
 
+type stepState struct {
+	failedCount      int
+	attemptNum       int
+	idleResets       int
+	noChangeResets   int
+	lastErrHash      string
+	errRepeatCount   int
+	lastErrTail      string
+	failedHypotheses []string
+	useInitialDiff   bool
+}
+
+type seenCall struct {
+	toolCallID string
+	name       string
+	targetPath string
+}
+
 // RunStep executes attempts until verify passes, a pause/block/budget condition
 // triggers, or ctx is cancelled.
+//
+// On a brand-new verify failure (errRepeatCount == 1), the warm KV-cached
+// transcript is preserved and reasoning effort escalates to RetryEffort so the
+// model repairs the failure in-context without re-reading the repository.
+// A fresh-context Ralph reset runs when the same normalized error_hash repeats
+// twice, on idle/explore/length stalls, or on no_change resets.
 func (l *Loop) RunStep(ctx context.Context) StepResult {
-	var (
-		result           StepResult
-		failedCount      = l.cfg.StartingFailed
-		noChangeResets   = l.cfg.StartingNoChangeResets
-		lastErrHash      string
-		errRepeatCount   int
-		failedHypotheses []string
-		lastErrTail      string
-		resetNext        bool
-	)
-
-	softBudget := max((l.cfg.ContextWindow-l.cfg.MaxOutputTokens)*70/100, 8192)
-	attemptNum := max(failedCount, l.cfg.StartingAttemptNum)
-	idleResets := l.cfg.StartingIdleResets
-	if l.cfg.InitialErrorTail != "" && attemptNum > 0 {
-		lastErrTail = l.cfg.InitialErrorTail
+	var result StepResult
+	st := &stepState{
+		failedCount:    l.cfg.StartingFailed,
+		noChangeResets: l.cfg.StartingNoChangeResets,
+		attemptNum:     max(l.cfg.StartingFailed, l.cfg.StartingAttemptNum),
+		idleResets:     l.cfg.StartingIdleResets,
 	}
-	useInitialDiff := attemptNum > 0 && l.cfg.InitialDiff != ""
+	if l.cfg.InitialErrorTail != "" && st.attemptNum > 0 {
+		st.lastErrTail = l.redactText(l.cfg.InitialErrorTail)
+	}
+	st.useInitialDiff = st.attemptNum > 0 && l.cfg.InitialDiff != ""
 
-	for failedCount < l.cfg.MaxFailedAttempt {
+	usable := max(l.cfg.ContextWindow-l.cfg.MaxOutputTokens, 8192)
+	triggerBudget := max(usable*maskTriggerPct/100, 8192)
+	targetBudget := max(usable*maskTargetPct/100, 4096)
+
+	for st.failedCount < l.cfg.MaxFailedAttempt {
 		if ctx.Err() != nil {
 			result.Outcome = verifier.OutcomeInterrupted
-			result.PauseReason = "interrupted"
+			result.PauseReason = verifier.PauseInterrupted
 			return result
 		}
 
-		attemptNum++
-		effort := l.cfg.Attempt1Effort
-		if attemptNum > 1 {
-			effort = l.cfg.RetryEffort
-		}
-
-		var brief string
-		if !resetNext && attemptNum == 1 && lastErrTail == "" {
-			initDiff := l.sanitizeDiff(l.cfg.InitialDiff)
-			brief = BuildStepBriefWithContext(l.cfg.Step, l.cfg.FileList, l.cfg.ContextItems, 200, l.cfg.InitialErrorTail, initDiff)
-		} else {
-			dir := l.cfg.Router.WorktreeRoot.Dir()
-			diffStat, _ := workspace.DiffStatVsHead(ctx, dir)
-			var currentDiff string
-			if useInitialDiff {
-				currentDiff = l.cfg.InitialDiff
-				useInitialDiff = false
-			} else {
-				currentDiff, _ = workspace.DiffVsHead(ctx, dir, "", false, true)
-			}
-			currentDiff = l.sanitizeDiff(currentDiff)
-			repeatedHash := ""
-			if errRepeatCount >= 2 {
-				repeatedHash = lastErrHash
-			}
-			brief = BuildRalphResetBrief(l.cfg.Step, l.cfg.FileList, l.cfg.ContextItems, diffStat, currentDiff, repeatedHash, lastErrTail, failedHypotheses)
-			resetNext = false
-		}
-
+		brief := l.buildAttemptBrief(ctx, st)
 		msgs := []inference.Message{
 			{Role: "system", Content: SystemPrompt},
 			{Role: "user", Content: brief},
 		}
 
-		if l.cfg.OnAttemptStart != nil {
-			l.cfg.OnAttemptStart(attemptNum, effort)
-		}
-		rec := l.runAttempt(ctx, attemptNum, effort, &msgs, softBudget)
-		result.Attempts = append(result.Attempts, rec)
+		termOutcome, termReason, termBlocked := l.runWarmSession(ctx, st, &msgs, triggerBudget, targetBudget, &result)
 		result.Messages = msgs
-		if rec.GateResult != nil {
-			result.LastGate = rec.GateResult
-		}
-		if l.cfg.OnAttemptFinish != nil {
-			l.cfg.OnAttemptFinish(rec)
-		}
-
-		switch rec.Outcome {
-		case verifier.OutcomePassed:
-			result.Outcome = verifier.OutcomePassed
+		if termOutcome != "" {
+			result.Outcome = termOutcome
+			result.PauseReason = termReason
+			result.Blocked = termBlocked
 			return result
-
-		case verifier.OutcomeInterrupted:
-			result.Outcome = verifier.OutcomeInterrupted
-			result.PauseReason = "interrupted"
-			return result
-
-		case verifier.OutcomeBlocked:
-			result.Outcome = verifier.OutcomeBlocked
-			result.PauseReason = "worker_blocked"
-			result.Blocked = rec.Blocked
-			return result
-
-		case verifier.OutcomeInfraError, verifier.OutcomeFlaky:
-			result.Outcome = rec.Outcome
-			result.PauseReason = rec.PauseReason
-			if result.PauseReason == "" && rec.GateResult != nil {
-				result.PauseReason = rec.GateResult.PauseReason
-			}
-			if result.PauseReason == "" {
-				if rec.Outcome == verifier.OutcomeInfraError {
-					result.PauseReason = verifier.PauseInfraUnavailable
-				} else {
-					result.PauseReason = verifier.PauseFlakyTestDetected
-				}
-			}
-			return result
-
-		case verifier.OutcomeReset:
-			// Idle guard triggered a fresh-context reset. Cap separately from failedCount
-			// so in-memory counts match step_states.failed_attempts across restarts.
-			idleResets++
-			if idleResets >= l.cfg.MaxFailedAttempt {
-				result.Outcome = verifier.OutcomeFailed
-				result.PauseReason = "idle_loop"
-				return result
-			}
-			if rec.Hypothesis != "" {
-				failedHypotheses = append(failedHypotheses, rec.Hypothesis)
-			}
-			resetNext = true
-			continue
-
-		case verifier.OutcomeNoChange:
-			// no_change costs 0 attempt budget; guard against infinite loops with a separate cap.
-			noChangeResets++
-			if noChangeResets >= l.cfg.MaxIdleTurns {
-				result.Outcome = verifier.OutcomeNoChange
-				result.PauseReason = "no_change_loop"
-				return result
-			}
-			if rec.Hypothesis != "" {
-				failedHypotheses = append(failedHypotheses, rec.Hypothesis)
-			}
-			resetNext = true
-			continue
-
-		case verifier.OutcomeFailed:
-			if !IsChargeableFailure(rec.Outcome, rec.GateResult) {
-				result.Outcome = verifier.OutcomeFailed
-				result.PauseReason = rec.GateResult.PauseReason
-				return result
-			}
-			failedCount++
-			if rec.Hypothesis != "" {
-				failedHypotheses = append(failedHypotheses, rec.Hypothesis)
-			}
-			if rec.ErrorHash != "" && rec.ErrorHash == lastErrHash {
-				errRepeatCount++
-			} else {
-				lastErrHash = rec.ErrorHash
-				errRepeatCount = 1
-			}
-			if rec.ErrorTail != "" {
-				lastErrTail = rec.ErrorTail
-			}
-			// Ralph Loop: fresh-context reset when identical error_hash repeats twice.
-			if errRepeatCount >= 2 {
-				resetNext = true
-			}
 		}
 	}
 
 	result.Outcome = verifier.OutcomeFailed
-	result.PauseReason = "max_attempts_exhausted"
+	result.PauseReason = verifier.PauseMaxAttemptsExhausted
 	return result
 }
 
-func (l *Loop) sanitizeDiff(diff string) string {
-	if len(l.cfg.Router.ExcludePaths) > 0 {
-		diff = workspace.StripExcludedDiffs(diff, l.cfg.Router.ExcludePaths)
+func (l *Loop) buildAttemptBrief(ctx context.Context, st *stepState) string {
+	if st.attemptNum == 0 && st.lastErrTail == "" {
+		initDiff := l.sanitizeDiff(l.cfg.InitialDiff)
+		return BuildStepBriefWithContext(l.cfg.Step, l.cfg.FileList, l.cfg.ContextItems, defaultBriefMaxFiles, l.redactText(l.cfg.InitialErrorTail), initDiff)
 	}
-	if l.cfg.Redact != nil {
-		diff = l.cfg.Redact(diff)
+	dir := l.cfg.Router.WorktreeRoot.Dir()
+	diffStat, dsErr := workspace.DiffStatVsHead(ctx, dir)
+	if dsErr != nil {
+		diffStat = fmt.Sprintf("[diff stat unavailable: %v]", dsErr)
+	} else {
+		diffStat = l.sanitizeDiffStat(diffStat)
 	}
-	return diff
+	var currentDiff string
+	if st.useInitialDiff {
+		currentDiff = l.cfg.InitialDiff
+		st.useInitialDiff = false
+	} else {
+		var dErr error
+		currentDiff, dErr = workspace.DiffVsHead(ctx, dir, "", false, true)
+		if dErr != nil {
+			currentDiff = fmt.Sprintf("[diff unavailable: %v]", dErr)
+		}
+	}
+	currentDiff = l.sanitizeDiff(currentDiff)
+	repeatedHash := ""
+	if st.errRepeatCount >= 2 {
+		repeatedHash = st.lastErrHash
+	}
+	return BuildRalphResetBrief(l.cfg.Step, l.cfg.FileList, l.cfg.ContextItems, diffStat, currentDiff, repeatedHash, st.lastErrTail, st.failedHypotheses)
 }
 
-func (l *Loop) runAttempt(
-	ctx context.Context,
-	attemptNum int,
-	effort inference.ReasoningEffort,
-	msgs *[]inference.Message,
-	softBudget int,
-) AttemptRecord {
-	rec := AttemptRecord{
-		AttemptNum: attemptNum,
+func (l *Loop) sanitizeDiff(diff string) string {
+	diff = workspace.StripExcludedDiffsFunc(diff, l.cfg.Router.isExcludedFromDiff)
+	return l.redactText(diff)
+}
+
+func (l *Loop) sanitizeDiffStat(stat string) string {
+	stat = workspace.StripExcludedDiffStatFunc(stat, l.cfg.Router.isExcludedFromDiff)
+	return l.redactText(stat)
+}
+
+func (l *Loop) redactText(s string) string {
+	if l.cfg.Redact != nil {
+		return l.cfg.Redact(s)
+	}
+	return s
+}
+
+func (l *Loop) currentEffort(st *stepState) inference.ReasoningEffort {
+	if st.attemptNum > 1 {
+		return l.cfg.RetryEffort
+	}
+	return l.cfg.Attempt1Effort
+}
+
+func (l *Loop) recordAttemptFinish(st *stepState, rec AttemptRecord, result *StepResult) {
+	rec.FinishedAt = time.Now().UTC()
+	result.Attempts = append(result.Attempts, rec)
+	if rec.GateResult != nil {
+		result.LastGate = rec.GateResult
+	}
+	if l.cfg.OnAttemptFinish != nil {
+		l.cfg.OnAttemptFinish(rec)
+	}
+	if rec.Hypothesis != "" && (rec.Outcome == verifier.OutcomeFailed || rec.Outcome == verifier.OutcomeReset || rec.Outcome == verifier.OutcomeNoChange) {
+		st.failedHypotheses = append(st.failedHypotheses, rec.Hypothesis)
+	}
+}
+
+func (l *Loop) startAttempt(st *stepState) (inference.ReasoningEffort, AttemptRecord) {
+	st.attemptNum++
+	effort := l.currentEffort(st)
+	if l.cfg.OnAttemptStart != nil {
+		l.cfg.OnAttemptStart(st.attemptNum, effort)
+	}
+	return effort, AttemptRecord{
+		AttemptNum: st.attemptNum,
 		Effort:     effort,
 		StartedAt:  time.Now().UTC(),
 	}
-	defer func() {
-		rec.FinishedAt = time.Now().UTC()
-	}()
+}
+
+// runWarmSession runs one KV-cached conversation. Returning a non-empty termOutcome
+// terminates RunStep; returning "" requests a fresh-context Ralph reset.
+func (l *Loop) runWarmSession(
+	ctx context.Context,
+	st *stepState,
+	msgs *[]inference.Message,
+	triggerBudget, targetBudget int,
+	result *StepResult,
+) (termOutcome verifier.Outcome, termReason string, termBlocked *BlockedSignal) {
+	effort, rec := l.startAttempt(st)
+	finishAndReturn := func(outcome verifier.Outcome, reason string, blocked *BlockedSignal) (verifier.Outcome, string, *BlockedSignal) {
+		rec.Outcome = outcome
+		rec.PauseReason = reason
+		rec.Blocked = blocked
+		l.recordAttemptFinish(st, rec, result)
+		return outcome, reason, blocked
+	}
 
 	var (
 		proseNudges        int
 		idleTurns          int
 		exploreTurns       int
-		seenReadCalls      = make(map[string]struct{})
+		attemptTurn        int
+		seenReadCalls      = make(map[string]seenCall)
 		unverifiedEdit     bool
+		pendingRegression  bool
 		lastHypothesis     string
-		lastFailedEditArgs string
+		failedEditKeys     = make(map[string]struct{})
+		lastServerPrompt   int
+		estAtLastServerUse int
+		preserve           = l.cfg.PreserveThinking
 	)
 
-	preserve := l.cfg.PreserveThinking
-	for turn := 1; turn <= l.cfg.MaxTurnsPerAtt; turn++ {
-		if ctx.Err() != nil {
+	handleGateFailure := func(gr *verifier.GateResult) (done bool, reset bool, out verifier.Outcome, reason string) {
+		rec.GateResult = gr
+		rec.Hypothesis = lastHypothesis
+		rec.ErrorHash = gr.ErrorHash
+		rec.ErrorTail = gr.ErrorTail
+		rec.PauseReason = gr.PauseReason
+		switch gr.Outcome {
+		case verifier.OutcomeInterrupted:
 			rec.Outcome = verifier.OutcomeInterrupted
-			return rec
+			rec.PauseReason = verifier.PauseInterrupted
+			l.recordAttemptFinish(st, rec, result)
+			return true, false, verifier.OutcomeInterrupted, verifier.PauseInterrupted
+		case verifier.OutcomeInfraError, verifier.OutcomeFlaky:
+			r := gr.PauseReason
+			if r == "" {
+				if gr.Outcome == verifier.OutcomeInfraError {
+					r = verifier.PauseInfraUnavailable
+				} else {
+					r = verifier.PauseFlakyTestDetected
+				}
+			}
+			rec.Outcome = gr.Outcome
+			rec.PauseReason = r
+			l.recordAttemptFinish(st, rec, result)
+			return true, false, gr.Outcome, r
+		case verifier.OutcomeFailed:
+			if !IsChargeableFailure(gr.Outcome, gr) {
+				rec.Outcome = verifier.OutcomeFailed
+				rec.PauseReason = gr.PauseReason
+				l.recordAttemptFinish(st, rec, result)
+				return true, false, verifier.OutcomeFailed, gr.PauseReason
+			}
+			rec.Outcome = verifier.OutcomeFailed
+			l.recordAttemptFinish(st, rec, result)
+			st.failedCount++
+			if gr.ErrorHash != "" && gr.ErrorHash == st.lastErrHash {
+				st.errRepeatCount++
+			} else {
+				st.lastErrHash = gr.ErrorHash
+				st.errRepeatCount = 1
+			}
+			if gr.ErrorTail != "" {
+				st.lastErrTail = l.redactText(gr.ErrorTail)
+			}
+			if st.failedCount >= l.cfg.MaxFailedAttempt {
+				return true, false, verifier.OutcomeFailed, verifier.PauseMaxAttemptsExhausted
+			}
+			// Ralph Loop: fresh-context reset only when identical error_hash repeats twice.
+			if st.errRepeatCount >= 2 {
+				return false, true, "", ""
+			}
+			// Keep warm KV-cached transcript on distinct failures; escalate effort in-place.
+			effort, rec = l.startAttempt(st)
+			attemptTurn = 0
+			idleTurns = 0
+			exploreTurns = 0
+			proseNudges = 0
+			pendingRegression = false
+			lastHypothesis = ""
+			clear(failedEditKeys)
+			return false, false, "", ""
+		default:
+			rec.Outcome = verifier.OutcomeInfraError
+			rec.PauseReason = verifier.PauseInfraUnavailable
+			l.recordAttemptFinish(st, rec, result)
+			return true, false, verifier.OutcomeInfraError, verifier.PauseInfraUnavailable
+		}
+	}
+
+	for attemptTurn < l.cfg.MaxTurnsPerAtt {
+		if ctx.Err() != nil {
+			return finishAndReturn(verifier.OutcomeInterrupted, verifier.PauseInterrupted, nil)
 		}
 
-		masked, nMasked := MaskOldObservations(*msgs, l.tools, softBudget, defaultKeepTools)
-		if nMasked > 0 {
-			// Allow legitimately re-reading tool outputs that masking evicted.
-			clear(seenReadCalls)
+		estNow := inference.EstimateMessagesTokens(*msgs, l.tools)
+		curTokens := estNow
+		if lastServerPrompt > 0 {
+			curTokens = lastServerPrompt + max(0, estNow-estAtLastServerUse)
+		}
+		masked, maskedIDs := MaskOldObservationsWithTarget(*msgs, curTokens, triggerBudget, targetBudget, defaultKeepTools)
+		if len(maskedIDs) > 0 {
+			evictSeenByIDs(seenReadCalls, maskedIDs)
+			// Force next turn to resync from server-reported prompt_tokens after masking.
+			lastServerPrompt = 0
 		}
 		*msgs = masked
 
+		attemptTurn++
 		resp, err := l.cfg.Client.StreamChat(ctx, inference.ChatRequest{
 			Messages:         *msgs,
 			Tools:            l.tools,
@@ -355,38 +419,36 @@ func (l *Loop) runAttempt(
 		})
 		if err != nil {
 			if ctx.Err() != nil {
-				rec.Outcome = verifier.OutcomeInterrupted
-				return rec
+				return finishAndReturn(verifier.OutcomeInterrupted, verifier.PauseInterrupted, nil)
 			}
-			rec.Outcome = verifier.OutcomeInfraError
-			rec.PauseReason = verifier.PauseInfraUnavailable
-			rec.ErrorTail = err.Error()
-			return rec
+			rec.ErrorTail = l.redactText(err.Error())
+			return finishAndReturn(verifier.OutcomeInfraError, verifier.PauseInfraUnavailable, nil)
 		}
-		rec.TurnsUsed = turn
+		rec.TurnsUsed = attemptTurn
+		if resp.Usage.Source == inference.UsageSourceServer && resp.Usage.PromptTokens > 0 {
+			lastServerPrompt = resp.Usage.PromptTokens
+			estAtLastServerUse = inference.EstimateMessagesTokens(*msgs, l.tools)
+		}
 		if l.cfg.OnUsage != nil {
-			l.cfg.OnUsage(attemptNum, turn, resp.Usage, resp.Latency)
+			l.cfg.OnUsage(st.attemptNum, attemptTurn, resp.Usage, resp.Latency)
 		}
 
 		if t := strings.TrimSpace(resp.Content); t != "" {
 			lastHypothesis = verifier.TruncateUTF8Prefix(t, 160, "...")
 		}
 
-		assistantMsg := inference.Message{
+		*msgs = append(*msgs, inference.Message{
 			Role:             "assistant",
 			Content:          resp.Content,
 			ReasoningContent: resp.ReasoningContent,
 			ToolCalls:        resp.ToolCalls,
-		}
-		*msgs = append(*msgs, assistantMsg)
+		})
 
-		// Truncated output guard -> smaller patch nudge (handles both prose and truncated tool_call JSON).
 		if resp.FinishReason == "length" && len(resp.ToolCalls) == 0 {
 			idleTurns++
 			if idleTurns >= l.cfg.MaxIdleTurns {
-				rec.Outcome = verifier.OutcomeReset
 				rec.Hypothesis = "repeated length truncation"
-				return rec
+				return l.finishResetOutcome(st, &rec, verifier.OutcomeReset, result)
 			}
 			*msgs = append(*msgs, inference.Message{
 				Role:    "user",
@@ -394,67 +456,73 @@ func (l *Loop) runAttempt(
 			})
 			continue
 		}
-		if resp.FinishReason == "length" && len(resp.ToolCalls) > 0 {
-			hasInvalidJSON := false
-			for _, tc := range resp.ToolCalls {
+		if resp.FinishReason == "length" && len(resp.ToolCalls) > 0 && hasInvalidToolArgsJSON(resp.ToolCalls) {
+			idleTurns++
+			exhausted := idleTurns >= l.cfg.MaxIdleTurns
+			for i, tc := range resp.ToolCalls {
+				content := "skipped: another tool call in this truncated response had invalid JSON arguments"
 				if !jsontext.Value(tc.Function.Arguments).IsValid() {
-					hasInvalidJSON = true
-					break
+					content = "error: tool call arguments were truncated (finish_reason=length) and are invalid JSON"
 				}
-			}
-			if hasInvalidJSON {
-				for _, tc := range resp.ToolCalls {
-					content := "skipped: tool call was not executed because another tool call in this truncated response had invalid JSON arguments"
-					if !jsontext.Value(tc.Function.Arguments).IsValid() {
-						content = "error: tool call arguments were truncated (finish_reason=length) and are invalid JSON"
-					}
-					*msgs = append(*msgs, inference.Message{
-						Role:       "tool",
-						ToolCallID: tc.ID,
-						Name:       tc.Function.Name,
-						Content:    content,
-					})
-				}
-				idleTurns++
-				if idleTurns >= l.cfg.MaxIdleTurns {
-					rec.Outcome = verifier.OutcomeReset
-					rec.Hypothesis = "repeated length truncation"
-					return rec
+				if i == len(resp.ToolCalls)-1 && !exhausted {
+					content += "\n[note: emit a smaller edit tool call]"
 				}
 				*msgs = append(*msgs, inference.Message{
-					Role:    "user",
-					Content: "Tool call arguments were truncated (finish_reason=length). Emit a smaller edit.",
+					Role:       "tool",
+					ToolCallID: tc.ID,
+					Name:       tc.Function.Name,
+					Content:    content,
 				})
-				continue
 			}
+			if exhausted {
+				rec.Hypothesis = "repeated length truncation"
+				return l.finishResetOutcome(st, &rec, verifier.OutcomeReset, result)
+			}
+			continue
 		}
 
 		if len(resp.ToolCalls) == 0 {
-			if unverifiedEdit {
-				gr, err := l.cfg.Router.Verifier.RunGate(ctx, "", 0)
-				if err != nil {
+			if unverifiedEdit || pendingRegression {
+				gr, gerr := l.cfg.Router.Verifier.RunGate(ctx, "", 0)
+				if gerr != nil {
 					if ctx.Err() != nil {
-						rec.Outcome = verifier.OutcomeInterrupted
-						return rec
+						return finishAndReturn(verifier.OutcomeInterrupted, verifier.PauseInterrupted, nil)
 					}
-					rec.Outcome = verifier.OutcomeInfraError
-					rec.PauseReason = verifier.PauseInfraUnavailable
-					rec.ErrorTail = err.Error()
-					return rec
+					rec.ErrorTail = l.redactText(gerr.Error())
+					return finishAndReturn(verifier.OutcomeInfraError, verifier.PauseInfraUnavailable, nil)
 				}
-				rec.GateResult = gr
-				rec.Hypothesis = lastHypothesis
-				rec.ErrorHash = gr.ErrorHash
-				rec.ErrorTail = gr.ErrorTail
-				rec.Outcome = gr.Outcome
-				return rec
+				if gr.Outcome == verifier.OutcomePassed {
+					rec.GateResult = gr
+					rec.Hypothesis = lastHypothesis
+					rec.ErrorHash = gr.ErrorHash
+					rec.ErrorTail = gr.ErrorTail
+					return finishAndReturn(verifier.OutcomePassed, "", nil)
+				}
+				if gr.Outcome == verifier.OutcomeNoChange {
+					rec.GateResult = gr
+					rec.Hypothesis = lastHypothesis
+					return l.finishResetOutcome(st, &rec, verifier.OutcomeNoChange, result)
+				}
+				done, reset, out, reason := handleGateFailure(gr)
+				if done {
+					return out, reason, nil
+				}
+				if reset {
+					return "", "", nil
+				}
+				unverifiedEdit = false
+				pendingRegression = false
+				*msgs = append(*msgs, inference.Message{
+					Role:    "user",
+					Content: fmt.Sprintf("Verification failed (exit=%d):\n%s", gr.ExitCode, verifier.TruncateHeadTailUTF8(l.redactText(gr.ErrorTail), verifier.MaxVerifyOutputBytes)),
+				})
+				continue
 			}
 			proseNudges++
 			idleTurns++
 			if proseNudges > maxProseNudges || idleTurns >= l.cfg.MaxIdleTurns {
-				rec.Outcome = verifier.OutcomeReset
 				rec.Hypothesis = "stalled in prose without edits or tool calls"
-				return rec
+				return l.finishResetOutcome(st, &rec, verifier.OutcomeReset, result)
 			}
 			*msgs = append(*msgs, inference.Message{
 				Role:    "user",
@@ -468,6 +536,7 @@ func (l *Loop) runAttempt(
 		didProgress := false
 		didExplore := false
 		var lastGate *verifier.GateResult
+		lastToolMsgIdx := -1
 
 		for _, tc := range resp.ToolCalls {
 			if tc.Function.Name == "verify" && editFailedInTurn {
@@ -477,6 +546,7 @@ func (l *Loop) runAttempt(
 					Name:       tc.Function.Name,
 					Content:    "skipped: an earlier edit in this turn failed; fix the edit before calling verify",
 				})
+				lastToolMsgIdx = len(*msgs) - 1
 				continue
 			}
 
@@ -485,25 +555,34 @@ func (l *Loop) runAttempt(
 			switch tc.Function.Name {
 			case "edit":
 				if out.EditOK {
-					lastFailedEditArgs = ""
+					clear(failedEditKeys)
 					unverifiedEdit = true
+					pendingRegression = false
 					didProgress = true
-					clear(seenReadCalls)
-					// Any edit after a verify in the same turn invalidates the prior gate pass.
-					lastGate = nil
+					evictSeenForEdit(seenReadCalls, out.EditedPath)
+					// Only discard a passing gate when a later edit in the same turn invalidates it.
+					if lastGate != nil && lastGate.Outcome == verifier.OutcomePassed {
+						lastGate = nil
+					}
 				} else {
 					editFailedInTurn = true
-					if lastFailedEditArgs == tc.Function.Arguments {
-						content += "\n[hint: identical edit failed again — inspect the error or target line range before retrying]"
+					key := canonicalJSONKey(tc.Function.Arguments)
+					if _, dup := failedEditKeys[key]; dup {
+						content += "\n[hint: this edit already failed in this attempt — call read on the target line range before retrying]"
+					} else if len(failedEditKeys) < maxTrackedReadEdits {
+						failedEditKeys[key] = struct{}{}
 					}
-					lastFailedEditArgs = tc.Function.Arguments
 				}
 			case "read", "search", "diff":
-				callKey := tc.Function.Name + "\x00" + tc.Function.Arguments
+				callKey := tc.Function.Name + "\x00" + canonicalJSONKey(tc.Function.Arguments)
 				if _, dup := seenReadCalls[callKey]; dup {
 					content += "\n[hint: identical call already returned earlier in this attempt — use that result or inspect a different path/range]"
 				} else if out.OK {
-					seenReadCalls[callKey] = struct{}{}
+					seenReadCalls[callKey] = seenCall{
+						toolCallID: tc.ID,
+						name:       tc.Function.Name,
+						targetPath: extractToolTargetPath(tc.Function.Name, tc.Function.Arguments),
+					}
 					didExplore = true
 				}
 			}
@@ -513,52 +592,59 @@ func (l *Loop) runAttempt(
 				Name:       tc.Function.Name,
 				Content:    content,
 			})
+			lastToolMsgIdx = len(*msgs) - 1
 
 			if out.Blocked != nil {
-				rec.Outcome = verifier.OutcomeBlocked
-				rec.Blocked = out.Blocked
 				rec.Hypothesis = lastHypothesis
-				return rec
+				return finishAndReturn(verifier.OutcomeBlocked, verifier.PauseWorkerBlocked, out.Blocked)
 			}
 			if tc.Function.Name == "verify" && out.GateResult != nil {
 				lastGate = out.GateResult
 				unverifiedEdit = false
+				pendingRegression = false
 				didProgress = true
 			}
 		}
 
 		if lastGate != nil {
-			rec.GateResult = lastGate
-			rec.Hypothesis = lastHypothesis
-			rec.ErrorHash = lastGate.ErrorHash
-			rec.ErrorTail = lastGate.ErrorTail
 			if lastGate.Outcome == verifier.OutcomePassed {
-				// Prevent verify_only from bypassing a configured regression_cmd.
+				// Prevent verify_only or regression-only from bypassing full verification.
 				if len(l.cfg.Step.RegressionCmd) > 0 && !lastGate.RegressionRan {
-					unverifiedEdit = true
-					*msgs = append(*msgs, inference.Message{
-						Role:    "user",
-						Content: "verify_only passed, but regression_cmd is required for step completion. Call verify with command_id=null.",
-					})
+					pendingRegression = true
+					if lastToolMsgIdx >= 0 {
+						note := "\n[note: verify_only passed, but regression_cmd is required for step completion. Call verify with command_id=null.]"
+						if len(l.cfg.Step.RegressionCmd) > 0 && slices.Equal(lastGate.CommandArgv, l.cfg.Step.RegressionCmd) {
+							note = "\n[note: regression passed, but full verify (command_id=null) is required for step completion.]"
+						}
+						(*msgs)[lastToolMsgIdx].Content += note
+					}
 					continue
 				}
-				rec.Outcome = verifier.OutcomePassed
-				return rec
+				rec.GateResult = lastGate
+				rec.Hypothesis = lastHypothesis
+				rec.ErrorHash = lastGate.ErrorHash
+				rec.ErrorTail = lastGate.ErrorTail
+				return finishAndReturn(verifier.OutcomePassed, "", nil)
 			}
-			if lastGate.Outcome == verifier.OutcomeInterrupted {
-				rec.Outcome = verifier.OutcomeInterrupted
-				return rec
+			if lastGate.Outcome == verifier.OutcomeNoChange {
+				// OutcomeNoChange keeps the attempt going until the idle guard triggers.
+				idleTurns++
+				if idleTurns >= l.cfg.MaxIdleTurns {
+					rec.GateResult = lastGate
+					rec.Hypothesis = lastHypothesis
+					return l.finishResetOutcome(st, &rec, verifier.OutcomeNoChange, result)
+				}
+				continue
 			}
-			if lastGate.Outcome == verifier.OutcomeInfraError || lastGate.Outcome == verifier.OutcomeFlaky {
-				rec.Outcome = lastGate.Outcome
-				rec.PauseReason = lastGate.PauseReason
-				return rec
+			done, reset, out, reason := handleGateFailure(lastGate)
+			if done {
+				return out, reason, nil
 			}
-			if lastGate.Outcome == verifier.OutcomeFailed {
-				rec.Outcome = verifier.OutcomeFailed
-				return rec
+			if reset {
+				return "", "", nil
 			}
-			// OutcomeNoChange keeps the attempt going until idle guard triggers.
+			// Warm continuation after distinct verify failure: error is already in the tool message.
+			continue
 		}
 
 		if didProgress {
@@ -567,27 +653,100 @@ func (l *Loop) runAttempt(
 		} else if didExplore {
 			idleTurns = 0
 			exploreTurns++
-			if exploreTurns == exploreNudgeTurn {
-				*msgs = append(*msgs, inference.Message{
-					Role:    "user",
-					Content: fmt.Sprintf("You have spent %d turns exploring without editing or verifying. If you have enough context, batch your planned edits now; if missing dependencies or scope conflicts prevent progress, call blocked.", exploreTurns),
-				})
+			if exploreTurns == exploreNudgeTurn && lastToolMsgIdx >= 0 {
+				(*msgs)[lastToolMsgIdx].Content += fmt.Sprintf("\n[note: you have spent %d turns exploring without editing or verifying. If you have enough context, batch your planned edits now; if missing dependencies or scope conflicts prevent progress, call blocked.]", exploreTurns)
 			} else if exploreTurns >= maxExploreTurns {
-				rec.Outcome = verifier.OutcomeReset
 				rec.Hypothesis = fmt.Sprintf("spent %d consecutive turns exploring without editing or verifying", exploreTurns)
-				return rec
+				return l.finishResetOutcome(st, &rec, verifier.OutcomeReset, result)
 			}
 		} else {
 			idleTurns++
 			if idleTurns >= l.cfg.MaxIdleTurns {
-				rec.Outcome = verifier.OutcomeReset
 				rec.Hypothesis = fmt.Sprintf("idle for %d consecutive turns", idleTurns)
-				return rec
+				return l.finishResetOutcome(st, &rec, verifier.OutcomeReset, result)
 			}
 		}
 	}
 
-	rec.Outcome = verifier.OutcomeReset
 	rec.Hypothesis = fmt.Sprintf("reached max %d turns without completing verify", l.cfg.MaxTurnsPerAtt)
-	return rec
+	return l.finishResetOutcome(st, &rec, verifier.OutcomeReset, result)
+}
+
+func (l *Loop) finishResetOutcome(st *stepState, rec *AttemptRecord, outcome verifier.Outcome, result *StepResult) (verifier.Outcome, string, *BlockedSignal) {
+	rec.Outcome = outcome
+	l.recordAttemptFinish(st, *rec, result)
+	if outcome == verifier.OutcomeNoChange {
+		st.noChangeResets++
+		if st.noChangeResets >= l.cfg.MaxIdleTurns {
+			return verifier.OutcomeNoChange, verifier.PauseNoChangeLoop, nil
+		}
+		return "", "", nil
+	}
+	st.idleResets++
+	if st.idleResets >= l.cfg.MaxFailedAttempt {
+		return verifier.OutcomeFailed, verifier.PauseIdleLoop, nil
+	}
+	return "", "", nil
+}
+
+func hasInvalidToolArgsJSON(calls []inference.ToolCall) bool {
+	for _, tc := range calls {
+		if !jsontext.Value(tc.Function.Arguments).IsValid() {
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalJSONKey(raw string) string {
+	val := jsontext.Value(slices.Clone([]byte(raw)))
+	if err := val.Canonicalize(); err != nil {
+		return raw
+	}
+	return string(val)
+}
+
+func evictSeenByIDs(seen map[string]seenCall, maskedIDs []string) {
+	if len(seen) == 0 || len(maskedIDs) == 0 {
+		return
+	}
+	idSet := make(map[string]struct{}, len(maskedIDs))
+	for _, id := range maskedIDs {
+		if id != "" {
+			idSet[id] = struct{}{}
+		}
+	}
+	for k, v := range seen {
+		if _, drop := idSet[v.toolCallID]; drop {
+			delete(seen, k)
+		}
+	}
+}
+
+func evictSeenForEdit(seen map[string]seenCall, editedPath string) {
+	if len(seen) == 0 {
+		return
+	}
+	clean := path.Clean(editedPath)
+	for k, v := range seen {
+		if v.name == "search" || v.targetPath == "" || v.targetPath == clean {
+			delete(seen, k)
+		}
+	}
+}
+
+func extractToolTargetPath(name, rawArgs string) string {
+	switch name {
+	case "read":
+		var args readArgs
+		if err := jsonv2.Unmarshal([]byte(rawArgs), &args); err == nil && args.Path != "" {
+			return path.Clean(args.Path)
+		}
+	case "diff":
+		var args diffArgs
+		if err := jsonv2.Unmarshal([]byte(rawArgs), &args); err == nil && args.Path != nil && *args.Path != "" {
+			return path.Clean(*args.Path)
+		}
+	}
+	return ""
 }

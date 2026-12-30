@@ -9,7 +9,6 @@ import (
 	"strings"
 )
 
-// Run mirrors a row of the runs table.
 type Run struct {
 	RunID           string
 	RequestID       string
@@ -123,7 +122,6 @@ func isActiveRunConflict(err error) bool {
 	return strings.Contains(msg, "runs.repo_root") || strings.Contains(msg, "idx_runs_one_active_per_repo")
 }
 
-// GetRun returns the run with runID or ErrNotFound.
 func (s *Store) GetRun(ctx context.Context, runID string) (*Run, error) {
 	run, err := scanRun(s.reader.QueryRowContext(ctx, "SELECT "+runColumns+" FROM runs WHERE run_id = ?", runID))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -135,7 +133,6 @@ func (s *Store) GetRun(ctx context.Context, runID string) (*Run, error) {
 	return run, nil
 }
 
-// GetRunByRequestID returns the run with requestID or ErrNotFound.
 func (s *Store) GetRunByRequestID(ctx context.Context, requestID string) (*Run, error) {
 	run, err := scanRun(s.reader.QueryRowContext(ctx, "SELECT "+runColumns+" FROM runs WHERE request_id = ?", requestID))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -195,85 +192,57 @@ func (s *Store) queryRuns(ctx context.Context, op, query string, args ...any) ([
 	return out, nil
 }
 
+func (s *Store) execRunUpdate(ctx context.Context, runID, op, query string, args ...any) error {
+	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			return fmt.Errorf("update: %w", err)
+		}
+		return checkRowsAffected(res, op)
+	})
+	if err != nil {
+		return fmt.Errorf("store: %s %q: %w", op, runID, err)
+	}
+	return nil
+}
+
 // UpdateRunStatus updates a run's status, pause fields, and exit code.
 // pauseSummary MUST already be redacted by the caller.
 func (s *Store) UpdateRunStatus(ctx context.Context, runID, status string, pauseReason, pauseSummary *string, exitCode *int) error {
-	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE runs
-			SET status = ?, pause_reason = ?, pause_summary = ?, exit_code = ?, updated_at = ?
-			WHERE run_id = ?`,
-			status, stringPtrNull(pauseReason), stringPtrNull(pauseSummary),
-			intPtrNull(exitCode), nowUTC(), runID,
-		)
-		if err != nil {
-			return fmt.Errorf("update: %w", err)
-		}
-		return checkRowsAffected(res, "update run status")
-	})
-	if err != nil {
-		return fmt.Errorf("store: update run status %q: %w", runID, err)
-	}
-	return nil
+	return s.execRunUpdate(ctx, runID, "update run status",
+		`UPDATE runs
+		 SET status = ?, pause_reason = ?, pause_summary = ?, exit_code = ?, updated_at = ?
+		 WHERE run_id = ?`,
+		status, stringPtrNull(pauseReason), stringPtrNull(pauseSummary),
+		intPtrNull(exitCode), nowUTC(), runID,
+	)
 }
 
-// UpdateRunRevisionAndStep updates the run's current revision, active step
-// index, and current commit.
 func (s *Store) UpdateRunRevisionAndStep(ctx context.Context, runID string, revNum, activeStepIdx int, currentCommit string) error {
-	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE runs
-			SET current_revision = ?, active_step_index = ?, current_commit = ?, updated_at = ?
-			WHERE run_id = ?`,
-			revNum, activeStepIdx, currentCommit, nowUTC(), runID,
-		)
-		if err != nil {
-			return fmt.Errorf("update: %w", err)
-		}
-		return checkRowsAffected(res, "update run revision")
-	})
-	if err != nil {
-		return fmt.Errorf("store: update run revision %q: %w", runID, err)
-	}
-	return nil
+	return s.execRunUpdate(ctx, runID, "update run revision",
+		`UPDATE runs
+		 SET current_revision = ?, active_step_index = ?, current_commit = ?, updated_at = ?
+		 WHERE run_id = ?`,
+		revNum, activeStepIdx, currentCommit, nowUTC(), runID,
+	)
 }
 
-// SetPendingCommit records the 2PC intent record in pending_commit_json.
 func (s *Store) SetPendingCommit(ctx context.Context, runID string, pc PendingCommit) error {
 	raw, err := json.Marshal(pc)
 	if err != nil {
 		return fmt.Errorf("store: marshal pending commit for run %q: %w", runID, err)
 	}
-	err = s.withImmediateTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx,
-			"UPDATE runs SET pending_commit_json = ?, updated_at = ? WHERE run_id = ?",
-			string(raw), nowUTC(), runID,
-		)
-		if err != nil {
-			return fmt.Errorf("update: %w", err)
-		}
-		return checkRowsAffected(res, "set pending commit")
-	})
-	if err != nil {
-		return fmt.Errorf("store: set pending commit for run %q: %w", runID, err)
-	}
-	return nil
+	return s.execRunUpdate(ctx, runID, "set pending commit",
+		"UPDATE runs SET pending_commit_json = ?, updated_at = ? WHERE run_id = ?",
+		string(raw), nowUTC(), runID,
+	)
 }
 
-// ClearPendingCommit clears pending_commit_json for runID.
 func (s *Store) ClearPendingCommit(ctx context.Context, runID string) error {
-	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx,
-			"UPDATE runs SET pending_commit_json = NULL, updated_at = ? WHERE run_id = ?",
-			nowUTC(), runID,
-		)
-		if err != nil {
-			return fmt.Errorf("update: %w", err)
-		}
-		return checkRowsAffected(res, "clear pending commit")
-	})
-	if err != nil {
-		return fmt.Errorf("store: clear pending commit for run %q: %w", runID, err)
-	}
-	return nil
+	return s.execRunUpdate(ctx, runID, "clear pending commit",
+		"UPDATE runs SET pending_commit_json = NULL, updated_at = ? WHERE run_id = ?",
+		nowUTC(), runID,
+	)
 }
 
 // CompleteStepCommit atomically finalizes Phase 2 of the 2PC commit. It

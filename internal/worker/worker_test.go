@@ -167,11 +167,32 @@ func TestToolRouter_EditCRLFAtomicAndProtectionProbe(t *testing.T) {
 		t.Fatalf("CRLF was not preserved: %q", string(rawAfterOK))
 	}
 
+	// Verify protection probe rejects symlink escape, protected test file, and oracle file edits.
+	for _, tc := range []struct {
+		id, path, want string
+	}{
+		{"esc", "src/escape.go", "symlink encountered"},
+		{"prot", "src/app_test.go", "write rejected"},
+		{"orac", "src/oracle_test.go", "write rejected"},
+	} {
+		args, _ := json.Marshal(map[string]any{
+			"path":    tc.path,
+			"mode":    "replace",
+			"edits":   []map[string]string{{"old_text": "package src", "new_text": "package evil"}},
+			"content": nil,
+		})
+		if pout := router.DispatchTool(context.Background(), inference.ToolCall{
+			ID: tc.id, Type: "function", Function: inference.ToolCallFunction{Name: "edit", Arguments: string(args)},
+		}); pout.EditOK || !strings.Contains(pout.Content, tc.want) {
+			t.Fatalf("expected %s edit rejection (%q), got %+v", tc.path, tc.want, pout)
+		}
+	}
+
 	// Search via ripgrep JSON works cleanly.
 	sout := router.DispatchTool(context.Background(), inference.ToolCall{
 		ID: "srch", Type: "function", Function: inference.ToolCallFunction{
 			Name:      "search",
-			Arguments: `{"query":"return \"new\"","glob":"src/*.go","fixed_strings":true,"case_sensitive":true,"max_results":10}`,
+			Arguments: `{"query":"return \"new\"","glob":"src/*.go","fixed_strings":true,"case_sensitive":true,"files_only":false,"max_results":10}`,
 		},
 	})
 	if !sout.OK || !strings.Contains(sout.Content, "src/app.go:3:") {
@@ -189,7 +210,7 @@ func TestMaskOldObservations(t *testing.T) {
 		{Role: "assistant", ToolCalls: []inference.ToolCall{
 			{ID: "1", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"src/app.go","start_line":10,"end_line":50}`}},
 			{ID: "2", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"src/auto.go","start_line":null,"end_line":null}`}},
-			{ID: "3", Type: "function", Function: inference.ToolCallFunction{Name: "search", Arguments: `{"query":"FindMe","glob":null,"fixed_strings":true,"case_sensitive":true,"max_results":10}`}},
+			{ID: "3", Type: "function", Function: inference.ToolCallFunction{Name: "search", Arguments: `{"query":"FindMe","glob":null,"fixed_strings":true,"case_sensitive":true,"files_only":false,"max_results":10}`}},
 			{ID: "4", Type: "function", Function: inference.ToolCallFunction{Name: "diff", Arguments: `{"path":"src/app.go","staged":false}`}},
 			{ID: "5", Type: "function", Function: inference.ToolCallFunction{Name: "edit", Arguments: `{"path":"src/app.go","mode":"replace","edits":[],"content":null}`}},
 			{ID: "6", Type: "function", Function: inference.ToolCallFunction{Name: "verify", Arguments: `{"command_id":null,"timeout_sec":null}`}},
@@ -312,7 +333,11 @@ func TestLoop_SameTurnVerifyGuardEffortEscalationAndRalphReset(t *testing.T) {
 	if lastMsg.ToolCallID != "v0" || !strings.Contains(lastMsg.Content, "skipped:") {
 		t.Fatalf("expected same-turn verify guard message, got %+v", lastMsg)
 	}
-	// Verify attempt 3 received Fresh-Context Reset brief and reset history!
+	// Verify attempt 2 stayed warm (escalated to xhigh without wiping history),
+	// and attempt 3 received Fresh-Context Reset brief after error_hash repeated twice!
+	if len(client.calls[2].Messages) <= 2 {
+		t.Fatalf("expected warm KV-cached history on first verify failure, got len=%d", len(client.calls[2].Messages))
+	}
 	resetCallMsgs := client.calls[3].Messages
 	if len(resetCallMsgs) != 2 || !strings.Contains(resetCallMsgs[1].Content, "Fresh-Context Reset") {
 		t.Fatalf("expected Ralph reset brief with fresh 2-message history, got len=%d content=%q", len(resetCallMsgs), resetCallMsgs[1].Content)
@@ -355,10 +380,28 @@ func TestToolRouter_SecurityHardeningAndMixedEOL(t *testing.T) {
 
 	// Caller glob "*.pem" must NOT override mandatory !*.pem exclusion in search.
 	sout := router.DispatchTool(context.Background(), inference.ToolCall{
-		ID: "s1", Type: "function", Function: inference.ToolCallFunction{Name: "search", Arguments: `{"query":"SECRET_MARKER","glob":"*.pem","fixed_strings":true,"case_sensitive":true,"max_results":10}`},
+		ID: "s1", Type: "function", Function: inference.ToolCallFunction{Name: "search", Arguments: `{"query":"SECRET_MARKER","glob":"*.pem","fixed_strings":true,"case_sensitive":true,"files_only":false,"max_results":10}`},
 	})
 	if strings.Contains(sout.Content, "SECRET_MARKER") {
 		t.Fatalf("search glob bypassed .pem exclusion: %+v", sout)
+	}
+	if rout := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "r_pem", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"src/secret.pem","start_line":null,"end_line":null}`},
+	}); rout.OK {
+		t.Fatalf("expected read of .pem secret file to be rejected, got %+v", rout)
+	}
+	if dout := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "d_pem", Type: "function", Function: inference.ToolCallFunction{Name: "diff", Arguments: `{"path":"src/secret.pem","staged":false}`},
+	}); dout.OK {
+		t.Fatalf("expected diff of .pem secret file to be rejected, got %+v", dout)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "src/secret.pem"), []byte("LEAKED_PEM_BODY\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if dout := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "d_all", Type: "function", Function: inference.ToolCallFunction{Name: "diff", Arguments: `{"path":null,"staged":false}`},
+	}); strings.Contains(dout.Content, "LEAKED_PEM_BODY") || strings.Contains(dout.Content, "secret.pem") {
+		t.Fatalf("diff(path=null) leaked secret file: %+v", dout)
 	}
 
 	// MIXED-EOL file keeps untouched CRLF and LF lines intact.
@@ -536,7 +579,7 @@ func TestToolRouter_SearchLimitCancelAndCanceledContext(t *testing.T) {
 	out := router.DispatchTool(context.Background(), inference.ToolCall{
 		ID: "s1", Type: "function", Function: inference.ToolCallFunction{
 			Name:      "search",
-			Arguments: `{"query":"needle","glob":"*.txt","fixed_strings":true,"case_sensitive":true,"max_results":1}`,
+			Arguments: `{"query":"needle","glob":"*.txt","fixed_strings":true,"case_sensitive":true,"files_only":false,"max_results":1}`,
 		},
 	})
 	if !out.OK || !strings.Contains(out.Content, "many.txt:1:") || !strings.Contains(out.Content, "[capped at 1 matches]") {
@@ -549,7 +592,7 @@ func TestToolRouter_SearchLimitCancelAndCanceledContext(t *testing.T) {
 	out = router.DispatchTool(context.Background(), inference.ToolCall{
 		ID: "s2", Type: "function", Function: inference.ToolCallFunction{
 			Name:      "search",
-			Arguments: `{"query":"only","glob":"only.txt","fixed_strings":true,"case_sensitive":true,"max_results":1}`,
+			Arguments: `{"query":"only","glob":"only.txt","fixed_strings":true,"case_sensitive":true,"files_only":false,"max_results":1}`,
 		},
 	})
 	if !out.OK || !strings.Contains(out.Content, "only.txt:1:") || strings.Contains(out.Content, "[capped") {
@@ -561,7 +604,7 @@ func TestToolRouter_SearchLimitCancelAndCanceledContext(t *testing.T) {
 	out = router.DispatchTool(ctx, inference.ToolCall{
 		ID: "s3", Type: "function", Function: inference.ToolCallFunction{
 			Name:      "search",
-			Arguments: `{"query":"needle","glob":"*.txt","fixed_strings":true,"case_sensitive":true,"max_results":10}`,
+			Arguments: `{"query":"needle","glob":"*.txt","fixed_strings":true,"case_sensitive":true,"files_only":false,"max_results":10}`,
 		},
 	})
 	if out.OK || !strings.Contains(out.Content, "search canceled") {
@@ -607,8 +650,8 @@ func TestToolRouter_EditUXEnhancements(t *testing.T) {
 			"}",
 			"",
 		}, "\n"),
-		"src/many.txt": "1\n2\n3\n4\n5\n",
-		"src/big.txt":  strings.Repeat("é", 900) + "\nend\n",
+		"src/many.txt": "1\n2\n3\n4\n5\n6\n7\n8\n9\n",
+		"src/big.txt":  strings.Repeat("é", 1200) + "\nend\n",
 	})
 	step := plan.Step{ID: "s1", Objective: "o", WritableGlobs: []string{"src/**"}, VerifyCmd: []string{"true"}}
 	pe, _ := plan.NewPolicyEngine(step)
@@ -687,18 +730,18 @@ func TestToolRouter_EditUXEnhancements(t *testing.T) {
 		t.Fatalf("uniform indentation delta corrupted file:\n%s", string(gotUniform))
 	}
 
-	// >4 edits omit ±2-line snippet.
+	// >8 edits omit ±2-line snippet.
 	out = router.DispatchTool(context.Background(), inference.ToolCall{
 		ID: "many-edits", Type: "function", Function: inference.ToolCallFunction{
 			Name:      "edit",
-			Arguments: `{"path":"src/many.txt","mode":"replace","edits":[{"old_text":"1","new_text":"a"},{"old_text":"2","new_text":"b"},{"old_text":"3","new_text":"c"},{"old_text":"4","new_text":"d"},{"old_text":"5","new_text":"e"}],"content":null}`,
+			Arguments: `{"path":"src/many.txt","mode":"replace","edits":[{"old_text":"1","new_text":"a"},{"old_text":"2","new_text":"b"},{"old_text":"3","new_text":"c"},{"old_text":"4","new_text":"d"},{"old_text":"5","new_text":"e"},{"old_text":"6","new_text":"f"},{"old_text":"7","new_text":"g"},{"old_text":"8","new_text":"h"},{"old_text":"9","new_text":"i"}],"content":null}`,
 		},
 	})
 	if !out.EditOK || strings.Contains(out.Content, "--- lines ") {
-		t.Fatalf("expected >4 edits to omit receipt snippet, got:\n%s", out.Content)
+		t.Fatalf("expected >8 edits to omit receipt snippet, got:\n%s", out.Content)
 	}
 
-	// Receipt capped UTF-8-safely at <= 1536 bytes.
+	// Receipt capped UTF-8-safely at <= maxEditReceiptBytes.
 	out = router.DispatchTool(context.Background(), inference.ToolCall{
 		ID: "big-receipt", Type: "function", Function: inference.ToolCallFunction{
 			Name:      "edit",
@@ -803,29 +846,27 @@ func TestLoop_InitialErrorAttempt2DiffTruncatedCallsAndDupEdit(t *testing.T) {
 		t.Fatalf("Attempt 1 triggered premature Ralph reset:\n%s", att1Brief)
 	}
 
-	// Truncated tool_calls turn inserted paired synthetic tool results + nudge.
+	// Truncated tool_calls turn inserted paired synthetic tool results + inline note (no user injection).
 	afterTruncMsgs := client.calls[1].Messages
-	var sawTrunc1, sawTrunc2, sawTruncNudge bool
+	var sawTrunc1, sawTrunc2, sawTruncNote bool
 	for _, m := range afterTruncMsgs {
 		if m.Role == "tool" && m.ToolCallID == "trunc1" {
 			sawTrunc1 = true
 		}
 		if m.Role == "tool" && m.ToolCallID == "trunc2" {
 			sawTrunc2 = true
-		}
-		if m.Role == "user" && strings.Contains(m.Content, "Tool call arguments were truncated (finish_reason=length). Emit a smaller edit.") {
-			sawTruncNudge = true
+			sawTruncNote = strings.Contains(m.Content, "smaller edit")
 		}
 	}
-	if !sawTrunc1 || !sawTrunc2 || !sawTruncNudge {
-		t.Fatalf("missing paired truncated tool results or nudge: t1=%v t2=%v nudge=%v", sawTrunc1, sawTrunc2, sawTruncNudge)
+	if !sawTrunc1 || !sawTrunc2 || !sawTruncNote {
+		t.Fatalf("missing paired truncated tool results or inline note: t1=%v t2=%v note=%v", sawTrunc1, sawTrunc2, sawTruncNote)
 	}
 
-	// Duplicate identical failed edit appended hint.
+	// Duplicate failed edit appended hint.
 	afterDupMsgs := client.calls[3].Messages
 	var sawDupHint bool
 	for _, m := range afterDupMsgs {
-		if m.Role == "tool" && m.ToolCallID == "dup2" && strings.Contains(m.Content, "[hint: identical edit failed again — inspect the error or target line range before retrying]") {
+		if m.Role == "tool" && m.ToolCallID == "dup2" && strings.Contains(m.Content, "already failed") {
 			sawDupHint = true
 		}
 	}
@@ -833,27 +874,17 @@ func TestLoop_InitialErrorAttempt2DiffTruncatedCallsAndDupEdit(t *testing.T) {
 		t.Fatal("expected duplicate failed edit hint on dup2")
 	}
 
-	// Attempt 2 received compact filtered diff + lastErrTail + failed hypothesis, without claiming repeated twice.
-	att2Brief := client.calls[4].Messages[1].Content
+	// Single verify failure keeps warm KV-cached transcript and escalates effort to xhigh.
+	att2Msgs := client.calls[4].Messages
 	if client.calls[4].ReasoningEffort != inference.EffortXHigh {
 		t.Fatalf("Attempt 2 effort=%s, want xhigh", client.calls[4].ReasoningEffort)
 	}
-	if !strings.Contains(att2Brief, "### Current Diff (<= 8 KB)") || !strings.Contains(att2Brief, "+var X = 9") {
-		t.Fatalf("Attempt 2 missing compact diff:\n%s", att2Brief)
+	if len(att2Msgs) <= 2 {
+		t.Fatalf("expected warm KV-cached history on single verify failure, got len=%d", len(att2Msgs))
 	}
-	_, diffSection, _ := strings.Cut(att2Brief, "### Current Diff (<= 8 KB)")
-	diffSection, _, _ = strings.Cut(diffSection, "### Deduplicated Error Tail")
-	if strings.Contains(diffSection, "LEAKED_SECRET") || strings.Contains(diffSection, "secret.txt") {
-		t.Fatalf("Attempt 2 leaked excluded file in Current Diff:\n%s", diffSection)
-	}
-	if !strings.Contains(att2Brief, "compiler_head_err") || !strings.Contains(att2Brief, "try setting X=9") {
-		t.Fatalf("Attempt 2 missing lastErrTail or failed hypothesis:\n%s", att2Brief)
-	}
-	if strings.Contains(att2Brief, "repeated twice") {
-		t.Fatalf("Attempt 2 falsely claimed repeated twice after only 1 failure:\n%s", att2Brief)
-	}
-	if strings.Contains(att2Brief, "(Repeated Failure)") {
-		t.Fatalf("Attempt 2 heading falsely said (Repeated Failure) after only 1 failure:\n%s", att2Brief)
+	lastAtt2 := att2Msgs[len(att2Msgs)-1]
+	if lastAtt2.Role != "tool" || lastAtt2.ToolCallID != "v1" || !strings.Contains(lastAtt2.Content, "compiler_head_err") {
+		t.Fatalf("expected verify error in warm transcript tool message, got %+v", lastAtt2)
 	}
 }
 
@@ -917,6 +948,8 @@ func TestLoop_ResumeSeedsInitialErrorTailAndInitialDiff(t *testing.T) {
 	if res.Outcome != verifier.OutcomeBlocked {
 		t.Fatalf("expected OutcomeBlocked, got %+v", res)
 	}
+	// Verify resumed call consumed InitialDiff once, kept warm on single verify failure,
+	// and updated lastErrTail/diff on reset.
 	if len(client.calls) != 2 {
 		t.Fatalf("expected 2 inference calls, got %d", len(client.calls))
 	}
@@ -935,12 +968,10 @@ func TestLoop_ResumeSeedsInitialErrorTailAndInitialDiff(t *testing.T) {
 		t.Fatalf("resumed brief leaked excluded diff:\n%s", att2Brief)
 	}
 
-	att3Brief := client.calls[1].Messages[1].Content
-	if !strings.Contains(att3Brief, "+var X = 77") || strings.Contains(att3Brief, "+from_initial_diff") {
-		t.Fatalf("expected Attempt 3 to read live DiffVsHead instead of stale InitialDiff:\n%s", att3Brief)
-	}
-	if !strings.Contains(att3Brief, "live_verify_err") {
-		t.Fatalf("expected Attempt 3 error tail to update to live_verify_err:\n%s", att3Brief)
+	// Single verify failure stays warm (error returned inline in tool message) with live_verify_err.
+	att3Msgs := client.calls[1].Messages
+	if len(att3Msgs) <= 2 || !strings.Contains(att3Msgs[len(att3Msgs)-1].Content, "live_verify_err") {
+		t.Fatalf("expected warm continuation carrying live_verify_err, got %+v", att3Msgs)
 	}
 
 	// diffStat is clamped at 2048 bytes.
@@ -993,8 +1024,8 @@ func TestToolRouter_AuditFixRegressions(t *testing.T) {
 	if out.EditOK {
 		t.Fatalf("expected missed prefixed edit to fail, got %+v", out)
 	}
-	if strings.Contains(out.Content, "similarity=43%") || !strings.Contains(out.Content, "similarity=33%") {
-		t.Fatalf("missed prefixed edit leaked stripped text into nearestLineHint (want unstripped 33%%, not stripped 43%%): %s", out.Content)
+	if !strings.Contains(out.Content, "closest match at lines 2-3") || !strings.Contains(out.Content, "   2| alpha = 1") {
+		t.Fatalf("missed prefixed edit should report line-numbered lines 2-3 unstripped hint: %s", out.Content)
 	}
 
 	// Mixed tab/space indentation shifts must refuse mutation.
@@ -1153,13 +1184,12 @@ func TestToolRouter_RejectsBinaryReadAndEdit(t *testing.T) {
 }
 
 func TestLoop_ProductiveExplorationDoesNotTripIdleGuard(t *testing.T) {
-	dir, sha, root := setupWorkerRepo(t, map[string]string{
+	_, sha, root := setupWorkerRepo(t, map[string]string{
 		"a.go": "package p\nvar A = 1\n",
 		"b.go": "package p\nvar B = 1\n",
 		"c.go": "package p\nvar C = 1\n",
 		"d.go": "package p\nvar D = 1\n",
 	})
-	_ = dir
 	step := plan.Step{ID: "s1", Objective: "o", WritableGlobs: []string{"a.go"}, VerifyCmd: []string{"true"}}
 	pe, _ := plan.NewPolicyEngine(step)
 	ah, _ := plan.ComputeAssignmentHash(step)
@@ -1179,7 +1209,7 @@ func TestLoop_ProductiveExplorationDoesNotTripIdleGuard(t *testing.T) {
 			{ToolCalls: []inference.ToolCall{{ID: "3", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"c.go","start_line":null,"end_line":null}`}}}},
 			{ToolCalls: []inference.ToolCall{{ID: "4", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"d.go","start_line":null,"end_line":null}`}}}},
 			{ToolCalls: []inference.ToolCall{{ID: "5", Type: "function", Function: inference.ToolCallFunction{Name: "edit", Arguments: `{"path":"a.go","mode":"replace","edits":[{"old_text":"A = 1","new_text":"A = 2"}],"content":null}`}}}},
-			{ToolCalls: []inference.ToolCall{{ID: "6", Type: "function", Function: inference.ToolCallFunction{Name: "verify", Arguments: `{"command_id":null,"timeout_s":null}`}}}},
+			{ToolCalls: []inference.ToolCall{{ID: "6", Type: "function", Function: inference.ToolCallFunction{Name: "verify", Arguments: `{"command_id":null,"timeout_sec":null}`}}}},
 		},
 	}
 	loop, err := NewLoop(Config{Client: client, Router: router, Step: step, MaxIdleTurns: 3, MaxFailedAttempt: 2})
@@ -1213,7 +1243,7 @@ func TestToolRouter_SearchFilesOnlyMultilineAndReadHint(t *testing.T) {
 		t.Fatal("expected needsMultilineRegex=false for literal backslash-n or plain query")
 	}
 
-	dir, sha, root := setupWorkerRepo(t, map[string]string{
+	_, sha, root := setupWorkerRepo(t, map[string]string{
 		"src/keep.go":     "package src\nvar A = \"one\"\nvar B = \"two\"\n",
 		"src/sub/deep.go": "package sub\nfunc F() {\n\treturn\n}\n",
 		"src/.env.local":  "TOKEN=1\n",
@@ -1221,7 +1251,6 @@ func TestToolRouter_SearchFilesOnlyMultilineAndReadHint(t *testing.T) {
 		".env":            "TOP=1\n",
 		"src/excluded.go": "package src\n// excluded\n",
 	})
-	_ = dir
 	step := plan.Step{ID: "s1", Objective: "o", WritableGlobs: []string{"src/**"}, VerifyCmd: []string{"true"}}
 	pe, _ := plan.NewPolicyEngine(step)
 	ah, _ := plan.ComputeAssignmentHash(step)
@@ -1431,5 +1460,64 @@ func TestLoop_ReReadAfterMaskingDoesNotTripIdleGuard(t *testing.T) {
 	res := loop.RunStep(context.Background())
 	if res.Outcome != verifier.OutcomePassed {
 		t.Fatalf("expected pass when re-reading masked a.go (MaxIdleTurns=1), got outcome=%s reason=%s", res.Outcome, res.PauseReason)
+	}
+}
+
+func TestMaskHysteresisDisambigAndSyntaxNote(t *testing.T) {
+	// 1. MaskOldObservationsWithTarget stops once estimated tokens fall below targetTokens.
+	big := strings.Repeat("x", 3500) // ~1000 tokens
+	msgs := []inference.Message{
+		{Role: "system", Content: "sys"},
+		{Role: "assistant", ToolCalls: []inference.ToolCall{
+			{ID: "t1", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"a.go","start_line":1,"end_line":100}`}},
+			{ID: "t2", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"b.go","start_line":1,"end_line":100}`}},
+			{ID: "t3", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"c.go","start_line":1,"end_line":100}`}},
+		}},
+		{Role: "tool", ToolCallID: "t1", Name: "read", Content: big},
+		{Role: "tool", ToolCallID: "t2", Name: "read", Content: big},
+		{Role: "tool", ToolCallID: "t3", Name: "read", Content: big},
+	}
+	_, ids := MaskOldObservationsWithTarget(msgs, 3000, 2500, 2100, 1)
+	if len(ids) != 1 || ids[0] != "t1" {
+		t.Fatalf("expected hysteresis masking to stop after t1, got %v", ids)
+	}
+	// Below triggerTokens does zero mutations.
+	_, none := MaskOldObservationsWithTarget(msgs, 2400, 2500, 1500, 1)
+	if len(none) != 0 {
+		t.Fatalf("expected zero masked IDs below trigger, got %v", none)
+	}
+
+	// 2. Ambiguous edit prints ±1-line snippets; non-blocking syntax warning fires on broken Go.
+	_, sha, root := setupWorkerRepo(t, map[string]string{
+		"src/dup.go": "package src\nfunc a() {\n\treturn\n}\nfunc b() {\n\treturn\n}\n",
+		"src/ok.go":  "package src\nfunc OK() int { return 1 }\n",
+	})
+	step := plan.Step{ID: "s1", Objective: "o", WritableGlobs: []string{"src/**"}, VerifyCmd: []string{"true"}}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	v, _ := verifier.New(verifier.Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			return sandbox.ExecResult{ExitCode: 0}, nil
+		}},
+	})
+	router := &ToolRouter{WorktreeRoot: root, Policy: pe, Verifier: v}
+	dupOut := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "d", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "edit",
+			Arguments: `{"path":"src/dup.go","mode":"replace","edits":[{"old_text":"\treturn","new_text":"\t// x"}],"content":null}`,
+		},
+	})
+	if dupOut.EditOK || !strings.Contains(dupOut.Content, "func a()") || !strings.Contains(dupOut.Content, "func b()") {
+		t.Fatalf("expected disambiguation snippets showing both enclosing functions, got %+v", dupOut)
+	}
+	synOut := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "s", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "edit",
+			Arguments: `{"path":"src/ok.go","mode":"replace","edits":[{"old_text":"return 1 }","new_text":"return 1"}],"content":null}`,
+		},
+	})
+	if !synOut.EditOK || !strings.Contains(synOut.Content, "[syntax warning:") {
+		t.Fatalf("expected non-blocking syntax warning on broken Go edit, got %+v", synOut)
 	}
 }

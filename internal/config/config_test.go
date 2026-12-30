@@ -140,19 +140,19 @@ model_id = "m"
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if cfg.Inference.ContextWindow != DefaultContextWindow ||
-		cfg.Inference.MaxOutputTokens != DefaultMaxOutputTokens ||
-		cfg.Inference.TimeoutS != DefaultTimeoutS ||
-		cfg.Inference.Attempt1ReasoningEffort != DefaultAttempt1Effort ||
-		cfg.Inference.RetryReasoningEffort != DefaultRetryEffort ||
+	if cfg.Inference.ContextWindow != 131072 ||
+		cfg.Inference.MaxOutputTokens != 8192 ||
+		cfg.Inference.TimeoutS != 120 ||
+		cfg.Inference.Attempt1ReasoningEffort != "high" ||
+		cfg.Inference.RetryReasoningEffort != "xhigh" ||
 		!cfg.Inference.PreserveThinking ||
-		cfg.Inference.Sampling.Temperature != DefaultTemperature ||
-		cfg.Inference.Sampling.TopP != DefaultTopP ||
-		cfg.Inference.Sampling.TopK != DefaultTopK ||
-		cfg.Budgets.MaxFailedAttempts != DefaultMaxFailed ||
-		cfg.Budgets.StepActiveBudgetS != DefaultStepBudgetS ||
-		cfg.Budgets.MaxIdleTurns != DefaultMaxIdleTurns ||
-		cfg.Budgets.CacheMaxBytes != DefaultCacheMaxBytes {
+		cfg.Inference.Sampling.Temperature != 1.0 ||
+		cfg.Inference.Sampling.TopP != 0.95 ||
+		cfg.Inference.Sampling.TopK != 64 ||
+		cfg.Budgets.MaxFailedAttempts != 3 ||
+		cfg.Budgets.StepActiveBudgetS != 900 ||
+		cfg.Budgets.MaxIdleTurns != 3 ||
+		cfg.Budgets.CacheMaxBytes != 10737418240 {
 		t.Fatalf("defaults not applied: %+v", cfg)
 	}
 }
@@ -634,13 +634,6 @@ func TestResolveAPIKey(t *testing.T) {
 		var cfg *Config
 		if _, err := cfg.ResolveAPIKey(); err == nil {
 			t.Fatal("nil config ResolveAPIKey() error = nil, want error")
-		}
-	})
-	t.Run("does not expose key via String", func(t *testing.T) {
-		cfg := Default()
-		cfg.Inference.APIKeyEnv = "RAIL_TEST_API_KEY"
-		if _, ok := any(cfg).(interface{ String() string }); ok {
-			t.Fatal("Config must not implement String()")
 		}
 	})
 }

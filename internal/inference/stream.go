@@ -201,15 +201,11 @@ func parseSSEStream(r io.Reader, promptEstimate int, onDelta func(StreamDelta)) 
 	completionTextLen := contentBuf.Len() + reasoningBuf.Len()
 	for _, idx := range indices {
 		b := builders[idx]
-		typ := b.typ
-		if typ == "" {
-			typ = "function"
-		}
 		args := b.args.String()
 		completionTextLen += len(b.name) + len(args)
 		toolCalls = append(toolCalls, ToolCall{
 			ID:   b.id,
-			Type: typ,
+			Type: b.typ,
 			Function: ToolCallFunction{
 				Name:      b.name,
 				Arguments: args,

@@ -11,17 +11,26 @@ import (
 
 // MaskOldObservations replaces bulky tool results older than the newest
 // keepRecent tool messages when estimated tokens exceed softTokenBudget.
-// Every tool_call_id pairing, system prompt, user brief, and assistant turn
-// stays intact so KV-cache prefixes and API invariants are preserved.
 func MaskOldObservations(msgs []inference.Message, tools []inference.ToolDef, softTokenBudget, keepRecent int) ([]inference.Message, int) {
 	if softTokenBudget <= 0 {
 		return msgs, 0
 	}
+	out, maskedIDs := MaskOldObservationsWithTarget(msgs, inference.EstimateMessagesTokens(msgs, tools), softTokenBudget, 0, keepRecent)
+	return out, len(maskedIDs)
+}
+
+// MaskOldObservationsWithTarget applies hysteresis-based observation masking:
+// nothing is touched until currentTokens exceeds triggerTokens; once triggered,
+// old bulky tool outputs before keepRecent are masked oldest-first until
+// estimated tokens drop to targetTokens (or none remain). It returns the
+// updated messages and the tool_call_ids that were masked so callers can evict
+// only those entries from duplicate-read tracking without breaking unrelated hits.
+func MaskOldObservationsWithTarget(msgs []inference.Message, currentTokens, triggerTokens, targetTokens, keepRecent int) ([]inference.Message, []string) {
+	if triggerTokens <= 0 || currentTokens <= triggerTokens {
+		return msgs, nil
+	}
 	if keepRecent < 1 {
 		keepRecent = 3
-	}
-	if inference.EstimateMessagesTokens(msgs, tools) <= softTokenBudget {
-		return msgs, 0
 	}
 
 	var toolIndices []int
@@ -31,7 +40,7 @@ func MaskOldObservations(msgs []inference.Message, tools []inference.ToolDef, so
 		}
 	}
 	if len(toolIndices) <= keepRecent {
-		return msgs, 0
+		return msgs, nil
 	}
 
 	cutoff := len(toolIndices) - keepRecent
@@ -48,12 +57,14 @@ func MaskOldObservations(msgs []inference.Message, tools []inference.ToolDef, so
 		}
 	}
 
-	out := make([]inference.Message, len(msgs))
-	copy(out, msgs)
-
-	masked := 0
+	var out []inference.Message
+	est := currentTokens
+	var maskedIDs []string
 	for _, idx := range toolIndices[:cutoff] {
-		m := out[idx]
+		if targetTokens > 0 && est <= targetTokens {
+			break
+		}
+		m := msgs[idx]
 		if m.Name == "blocked" || len(m.Content) <= 160 {
 			continue
 		}
@@ -76,11 +87,20 @@ func MaskOldObservations(msgs []inference.Message, tools []inference.ToolDef, so
 		if len(replacement) >= len(m.Content) {
 			continue
 		}
+		if out == nil {
+			out = make([]inference.Message, len(msgs))
+			copy(out, msgs)
+		}
+		savedBytes := len(m.Content) - len(replacement)
 		m.Content = replacement
 		out[idx] = m
-		masked++
+		maskedIDs = append(maskedIDs, m.ToolCallID)
+		est -= int(float64(savedBytes) / 3.5)
 	}
-	return out, masked
+	if out == nil {
+		return msgs, nil
+	}
+	return out, maskedIDs
 }
 
 func formatMaskedLabel(name, rawArgs, content string) string {

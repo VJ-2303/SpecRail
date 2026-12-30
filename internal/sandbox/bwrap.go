@@ -19,8 +19,7 @@ import (
 
 var bwrapVersionRe = regexp.MustCompile(`(\d+)\.(\d+)\.(\d+)`)
 
-// ParseBwrapVersion extracts major.minor.patch from `bwrap --version` output.
-func ParseBwrapVersion(output string) (major, minor, patch int, ok bool) {
+func parseBwrapVersion(output string) (major, minor, patch int, ok bool) {
 	m := bwrapVersionRe.FindStringSubmatch(output)
 	if len(m) != 4 {
 		return 0, 0, 0, false
@@ -34,8 +33,7 @@ func ParseBwrapVersion(output string) (major, minor, patch int, ok bool) {
 	return maj, minV, pat, true
 }
 
-// IsAppArmorUsernsError detects Ubuntu 24.04/25.04 AppArmor unprivileged userns denial.
-func IsAppArmorUsernsError(exitCode int, stderr string) bool {
+func isAppArmorUsernsError(exitCode int, stderr string) bool {
 	return exitCode != 0 && strings.Contains(stderr, "setting up uid map: Permission denied")
 }
 
@@ -105,7 +103,11 @@ func (r *bwrapRunner) ExecIsolated(ctx context.Context, req ExecRequest) (ExecRe
 
 	snapPath := req.SnapshotDir
 	if snapPath == "" && req.SnapshotFD > 0 {
-		snapPath, _ = os.Readlink(fmt.Sprintf("/proc/self/fd/%d", req.SnapshotFD))
+		resolved, rerr := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", req.SnapshotFD))
+		if rerr != nil {
+			return ExecResult{}, fmt.Errorf("%w: resolve snapshot fd: %w", ErrInvalidRequest, rerr)
+		}
+		snapPath = resolved
 	}
 	useOverlay := false
 	if req.WritableOverlay && snapPath != "" && !strings.ContainsRune(snapPath, ':') {

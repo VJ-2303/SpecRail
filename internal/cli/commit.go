@@ -78,7 +78,6 @@ func (c *coordinator) commitStep2PC(
 		return "", fmt.Errorf("candidate_hash drift before commit (%s != %s)", candHash, gate.CandidateHash)
 	}
 
-	// Phase 1: write tree + persist pending_commit_json.
 	expectedParent := runRow.CurrentCommit
 	treeSHA, err := workspace.WriteTree2PC(ctx, wtRoot.Dir(), stagePaths)
 	if err != nil {
@@ -95,7 +94,6 @@ func (c *coordinator) commitStep2PC(
 		return "", fmt.Errorf("2PC persist pending commit: %w", err)
 	}
 
-	// Phase 2: commit --no-verify + verify HEAD triplet + atomic DB finalize.
 	msg := fmt.Sprintf("rail(%s): %s\n\nRun-ID: %s\nCandidate-Hash: %s\n", step.ID, step.Objective, runRow.RunID, candHash)
 	commitSHA, err := workspace.Commit2PC(ctx, wtRoot.Dir(), msg)
 	if err != nil {

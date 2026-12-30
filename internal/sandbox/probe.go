@@ -171,7 +171,7 @@ func probeBwrapVersionFlags(ctx context.Context) (check ProbeCheck, ver string, 
 		}, "", "", false
 	}
 	ver = strings.TrimSpace(string(verOut))
-	maj, minV, pat, parsed := ParseBwrapVersion(ver)
+	maj, minV, pat, parsed := parseBwrapVersion(ver)
 	if !parsed {
 		return ProbeCheck{
 			Name:    "bwrap_version_flags",
@@ -297,7 +297,7 @@ func probeBwrapLive(ctx context.Context, bwrapPath string, versionOK bool) (chec
 		exitCode = ee.ExitCode()
 	}
 	errStr := strings.TrimSpace(stderr.String())
-	if IsAppArmorUsernsError(exitCode, errStr) {
+	if isAppArmorUsernsError(exitCode, errStr) {
 		return ProbeCheck{
 			Name:    "bwrap_live_probe",
 			Status:  StatusWarn,
@@ -355,11 +355,22 @@ func probeLandlockAndSeccomp(bwrapOK, appArmorBlocked bool) (check ProbeCheck, a
 func probeOpenat2(cacheDir string) (ProbeCheck, bool) {
 	dir := cacheDir
 	if dir != "" {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			dir = os.TempDir()
+		if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+			dir = ""
 		}
-	} else {
-		dir = os.TempDir()
+	}
+	if dir == "" {
+		tmp, err := os.MkdirTemp("", "rail-openat2-probe-*")
+		if err != nil {
+			return ProbeCheck{
+				Name:    "openat2_probe",
+				Status:  StatusFail,
+				Message: "failed to create temp dir for openat2 probe",
+				Detail:  err.Error(),
+			}, false
+		}
+		defer func() { _ = os.RemoveAll(tmp) }()
+		dir = tmp
 	}
 	r, err := workspace.OpenRoot(dir)
 	if err != nil {

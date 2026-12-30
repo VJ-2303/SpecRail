@@ -46,7 +46,6 @@ func redactSecret(s, secret string) string {
 	return reURLUserinfo.ReplaceAllString(s, "://[REDACTED]@")
 }
 
-// ClientConfig holds settings for connecting to an OpenAI-compatible endpoint.
 type ClientConfig struct {
 	BaseURL                          string
 	APIKey                           string
@@ -162,7 +161,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		ResponseHeaderTimeout: cfg.Timeout,
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 	}
-	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialTracked := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		conn, err := dialer.DialContext(ctx, network, addr)
 		if err != nil {
 			return nil, err
@@ -172,13 +171,11 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		}
 		return conn, nil
 	}
+	tr.DialContext = dialTracked
 	tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		raw, err := dialer.DialContext(ctx, network, addr)
+		raw, err := dialTracked(ctx, network, addr)
 		if err != nil {
 			return nil, err
-		}
-		if tracker, ok := ctx.Value(connTrackerKey{}).(*connTracker); ok && tracker != nil {
-			tracker.add(raw)
 		}
 		host, _, err := net.SplitHostPort(addr)
 		if err != nil {
@@ -229,10 +226,6 @@ type wireTemplateFlags struct {
 
 // MarshalRequestBody builds the deterministic JSON payload sent to /chat/completions.
 func (c *Client) MarshalRequestBody(req ChatRequest) ([]byte, error) {
-	model := req.ModelID
-	if model == "" {
-		model = c.cfg.ModelID
-	}
 	effort := req.ReasoningEffort
 	if effort == "" {
 		effort = c.cfg.Attempt1Effort
@@ -245,31 +238,20 @@ func (c *Client) MarshalRequestBody(req ChatRequest) ([]byte, error) {
 	if req.PreserveThinking != nil {
 		preserveThinking = *req.PreserveThinking
 	}
-	mirrorKwargs := c.cfg.MirrorEffortInChatTemplateKwargs
-	if req.MirrorEffortInChatTemplateKwargs != nil {
-		mirrorKwargs = *req.MirrorEffortInChatTemplateKwargs
-	}
-	cachePrompt := c.cfg.CachePrompt
-	if req.CachePrompt != nil {
-		cachePrompt = *req.CachePrompt
-	}
 
 	maxTokens := req.MaxOutputTokens
 	if maxTokens <= 0 {
 		maxTokens = c.cfg.MaxOutputTokens
 	}
-	temp := req.Temperature
-	if temp == nil {
-		v := c.cfg.Temperature
-		temp = &v
-	}
-	topP := req.TopP
-	if topP == nil && c.cfg.TopP > 0 {
+	tempVal := c.cfg.Temperature
+	temp := &tempVal
+	var topP *float64
+	if c.cfg.TopP > 0 {
 		v := c.cfg.TopP
 		topP = &v
 	}
-	topK := req.TopK
-	if topK == nil && c.cfg.TopK > 0 {
+	var topK *int
+	if c.cfg.TopK > 0 {
 		v := c.cfg.TopK
 		topK = &v
 	}
@@ -290,17 +272,17 @@ func (c *Client) MarshalRequestBody(req ChatRequest) ([]byte, error) {
 	}
 
 	var kw *wireTemplateFlags
-	if mirrorKwargs {
+	if c.cfg.MirrorEffortInChatTemplateKwargs {
 		kw = &wireTemplateFlags{ReasoningEffort: effort}
 	}
 	var cp *bool
-	if cachePrompt {
+	if c.cfg.CachePrompt {
 		v := true
 		cp = &v
 	}
 
 	body := wireChatRequest{
-		Model:              model,
+		Model:              c.cfg.ModelID,
 		Messages:           msgs,
 		Tools:              SortTools(req.Tools),
 		Stream:             true,
@@ -411,14 +393,13 @@ func (c *Client) Probe(ctx context.Context) ProbeResult {
 			},
 		},
 	}
-	maxOut := 1024
 	resp, err := c.StreamChat(ctx, ChatRequest{
 		Messages: []Message{
 			{Role: "user", Content: "Call the ping tool with {\"ok\": true}."},
 		},
 		Tools:           probeTool,
 		ReasoningEffort: c.cfg.Attempt1Effort,
-		MaxOutputTokens: maxOut,
+		MaxOutputTokens: 1024,
 	})
 	elapsed := time.Since(start)
 	if err != nil {
