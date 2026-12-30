@@ -1319,8 +1319,12 @@ func TestExtraROSystemDirsAndBwrapMounts(t *testing.T) {
 		t.Fatalf("missing dirs must be excluded, got %v", gotNone)
 	}
 
-	// Verify buildBwrapArgs mirrors extraROSystemDirs() as --ro-bind entries.
-	args := strings.Join(buildBwrapArgs("", t.TempDir(), 3, "", 4, DefaultSafePATH, nil, []string{"true"}), " ")
+	// Verify buildBwrapArgs mirrors extraROSystemDirs() and extraToolchainDir as --ro-bind entries.
+	args := strings.Join(buildBwrapArgs("", t.TempDir(), 3, "", 4, DefaultSafePATH, "/opt/custom-go", nil, []string{"true"}), " ")
+	const wantToolchain = "--ro-bind /opt/custom-go /opt/custom-go"
+	if !strings.Contains(args, wantToolchain) {
+		t.Fatalf("buildBwrapArgs missing %q: %s", wantToolchain, args)
+	}
 	for _, d := range extraROSystemDirs() {
 		want := "--ro-bind " + d + " " + d
 		if !strings.Contains(args, want) {
@@ -1383,5 +1387,114 @@ func TestLandlockDisposableSnapshot(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(dispSnap, "marker.txt"))
 	if err != nil || strings.TrimSpace(string(data)) != "direct" {
 		t.Fatalf("expected disposable snapshot to be mutated directly, got %q err=%v", data, err)
+	}
+}
+
+func TestExecToolchainRODir(t *testing.T) {
+	base := t.TempDir()
+	// Simulate a world-writable /opt containing a non-world-writable hostedtoolcache Go install.
+	optDir := filepath.Join(base, "opt")
+	tcRoot := filepath.Join(optDir, "hostedtoolcache", "go", "1.27.5", "x64")
+	tcBin := filepath.Join(tcRoot, "bin")
+	if err := os.MkdirAll(tcBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(optDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	goExe := filepath.Join(tcBin, "go")
+	if err := os.WriteFile(goExe, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink inside a covered system dir pointing into the skipped /opt toolchain.
+	sysUsrBin := filepath.Join(base, "usr", "bin")
+	if err := os.MkdirAll(sysUsrBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkGo := filepath.Join(sysUsrBin, "go")
+	if err := os.Symlink(goExe, linkGo); err != nil {
+		t.Fatal(err)
+	}
+
+	// Covered system binary inside /usr.
+	coveredExe := filepath.Join(sysUsrBin, "covered")
+	if err := os.WriteFile(coveredExe, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// World-writable toolchain root falls back to safe non-world-writable bin/.
+	wwRoot := filepath.Join(optDir, "ww-tc")
+	wwBin := filepath.Join(wwRoot, "bin")
+	if err := os.MkdirAll(wwBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(wwRoot, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	wwExe := filepath.Join(wwBin, "tool")
+	if err := os.WriteFile(wwExe, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Binary inside $HOME or blocked mutable dirs must never produce an extra mount.
+	homeDir := filepath.Join(base, "home")
+	homeBin := filepath.Join(homeDir, "tc", "bin")
+	if err := os.MkdirAll(homeBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	homeExe := filepath.Join(homeBin, "tool")
+	if err := os.WriteFile(homeExe, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	snapDir := filepath.Join(base, "snap")
+	snapBin := filepath.Join(snapDir, "bin")
+	if err := os.MkdirAll(snapBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	snapExe := filepath.Join(snapBin, "run")
+	if err := os.WriteFile(snapExe, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	baseRO := []string{filepath.Join(base, "usr")}
+	blocked := []string{snapDir}
+
+	if got := execToolchainRODirWithBase(goExe, DefaultSafePATH, homeDir, blocked, baseRO); got != tcRoot {
+		t.Fatalf("direct toolchain exe: got %q, want %q", got, tcRoot)
+	}
+	if got := execToolchainRODirWithBase(linkGo, DefaultSafePATH, homeDir, blocked, baseRO); got != tcRoot {
+		t.Fatalf("symlinked toolchain exe: got %q, want %q", got, tcRoot)
+	}
+	if got := execToolchainRODirWithBase(coveredExe, DefaultSafePATH, homeDir, blocked, baseRO); got != "" {
+		t.Fatalf("covered system exe: got %q, want empty", got)
+	}
+	if got := execToolchainRODirWithBase(wwExe, DefaultSafePATH, homeDir, blocked, baseRO); got != wwBin {
+		t.Fatalf("world-writable toolchain root: got %q, want safe bin %q", got, wwBin)
+	}
+	if got := execToolchainRODirWithBase(homeExe, DefaultSafePATH, homeDir, blocked, baseRO); got != "" {
+		t.Fatalf("home exe: got %q, want empty", got)
+	}
+	if got := execToolchainRODirWithBase(snapExe, DefaultSafePATH, homeDir, blocked, baseRO); got != "" {
+		t.Fatalf("snapshot exe: got %q, want empty", got)
+	}
+	if got := execToolchainRODirWithBase("go", tcBin, homeDir, blocked, baseRO); got != tcRoot {
+		t.Fatalf("bare name in safePATH: got %q, want %q", got, tcRoot)
+	}
+	// Never expose an ancestor of a sensitive/home/blocked directory; narrow to bin/ when disjoint, else return empty.
+	nestedHome := filepath.Join(tcRoot, "nested-home")
+	if err := os.MkdirAll(nestedHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := execToolchainRODirWithBase(goExe, DefaultSafePATH, nestedHome, blocked, baseRO); got != tcBin {
+		t.Fatalf("toolchain root ancestor of home: got %q, want disjoint %q", got, tcBin)
+	}
+	nestedBinHome := filepath.Join(tcBin, "nested-home")
+	if err := os.MkdirAll(nestedBinHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := execToolchainRODirWithBase(goExe, DefaultSafePATH, nestedBinHome, blocked, baseRO); got != "" {
+		t.Fatalf("toolchain bin ancestor of home: got %q, want empty", got)
 	}
 }

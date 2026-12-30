@@ -132,6 +132,93 @@ func extraROSystemDirsFrom(nixStore, opt string) []string {
 	return dirs
 }
 
+// execToolchainRODir returns a narrow read-only toolchain root for the resolved
+// argv[0] executable when it lives outside already-mounted system roots (for
+// example, /opt/hostedtoolcache/go/<ver>/x64 when /opt is world-writable or
+// skipped, or a symlinked toolchain outside /usr). It never exposes /, top-level
+// directories, world-writable directories, $HOME, sensitive XDG/credential paths,
+// or mutable sandbox directories.
+func execToolchainRODir(argv0, safePATH, homeDir string, blockedDirs []string) string {
+	baseRO := append([]string{"/usr", "/bin", "/lib", "/lib64", "/etc"}, extraROSystemDirs()...)
+	blocked := append(slices.Clone(blockedDirs), os.TempDir(), "/tmp", "/dev/shm")
+	return execToolchainRODirWithBase(argv0, safePATH, homeDir, blocked, baseRO)
+}
+
+func execToolchainRODirWithBase(argv0, safePATH, homeDir string, blockedDirs, baseRODirs []string) string {
+	if argv0 == "" {
+		return ""
+	}
+	binPath, err := lookPathInPATH(argv0, safePATH)
+	if err != nil {
+		return ""
+	}
+	resolved, err := filepath.EvalSymlinks(binPath)
+	if err != nil || !filepath.IsAbs(resolved) {
+		return ""
+	}
+	fi, err := os.Stat(resolved)
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
+		return ""
+	}
+
+	binDir := filepath.Clean(filepath.Dir(resolved))
+	var candidates []string
+	if filepath.Base(binDir) == "bin" {
+		parent := filepath.Clean(filepath.Dir(binDir))
+		if parent != "/" && filepath.Dir(parent) != "/" {
+			candidates = append(candidates, parent)
+		}
+	}
+	if binDir != "/" && filepath.Dir(binDir) != "/" {
+		candidates = append(candidates, binDir)
+	}
+
+	disallowed := make([]string, 0, len(blockedDirs)+6)
+	for _, b := range blockedDirs {
+		if b != "" {
+			disallowed = append(disallowed, b)
+		}
+	}
+	if homeDir != "" {
+		disallowed = append(disallowed, homeDir)
+	}
+	disallowed = append(disallowed, sensitiveHostPaths(homeDir)...)
+	disallowed = append(disallowed, "/etc", "/proc", "/sys", "/dev", "/run")
+
+	for _, cand := range candidates {
+		// Already covered by an existing read-only system mount or Landlock rule.
+		covered := false
+		for _, base := range baseRODirs {
+			if base != "" && isPathWithin(base, cand) {
+				covered = true
+				break
+			}
+		}
+		if covered {
+			return ""
+		}
+
+		// Refuse any overlap (either direction) with home, credentials, or mutable dirs.
+		bad := false
+		for _, d := range disallowed {
+			if d != "" && (isPathWithin(d, cand) || isPathWithin(cand, d)) {
+				bad = true
+				break
+			}
+		}
+		if bad {
+			continue
+		}
+
+		cfi, err := os.Stat(cand)
+		if err != nil || !cfi.IsDir() || cfi.Mode().Perm()&0o002 != 0 {
+			continue
+		}
+		return cand
+	}
+	return ""
+}
+
 func appendSysMountArgs(args []string) []string {
 	args = append(args, "--ro-bind", "/usr", "/usr")
 	// Preserve symlink topology on merged-/usr distros (e.g. Arch/Omarchy, Debian)

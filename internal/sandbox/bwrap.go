@@ -170,7 +170,8 @@ func (r *bwrapRunner) ExecIsolated(ctx context.Context, req ExecRequest) (ExecRe
 	limits := req.Limits.withDefaults()
 	homeDir, _ := os.UserHomeDir()
 	argv, safePATH := resolveArgvAndPATH(req.Argv, DefaultSafePATH, snapPath, absCache, homeDir)
-	bwrapArgs := buildBwrapArgs(homeDir, absCache, snapshotFDArg, overlaySrcPath, seccompFDArg, safePATH, envMap, argv)
+	extraToolchainDir := execToolchainRODir(argv[0], safePATH, homeDir, []string{snapPath, absCache})
+	bwrapArgs := buildBwrapArgs(homeDir, absCache, snapshotFDArg, overlaySrcPath, seccompFDArg, safePATH, extraToolchainDir, envMap, argv)
 
 	var cmd *exec.Cmd
 	if r.useCgroup {
@@ -230,7 +231,7 @@ func (r *bwrapRunner) supportsTmpOverlay() bool {
 	return r.overlayOK
 }
 
-func buildBwrapArgs(homeDir, cacheDir string, snapshotFD int, overlaySrcPath string, seccompFD int, safePATH string, env map[string]string, argv []string) []string {
+func buildBwrapArgs(homeDir, cacheDir string, snapshotFD int, overlaySrcPath string, seccompFD int, safePATH string, extraToolchainDir string, env map[string]string, argv []string) []string {
 	args := append(bwrapNamespaceFlags(),
 		"--proc", "/proc",
 		"--dev", "/dev",
@@ -242,6 +243,9 @@ func buildBwrapArgs(homeDir, cacheDir string, snapshotFD int, overlaySrcPath str
 		"--add-seccomp-fd", strconv.Itoa(seccompFD),
 	)
 	args = appendSysMountArgs(args)
+	if extraToolchainDir != "" {
+		args = append(args, "--ro-bind", extraToolchainDir, extraToolchainDir)
+	}
 	args = append(args, "--ro-bind", "/etc", "/etc")
 
 	if homeDir != "" {

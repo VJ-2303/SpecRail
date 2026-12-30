@@ -198,6 +198,11 @@ func buildLandlockRules(cfg landlockChildConfig, abi int) []landlock.Rule {
 	for _, extraDir := range extraROSystemDirs() {
 		addRODir(extraDir)
 	}
+	if len(cfg.Argv) > 0 {
+		if tcDir := execToolchainRODir(cfg.Argv[0], cfg.PATH, cfg.HomeDir, []string{cfg.SnapshotDir, cfg.CacheDir, cfg.TempDir}); tcDir != "" {
+			addRODir(tcDir)
+		}
+	}
 	// Expose only minimal non-PID /proc entries plus /proc/self (resolved to the
 	// child's own PID) so sibling/parent /proc/<pid>/environ remain inaccessible.
 	addRODir("/proc/self")
