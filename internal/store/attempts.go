@@ -135,16 +135,15 @@ func (s *Store) FindCachedAttempt(ctx context.Context, runID, assignmentHash, ca
 	return a, nil
 }
 
-// ListAttemptsForStep returns attempts for stepPK ordered by started_at and
+// ListAttemptsForStep returns attempts for stepPK ordered by attempt_num and
 // insertion order.
 func (s *Store) ListAttemptsForStep(ctx context.Context, stepPK string) ([]Attempt, error) {
-	return s.listAttempts(ctx, "step", "SELECT "+attemptColumns+" FROM attempts WHERE step_pk = ? ORDER BY started_at ASC, rowid ASC", stepPK)
+	return s.listAttempts(ctx, "step", "SELECT "+attemptColumns+" FROM attempts WHERE step_pk = ? ORDER BY attempt_num ASC, rowid ASC", stepPK)
 }
 
-// ListAttemptsForRun returns attempts for runID ordered by started_at and
-// insertion order.
+// ListAttemptsForRun returns attempts for runID ordered by insertion order.
 func (s *Store) ListAttemptsForRun(ctx context.Context, runID string) ([]Attempt, error) {
-	return s.listAttempts(ctx, "run", "SELECT "+attemptColumns+" FROM attempts WHERE run_id = ? ORDER BY started_at ASC, rowid ASC", runID)
+	return s.listAttempts(ctx, "run", "SELECT "+attemptColumns+" FROM attempts WHERE run_id = ? ORDER BY rowid ASC", runID)
 }
 
 func (s *Store) listAttempts(ctx context.Context, scope, query string, arg string) ([]Attempt, error) {

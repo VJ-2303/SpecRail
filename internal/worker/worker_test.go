@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -197,24 +198,59 @@ func TestToolRouter_EditCRLFAtomicAndProtectionProbe(t *testing.T) {
 
 func TestMaskOldObservations(t *testing.T) {
 	big := strings.Repeat("x", 4000)
+	bigReadHeader := "src/auto.go | lines 1-42/99 | eol=LF | eof_newline=true\n" + big
+	bigVerify := "outcome=failed exit_code=1 error_hash=deadbeef1234\n" + big
 	msgs := []inference.Message{
 		{Role: "system", Content: SystemPrompt},
 		{Role: "user", Content: "brief"},
-		{Role: "assistant", ToolCalls: []inference.ToolCall{{ID: "1", Type: "function", Function: inference.ToolCallFunction{Name: "read"}}}},
+		{Role: "assistant", ToolCalls: []inference.ToolCall{
+			{ID: "1", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"src/app.go","start_line":10,"end_line":50}`}},
+			{ID: "2", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"src/auto.go","start_line":null,"end_line":null}`}},
+			{ID: "3", Type: "function", Function: inference.ToolCallFunction{Name: "search", Arguments: `{"query":"FindMe","glob":null,"fixed_strings":true,"case_sensitive":true,"max_results":10}`}},
+			{ID: "4", Type: "function", Function: inference.ToolCallFunction{Name: "diff", Arguments: `{"path":"src/app.go","staged":false}`}},
+			{ID: "5", Type: "function", Function: inference.ToolCallFunction{Name: "edit", Arguments: `{"path":"src/app.go","mode":"replace","edits":[],"content":null}`}},
+			{ID: "6", Type: "function", Function: inference.ToolCallFunction{Name: "verify", Arguments: `{"command_id":null,"timeout_sec":null}`}},
+			{ID: "7", Type: "function", Function: inference.ToolCallFunction{Name: "blocked", Arguments: `{}`}},
+		}},
 		{Role: "tool", ToolCallID: "1", Name: "read", Content: big},
-		{Role: "tool", ToolCallID: "2", Name: "search", Content: "recent1"},
-		{Role: "tool", ToolCallID: "3", Name: "diff", Content: "recent2"},
-		{Role: "tool", ToolCallID: "4", Name: "verify", Content: "recent3"},
+		{Role: "tool", ToolCallID: "2", Name: "read", Content: bigReadHeader},
+		{Role: "tool", ToolCallID: "3", Name: "search", Content: big},
+		{Role: "tool", ToolCallID: "4", Name: "diff", Content: big},
+		{Role: "tool", ToolCallID: "5", Name: "edit", Content: big},
+		{Role: "tool", ToolCallID: "6", Name: "verify", Content: bigVerify},
+		{Role: "tool", ToolCallID: "7", Name: "blocked", Content: big},
+		{Role: "tool", ToolCallID: "8", Name: "search", Content: "recent1"},
+		{Role: "tool", ToolCallID: "9", Name: "diff", Content: "recent2"},
+		{Role: "tool", ToolCallID: "10", Name: "verify", Content: "recent3"},
 	}
 	masked, n := MaskOldObservations(msgs, ToolDefs(), 500, 3)
-	if n != 1 {
-		t.Fatalf("expected 1 masked message, got %d", n)
+	if n != 6 {
+		t.Fatalf("expected 6 masked messages, got %d", n)
 	}
-	if !strings.HasPrefix(masked[3].Content, "[masked read result:") || masked[3].ToolCallID != "1" {
-		t.Fatalf("unexpected masked msg: %+v", masked[3])
+	wantPrefixes := map[int]string{
+		3: "[masked read src/app.go:10-50 (",
+		4: "[masked read src/auto.go:1-42 (",
+		5: `[masked search "FindMe" (`,
+		6: "[masked diff src/app.go (",
+		7: "[masked edit src/app.go (",
+		8: "[masked verify outcome=failed exit_code=1 error_hash=deadbeef1234 (",
 	}
-	if masked[4].Content != "recent1" || masked[6].Content != "recent3" {
+	for idx, prefix := range wantPrefixes {
+		if !strings.HasPrefix(masked[idx].Content, prefix) || !strings.HasSuffix(masked[idx].Content, "B) — re-read if needed]") {
+			t.Fatalf("msg[%d] got %q, want prefix %q", idx, masked[idx].Content, prefix)
+		}
+		if masked[idx].ToolCallID != msgs[idx].ToolCallID {
+			t.Fatalf("msg[%d] tool_call_id changed: %q -> %q", idx, msgs[idx].ToolCallID, masked[idx].ToolCallID)
+		}
+	}
+	if masked[9].Content != big {
+		t.Fatal("blocked tool output must never be masked")
+	}
+	if masked[10].Content != "recent1" || masked[12].Content != "recent3" {
 		t.Fatal("recent 3 tool messages must stay verbatim")
+	}
+	if _, n2 := MaskOldObservations(masked, ToolDefs(), 500, 3); n2 != 0 {
+		t.Fatalf("expected no double-masking, got %d", n2)
 	}
 }
 
@@ -424,9 +460,9 @@ func TestTruncateUTF8Helpers(t *testing.T) {
 	}
 	brief := BuildRalphResetBrief(
 		plan.Step{ID: "s1", Objective: "o", VerifyCmd: []string{"go", "test"}},
-		nil, nil, "", "abcdef0123456789", input, nil,
+		nil, nil, "src.go | 1 +\n", "diff --git a/src.go b/src.go\n+ok\n", "abcdef0123456789", input, nil,
 	)
-	if !utf8.ValidString(brief) || !strings.Contains(brief, "Deduplicated Error Tail") {
+	if !utf8.ValidString(brief) || !strings.Contains(brief, "Deduplicated Error Tail") || !strings.Contains(brief, "Current Diff (<= 2.5 KB)") {
 		t.Fatalf("invalid Ralph brief: %q", brief)
 	}
 }
@@ -596,5 +632,501 @@ func TestToolRouter_SearchLimitCancelAndCanceledContext(t *testing.T) {
 	})
 	if out.OK || !strings.Contains(out.Content, "search canceled") {
 		t.Fatalf("expected canceled search error, got %+v", out)
+	}
+}
+
+func TestToolRouter_EditUXEnhancements(t *testing.T) {
+	// verify schema lists valid command_id values.
+	for _, d := range ToolDefs() {
+		if d.Function.Name == "verify" {
+			for _, tok := range []string{"command_id", `"verify"`, `"verify_only"`, `"regression"`, "null"} {
+				if !strings.Contains(d.Function.Description, tok) {
+					t.Fatalf("verify description missing %s: %q", tok, d.Function.Description)
+				}
+			}
+		}
+	}
+
+	dir, sha, root := setupWorkerRepo(t, map[string]string{
+		"src/app.go": strings.Join([]string{
+			"package src",
+			"func Run() int {",
+			"    a := 1",
+			"    b := 2",
+			"    return a + b",
+			"}",
+			"",
+		}, "\n"),
+		"src/indent.py": strings.Join([]string{
+			"def f():",
+			"    if True:",
+			"        return 1",
+			"    return 0",
+			"",
+		}, "\n"),
+		"src/uniform.go": strings.Join([]string{
+			"package src",
+			"func Uniform() int {",
+			"    x := 1",
+			"    y := 2",
+			"    return x + y",
+			"}",
+			"",
+		}, "\n"),
+		"src/many.txt": "1\n2\n3\n4\n5\n",
+		"src/big.txt":  strings.Repeat("é", 900) + "\nend\n",
+	})
+	step := plan.Step{ID: "s1", Objective: "o", WritableGlobs: []string{"src/**"}, VerifyCmd: []string{"true"}}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	v, _ := verifier.New(verifier.Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			return sandbox.ExecResult{ExitCode: 0}, nil
+		}},
+	})
+	router := &ToolRouter{WorktreeRoot: root, Policy: pe, Verifier: v}
+
+	// mode=replace accepts empty string content as omitted.
+	out := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "empty-content", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "edit",
+			Arguments: `{"path":"src/app.go","mode":"replace","edits":[{"old_text":"    a := 1","new_text":"    a := 10"}],"content":""}`,
+		},
+	})
+	if !out.EditOK {
+		t.Fatalf("expected content=\"\" replace to succeed, got %+v", out)
+	}
+	// Post-edit ±2-line verification receipt shows surrounding context.
+	if !strings.Contains(out.Content, "--- lines 1-5 ---") || !strings.Contains(out.Content, "   3|     a := 10") {
+		t.Fatalf("expected ±2-line verification receipt, got:\n%s", out.Content)
+	}
+	if len(out.Content) > maxEditReceiptBytes || !utf8.ValidString(out.Content) {
+		t.Fatalf("receipt exceeded limit or invalid UTF-8: len=%d", len(out.Content))
+	}
+
+	// Auto-strip line-number prefixes from old_text and new_text.
+	out = router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "strip-prefix", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "edit",
+			Arguments: `{"path":"src/app.go","mode":"replace","edits":[{"old_text":"   4|     b := 2\n   5|     return a + b","new_text":"   4|     b := 20\n   5|     return a + b"}],"content":null}`,
+		},
+	})
+	if !out.EditOK || !strings.Contains(out.Content, "[auto-stripped read line prefixes]") {
+		t.Fatalf("expected auto-stripped prefix success, got %+v", out)
+	}
+	gotGo, _ := os.ReadFile(filepath.Join(dir, "src/app.go"))
+	if !strings.Contains(string(gotGo), "    b := 20\n    return a + b") {
+		t.Fatalf("prefix stripping corrupted file:\n%s", string(gotGo))
+	}
+
+	// Non-uniform indentation mismatch on Python refuses mutation and prints exact block.
+	out = router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "bad-indent", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "edit",
+			Arguments: `{"path":"src/indent.py","mode":"replace","edits":[{"old_text":"  if True:\n    return 1","new_text":"  if False:\n    return 2"}],"content":null}`,
+		},
+	})
+	if out.EditOK {
+		t.Fatalf("expected non-uniform indentation failure, got %+v", out)
+	}
+	if !strings.Contains(out.Content, "indentation mismatch — copy exact leading whitespace shown below") || !strings.Contains(out.Content, "   2|     if True:") {
+		t.Fatalf("unexpected indentation diagnostic:\n%s", out.Content)
+	}
+	gotPy, _ := os.ReadFile(filepath.Join(dir, "src/indent.py"))
+	if !strings.Contains(string(gotPy), "        return 1") {
+		t.Fatalf("python file was mutated on non-uniform indentation mismatch:\n%s", string(gotPy))
+	}
+
+	// Uniform indentation delta applies cleanly and notes [normalized indentation].
+	out = router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "uniform-indent", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "edit",
+			Arguments: `{"path":"src/uniform.go","mode":"replace","edits":[{"old_text":"  x := 1\n  y := 2","new_text":"  x := 10\n  y := 20"}],"content":null}`,
+		},
+	})
+	if !out.EditOK || !strings.Contains(out.Content, "[normalized indentation]") {
+		t.Fatalf("expected uniform indentation success, got %+v", out)
+	}
+	gotUniform, _ := os.ReadFile(filepath.Join(dir, "src/uniform.go"))
+	if !strings.Contains(string(gotUniform), "    x := 10\n    y := 20") {
+		t.Fatalf("uniform indentation delta corrupted file:\n%s", string(gotUniform))
+	}
+
+	// >4 edits omit ±2-line snippet.
+	out = router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "many-edits", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "edit",
+			Arguments: `{"path":"src/many.txt","mode":"replace","edits":[{"old_text":"1","new_text":"a"},{"old_text":"2","new_text":"b"},{"old_text":"3","new_text":"c"},{"old_text":"4","new_text":"d"},{"old_text":"5","new_text":"e"}],"content":null}`,
+		},
+	})
+	if !out.EditOK || strings.Contains(out.Content, "--- lines ") {
+		t.Fatalf("expected >4 edits to omit receipt snippet, got:\n%s", out.Content)
+	}
+
+	// Receipt capped UTF-8-safely at <= 1536 bytes.
+	out = router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "big-receipt", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "edit",
+			Arguments: `{"path":"src/big.txt","mode":"replace","edits":[{"old_text":"end","new_text":"END"}],"content":null}`,
+		},
+	})
+	if !out.EditOK || len(out.Content) > maxEditReceiptBytes || !utf8.ValidString(out.Content) || !strings.HasSuffix(out.Content, "[receipt truncated]") {
+		t.Fatalf("expected truncated UTF-8-safe receipt <= %dB, got len=%d valid=%v content=%q", maxEditReceiptBytes, len(out.Content), utf8.ValidString(out.Content), out.Content)
+	}
+}
+
+func TestLoop_InitialErrorAttempt2DiffTruncatedCallsAndDupEdit(t *testing.T) {
+	dir, sha, root := setupWorkerRepo(t, map[string]string{
+		"src.go":     "package p\nvar X = 1\n",
+		"secret.txt": "TOP_SECRET\n",
+	})
+	step := plan.Step{ID: "s1", Objective: "set X=2", WritableGlobs: []string{"src.go", "secret.txt"}, VerifyCmd: []string{"go", "test"}}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	v, _ := verifier.New(verifier.Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(_ context.Context, _ sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			return sandbox.ExecResult{ExitCode: 1, Stderr: "compiler_head_err\nFAIL expected X=2"}, nil
+		}},
+	})
+	router := &ToolRouter{
+		WorktreeRoot: root,
+		Policy:       pe,
+		Verifier:     v,
+		ExcludePaths: map[string]bool{"secret.txt": true},
+	}
+
+	// Modify excluded file too so we verify Attempt 2 filters it from Current Diff.
+	_ = os.WriteFile(filepath.Join(dir, "secret.txt"), []byte("LEAKED_SECRET\n"), 0o644)
+
+	client := &scriptedClient{
+		responses: []*inference.ChatResponse{
+			// Attempt 1 Turn 1: truncated tool call with invalid JSON + sibling valid call.
+			{
+				FinishReason: "length",
+				ToolCalls: []inference.ToolCall{
+					{ID: "trunc1", Type: "function", Function: inference.ToolCallFunction{Name: "edit", Arguments: `{"path":"src.go","mode":"replace"`}},
+					{ID: "trunc2", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"src.go","start_line":null,"end_line":null}`}},
+				},
+			},
+			// Attempt 1 Turn 2: failed edit #1.
+			{
+				Content: "try bad patch",
+				ToolCalls: []inference.ToolCall{
+					{ID: "dup1", Type: "function", Function: inference.ToolCallFunction{Name: "edit", Arguments: `{"path":"src.go","mode":"replace","edits":[{"old_text":"NOPE","new_text":"x"}],"content":null}`}},
+				},
+			},
+			// Attempt 1 Turn 3: identical failed edit #2 -> hint appended!
+			{
+				Content: "try bad patch again",
+				ToolCalls: []inference.ToolCall{
+					{ID: "dup2", Type: "function", Function: inference.ToolCallFunction{Name: "edit", Arguments: `{"path":"src.go","mode":"replace","edits":[{"old_text":"NOPE","new_text":"x"}],"content":null}`}},
+				},
+			},
+			// Attempt 1 Turn 4: real edit + verify fails once -> Attempt 2 should NOT start blind!
+			{
+				Content: "try setting X=9",
+				ToolCalls: []inference.ToolCall{
+					{ID: "e1", Type: "function", Function: inference.ToolCallFunction{Name: "edit", Arguments: `{"path":"src.go","mode":"replace","edits":[{"old_text":"var X = 1","new_text":"var X = 9"}],"content":null}`}},
+					{ID: "v1", Type: "function", Function: inference.ToolCallFunction{Name: "verify", Arguments: `{"command_id":null,"timeout_sec":null}`}},
+				},
+			},
+			// Attempt 2 Turn 1: blocked to end cleanly.
+			{
+				ToolCalls: []inference.ToolCall{
+					{ID: "b1", Type: "function", Function: inference.ToolCallFunction{Name: "blocked", Arguments: `{"reason":"other","evidence":"done test","attempted":["try setting X=9"]}`}},
+				},
+			},
+		},
+	}
+
+	loop, err := NewLoop(Config{
+		Client:           client,
+		Router:           router,
+		Step:             step,
+		MaxFailedAttempt: 3,
+		MaxIdleTurns:     5,
+		InitialErrorTail: "pre_edit_red_failure",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := loop.RunStep(context.Background())
+	if res.Outcome != verifier.OutcomeBlocked {
+		t.Fatalf("expected OutcomeBlocked, got %+v", res)
+	}
+	if len(client.calls) != 5 {
+		t.Fatalf("expected 5 calls, got %d", len(client.calls))
+	}
+
+	// Attempt 1 received InitialErrorTail without premature Ralph reset.
+	att1Brief := client.calls[0].Messages[1].Content
+	if !strings.Contains(att1Brief, "## Failing Pre-Edit Output") || !strings.Contains(att1Brief, "pre_edit_red_failure") {
+		t.Fatalf("Attempt 1 missing InitialErrorTail:\n%s", att1Brief)
+	}
+	if strings.Contains(att1Brief, "Fresh-Context Reset") {
+		t.Fatalf("Attempt 1 triggered premature Ralph reset:\n%s", att1Brief)
+	}
+
+	// Truncated tool_calls turn inserted paired synthetic tool results + nudge.
+	afterTruncMsgs := client.calls[1].Messages
+	var sawTrunc1, sawTrunc2, sawTruncNudge bool
+	for _, m := range afterTruncMsgs {
+		if m.Role == "tool" && m.ToolCallID == "trunc1" {
+			sawTrunc1 = true
+		}
+		if m.Role == "tool" && m.ToolCallID == "trunc2" {
+			sawTrunc2 = true
+		}
+		if m.Role == "user" && strings.Contains(m.Content, "Tool call arguments were truncated (finish_reason=length). Emit a smaller edit.") {
+			sawTruncNudge = true
+		}
+	}
+	if !sawTrunc1 || !sawTrunc2 || !sawTruncNudge {
+		t.Fatalf("missing paired truncated tool results or nudge: t1=%v t2=%v nudge=%v", sawTrunc1, sawTrunc2, sawTruncNudge)
+	}
+
+	// Duplicate identical failed edit appended hint.
+	afterDupMsgs := client.calls[3].Messages
+	var sawDupHint bool
+	for _, m := range afterDupMsgs {
+		if m.Role == "tool" && m.ToolCallID == "dup2" && strings.Contains(m.Content, "[hint: identical edit failed again — inspect the error or target line range before retrying]") {
+			sawDupHint = true
+		}
+	}
+	if !sawDupHint {
+		t.Fatal("expected duplicate failed edit hint on dup2")
+	}
+
+	// Attempt 2 received compact filtered diff + lastErrTail + failed hypothesis, without claiming repeated twice.
+	att2Brief := client.calls[4].Messages[1].Content
+	if client.calls[4].ReasoningEffort != inference.EffortXHigh {
+		t.Fatalf("Attempt 2 effort=%s, want xhigh", client.calls[4].ReasoningEffort)
+	}
+	if !strings.Contains(att2Brief, "### Current Diff (<= 2.5 KB)") || !strings.Contains(att2Brief, "+var X = 9") {
+		t.Fatalf("Attempt 2 missing compact diff:\n%s", att2Brief)
+	}
+	_, diffSection, _ := strings.Cut(att2Brief, "### Current Diff (<= 2.5 KB)")
+	diffSection, _, _ = strings.Cut(diffSection, "### Deduplicated Error Tail")
+	if strings.Contains(diffSection, "LEAKED_SECRET") || strings.Contains(diffSection, "secret.txt") {
+		t.Fatalf("Attempt 2 leaked excluded file in Current Diff:\n%s", diffSection)
+	}
+	if !strings.Contains(att2Brief, "compiler_head_err") || !strings.Contains(att2Brief, "try setting X=9") {
+		t.Fatalf("Attempt 2 missing lastErrTail or failed hypothesis:\n%s", att2Brief)
+	}
+	if strings.Contains(att2Brief, "repeated twice") {
+		t.Fatalf("Attempt 2 falsely claimed repeated twice after only 1 failure:\n%s", att2Brief)
+	}
+	if strings.Contains(att2Brief, "(Repeated Failure)") {
+		t.Fatalf("Attempt 2 heading falsely said (Repeated Failure) after only 1 failure:\n%s", att2Brief)
+	}
+}
+
+func TestLoop_ResumeSeedsInitialErrorTailAndInitialDiff(t *testing.T) {
+	dir, sha, root := setupWorkerRepo(t, map[string]string{
+		"src.go":     "package p\nvar X = 1\n",
+		"secret.txt": "TOP_SECRET\n",
+	})
+	step := plan.Step{ID: "s1", Objective: "set X=2", WritableGlobs: []string{"src.go", "secret.txt"}, VerifyCmd: []string{"go", "test"}}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	v, _ := verifier.New(verifier.Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(_ context.Context, _ sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			return sandbox.ExecResult{ExitCode: 1, Stderr: "live_verify_err"}, nil
+		}},
+	})
+	router := &ToolRouter{
+		WorktreeRoot: root,
+		Policy:       pe,
+		Verifier:     v,
+		ExcludePaths: map[string]bool{"secret.txt": true},
+	}
+
+	// Put live changes on disk so we can verify resumed turn 1 consumes InitialDiff
+	// once and the subsequent retry reads the live DiffVsHead.
+	_ = os.WriteFile(filepath.Join(dir, "src.go"), []byte("package p\nvar X = 77\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "secret.txt"), []byte("LEAKED_SECRET\n"), 0o644)
+
+	client := &scriptedClient{
+		responses: []*inference.ChatResponse{
+			// Resumed Attempt 2: verify fails once -> Attempt 3 should read live diff.
+			{
+				Content: "retry live",
+				ToolCalls: []inference.ToolCall{
+					{ID: "v2", Type: "function", Function: inference.ToolCallFunction{Name: "verify", Arguments: `{"command_id":null,"timeout_sec":null}`}},
+				},
+			},
+			// Attempt 3: block to finish cleanly.
+			{
+				ToolCalls: []inference.ToolCall{
+					{ID: "b3", Type: "function", Function: inference.ToolCallFunction{Name: "blocked", Arguments: `{"reason":"other","evidence":"done","attempted":["retry live"]}`}},
+				},
+			},
+		},
+	}
+
+	loop, err := NewLoop(Config{
+		Client:             client,
+		Router:             router,
+		Step:               step,
+		MaxFailedAttempt:   3,
+		StartingAttemptNum: 1,
+		InitialErrorTail:   "resume_err_tail",
+		InitialDiff:        "diff --git a/src.go b/src.go\n+from_initial_diff\ndiff --git a/secret.txt b/secret.txt\n+SHOULD_FILTER\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := loop.RunStep(context.Background())
+	if res.Outcome != verifier.OutcomeBlocked {
+		t.Fatalf("expected OutcomeBlocked, got %+v", res)
+	}
+	if len(client.calls) != 2 {
+		t.Fatalf("expected 2 inference calls, got %d", len(client.calls))
+	}
+
+	att2Brief := client.calls[0].Messages[1].Content
+	if !strings.Contains(att2Brief, "## Fresh-Context Reset\n") || strings.Contains(att2Brief, "(Repeated Failure)") {
+		t.Fatalf("unexpected resumed heading:\n%s", att2Brief)
+	}
+	if !strings.Contains(att2Brief, "resume_err_tail") {
+		t.Fatalf("resumed brief missing InitialErrorTail:\n%s", att2Brief)
+	}
+	if !strings.Contains(att2Brief, "+from_initial_diff") || strings.Contains(att2Brief, "+var X = 77") {
+		t.Fatalf("expected resumed brief to consume InitialDiff once:\n%s", att2Brief)
+	}
+	if strings.Contains(att2Brief, "SHOULD_FILTER") || strings.Contains(att2Brief, "LEAKED_SECRET") {
+		t.Fatalf("resumed brief leaked excluded diff:\n%s", att2Brief)
+	}
+
+	att3Brief := client.calls[1].Messages[1].Content
+	if !strings.Contains(att3Brief, "+var X = 77") || strings.Contains(att3Brief, "+from_initial_diff") {
+		t.Fatalf("expected Attempt 3 to read live DiffVsHead instead of stale InitialDiff:\n%s", att3Brief)
+	}
+	if !strings.Contains(att3Brief, "live_verify_err") {
+		t.Fatalf("expected Attempt 3 error tail to update to live_verify_err:\n%s", att3Brief)
+	}
+
+	// diffStat is clamped at 1024 bytes.
+	longStat := strings.Repeat("a/file.go | 10 ++++++++++\n", 80)
+	resetBrief := BuildRalphResetBrief(step, nil, nil, longStat, "", "", "", nil)
+	if !strings.Contains(resetBrief, "... [diff stat truncated]") {
+		t.Fatalf("expected diffStat truncation marker in reset brief:\n%s", resetBrief)
+	}
+}
+
+func TestToolRouter_AuditFixRegressions(t *testing.T) {
+	dir, sha, root := setupWorkerRepo(t, map[string]string{
+		"src/pipe.txt": "foo = bar()\nalpha = 1\nbeta = 2\n",
+		"src/tab.py":   "\tx = 1\n\ty = 2\n",
+		"src/space.py": "    x = 1\n    y = 2\n",
+		"src/raw.go":   "package src\nfunc f() string {\n    a := \"one\"\n    b := \"two\"\n    return a + b\n}\n",
+	})
+	step := plan.Step{ID: "s1", Objective: "o", WritableGlobs: []string{"src/**"}, VerifyCmd: []string{"true"}}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	v, _ := verifier.New(verifier.Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			return sandbox.ExecResult{ExitCode: 0}, nil
+		}},
+	})
+	router := &ToolRouter{WorktreeRoot: root, Policy: pe, Verifier: v}
+
+	// Single-line prefixed string must NOT be stripped to mutate an unrelated line.
+	out := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "single-prefix", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "edit",
+			Arguments: `{"path":"src/pipe.txt","mode":"replace","edits":[{"old_text":"  1| foo = bar()","new_text":"baz = 1"}],"content":null}`,
+		},
+	})
+	if out.EditOK {
+		t.Fatalf("expected single-line prefix edit to fail without stripping, got %+v", out)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "src/pipe.txt")); !strings.HasPrefix(string(got), "foo = bar()\n") {
+		t.Fatalf("single-line prefix edit mutated file: %q", string(got))
+	}
+
+	// Stripped multi-line miss must not leak stripped text into nearestLineHint.
+	out = router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "miss-prefix", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "edit",
+			Arguments: `{"path":"src/pipe.txt","mode":"replace","edits":[{"old_text":"  2| alpha = 1\n  3| NOPE = 9","new_text":"  2| alpha = 2\n  3| beta = 2"}],"content":null}`,
+		},
+	})
+	if out.EditOK {
+		t.Fatalf("expected missed prefixed edit to fail, got %+v", out)
+	}
+	if strings.Contains(out.Content, "similarity=43%") || !strings.Contains(out.Content, "similarity=33%") {
+		t.Fatalf("missed prefixed edit leaked stripped text into nearestLineHint (want unstripped 33%%, not stripped 43%%): %s", out.Content)
+	}
+
+	// Mixed tab/space indentation shifts must refuse mutation.
+	out = router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "mix-tab-space", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "edit",
+			Arguments: `{"path":"src/tab.py","mode":"replace","edits":[{"old_text":"x = 1\ny = 2","new_text":"if ok:\n    x = 2\n    y = 3"}],"content":null}`,
+		},
+	})
+	if out.EditOK || !strings.Contains(out.Content, "indentation mismatch") {
+		t.Fatalf("expected mixed tab/space refusal, got %+v", out)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "src/tab.py")); string(got) != "\tx = 1\n\ty = 2\n" {
+		t.Fatalf("tab.py was mutated: %q", string(got))
+	}
+
+	out = router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "mix-space-tab", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "edit",
+			Arguments: `{"path":"src/space.py","mode":"replace","edits":[{"old_text":"x = 1\ny = 2","new_text":"if ok:\n\tx = 2\n\ty = 3"}],"content":null}`,
+		},
+	})
+	if out.EditOK || !strings.Contains(out.Content, "indentation mismatch") {
+		t.Fatalf("expected mixed space/tab refusal, got %+v", out)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "src/space.py")); string(got) != "    x = 1\n    y = 2\n" {
+		t.Fatalf("space.py was mutated: %q", string(got))
+	}
+
+	// Multiline string delimiters must refuse uniform indentation shifts.
+	for _, tc := range []struct {
+		name    string
+		newText string
+	}{
+		{"backtick", "a := `one\ntwo`\nb := \"two\""},
+		{"triple_dq", "a := \"\"\"\none\n\"\"\"\nb := \"two\""},
+		{"triple_sq", "a := '''\none\n'''\nb := \"two\""},
+		{"heredoc", "a := <<EOF\none\nEOF\nb := \"two\""},
+	} {
+		args, _ := json.Marshal(map[string]any{
+			"path": "src/raw.go",
+			"mode": "replace",
+			"edits": []map[string]string{
+				{"old_text": "  a := \"one\"\n  b := \"two\"", "new_text": tc.newText},
+			},
+			"content": nil,
+		})
+		out = router.DispatchTool(context.Background(), inference.ToolCall{
+			ID: "delim-" + tc.name, Type: "function", Function: inference.ToolCallFunction{Name: "edit", Arguments: string(args)},
+		})
+		if out.EditOK || !strings.Contains(out.Content, "indentation mismatch") {
+			t.Fatalf("%s: expected multiline delimiter refusal, got %+v", tc.name, out)
+		}
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "src/raw.go")); !strings.Contains(string(got), "    a := \"one\"\n") {
+		t.Fatalf("raw.go was mutated: %q", string(got))
+	}
+
+	// Direct unit check on stripReadLinePrefixes rejecting single-line pipe literal.
+	if _, ok := stripReadLinePrefixes("1|2"); ok {
+		t.Fatal("stripReadLinePrefixes must reject single-line pipe literal 1|2")
+	}
+	if _, ok := stripReadLinePrefixes("  1| only_one_line"); ok {
+		t.Fatal("stripReadLinePrefixes must reject single prefixed line")
+	}
+	if _, ok := applyIndentDelta("if ok:\n    pass", 1, "\t"); ok {
+		t.Fatal("applyIndentDelta must reject tab delta on space-indented line")
 	}
 }

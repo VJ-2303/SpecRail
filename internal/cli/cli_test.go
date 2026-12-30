@@ -32,10 +32,14 @@ func TestEscalationPacketBoundedAndRedacted(t *testing.T) {
 	pkt := buildEscalationPacket(
 		"run_abc",
 		1,
+		0,
 		plan.Step{
-			ID:         "jwt-middleware",
-			Objective:  "Implement middleware with supersecretvalue99",
-			Invariants: []string{"Reject alg=none"},
+			ID:             "jwt-middleware",
+			Objective:      "Implement middleware with supersecretvalue99",
+			Interfaces:     []string{"func Auth()"},
+			Invariants:     []string{"Reject alg=none"},
+			WritableGlobs:  []string{"internal/auth/**"},
+			ProtectedGlobs: []string{"**/*_test.go"},
 		},
 		3,
 		"xhigh",
@@ -371,6 +375,7 @@ func TestEscalationPacketStripsThinkTags(t *testing.T) {
 	pkt := buildEscalationPacket(
 		"run_t",
 		1,
+		0,
 		plan.Step{ID: "s1", Objective: "obj", Invariants: []string{"inv"}},
 		1,
 		"high",

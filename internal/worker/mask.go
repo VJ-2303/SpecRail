@@ -1,6 +1,7 @@
 package worker
 
 import (
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"strings"
 
@@ -33,6 +34,19 @@ func MaskOldObservations(msgs []inference.Message, tools []inference.ToolDef, so
 	}
 
 	cutoff := len(toolIndices) - keepRecent
+	cutoffMsgIdx := toolIndices[cutoff]
+	callsByID := make(map[string]inference.ToolCall)
+	for _, m := range msgs[:cutoffMsgIdx] {
+		if m.Role != "assistant" {
+			continue
+		}
+		for _, tc := range m.ToolCalls {
+			if tc.ID != "" {
+				callsByID[tc.ID] = tc
+			}
+		}
+	}
+
 	out := make([]inference.Message, len(msgs))
 	copy(out, msgs)
 
@@ -45,13 +59,92 @@ func MaskOldObservations(msgs []inference.Message, tools []inference.ToolDef, so
 		if strings.HasPrefix(m.Content, "[masked ") {
 			continue
 		}
+		tc := callsByID[m.ToolCallID]
 		name := m.Name
+		if name == "" {
+			name = tc.Function.Name
+		}
+		if name == "blocked" {
+			continue
+		}
 		if name == "" {
 			name = "tool"
 		}
-		m.Content = fmt.Sprintf("[masked %s result: %dB omitted — re-read if needed]", name, len(m.Content))
+		label := formatMaskedLabel(name, tc.Function.Arguments, m.Content)
+		replacement := fmt.Sprintf("[masked %s (%dB) — re-read if needed]", label, len(m.Content))
+		if len(replacement) >= len(m.Content) {
+			continue
+		}
+		m.Content = replacement
 		out[idx] = m
 		masked++
 	}
 	return out, masked
+}
+
+func formatMaskedLabel(name, rawArgs, content string) string {
+	switch name {
+	case "verify":
+		firstLine, _, _ := strings.Cut(strings.TrimSpace(content), "\n")
+		firstLine = truncateUTF8Prefix(strings.TrimSpace(firstLine), 160, "...")
+		if firstLine != "" {
+			return "verify " + firstLine
+		}
+		return "verify"
+
+	case "read":
+		var args readArgs
+		if err := jsonv2.Unmarshal([]byte(rawArgs), &args); err == nil && args.Path != "" {
+			switch {
+			case args.StartLine != nil && args.EndLine != nil:
+				return fmt.Sprintf("read %s:%d-%d", args.Path, *args.StartLine, *args.EndLine)
+			case args.StartLine != nil:
+				return fmt.Sprintf("read %s:%d-eof", args.Path, *args.StartLine)
+			case args.EndLine != nil:
+				return fmt.Sprintf("read %s:1-%d", args.Path, *args.EndLine)
+			default:
+				if span := parseReadHeaderSpan(content); span != "" {
+					return fmt.Sprintf("read %s:%s", args.Path, span)
+				}
+				return "read " + args.Path
+			}
+		}
+		return "read"
+
+	case "search":
+		var args searchArgs
+		if err := jsonv2.Unmarshal([]byte(rawArgs), &args); err == nil && args.Query != "" {
+			q := truncateUTF8Prefix(args.Query, 60, "...")
+			return fmt.Sprintf("search %q", q)
+		}
+		return "search"
+
+	case "diff":
+		var args diffArgs
+		if err := jsonv2.Unmarshal([]byte(rawArgs), &args); err == nil && args.Path != nil && *args.Path != "" {
+			return "diff " + *args.Path
+		}
+		return "diff"
+
+	case "edit":
+		var args editArgs
+		if err := jsonv2.Unmarshal([]byte(rawArgs), &args); err == nil && args.Path != "" {
+			return "edit " + args.Path
+		}
+		return "edit"
+
+	default:
+		return name
+	}
+}
+
+func parseReadHeaderSpan(content string) string {
+	firstLine, _, _ := strings.Cut(content, "\n")
+	_, after, ok := strings.Cut(firstLine, " | lines ")
+	if !ok {
+		return ""
+	}
+	rng, _, _ := strings.Cut(after, "/")
+	rng, _, _ = strings.Cut(rng, " |")
+	return strings.TrimSpace(rng)
 }

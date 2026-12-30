@@ -576,7 +576,7 @@ func (c *coordinator) checkProtectedHashesOnResume(
 		code := ExitPaused
 		c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
 		c.warnArtifact("event", art.appendEvent(map[string]any{"event": "protected_hash_mismatch", "step_id": step.ID, "reason": reason}))
-		pkt := buildEscalationPacket(runRow.RunID, runRow.CurrentRevision, step, st.FailedAttempts, c.cfg.Inference.Attempt1ReasoningEffort, reason, "", "", nil, nil, "", detail, nil, nil, c.redactor)
+		pkt := buildEscalationPacket(runRow.RunID, runRow.CurrentRevision, runRow.ActiveStepIndex, step, st.FailedAttempts, c.cfg.Inference.Attempt1ReasoningEffort, reason, "", "", nil, nil, "", detail, nil, nil, c.redactor)
 		return ExitPaused, pkt, true
 	}
 	if len(expected) == 0 {
@@ -629,7 +629,7 @@ func (c *coordinator) checkProtectedHashesOnResume(
 	if st.FailedAttempts > 0 {
 		effort = c.cfg.Inference.RetryReasoningEffort
 	}
-	pkt := buildEscalationPacket(runRow.RunID, runRow.CurrentRevision, step, st.FailedAttempts, effort, reason, diffStat, diffText, nil, nil, "", detail, nil, nil, c.redactor)
+	pkt := buildEscalationPacket(runRow.RunID, runRow.CurrentRevision, runRow.ActiveStepIndex, step, st.FailedAttempts, effort, reason, diffStat, diffText, nil, nil, "", detail, nil, nil, c.redactor)
 	summary := c.redactor.RedactString(detail)
 	code := ExitPaused
 	c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
@@ -795,14 +795,18 @@ func (c *coordinator) executeLoop(
 				}
 				switch att.Outcome {
 				case store.OutcomePassed, store.OutcomeFailed, store.OutcomeNoChange:
-					var eh string
+					var eh, et string
 					if att.ErrorHash != nil {
 						eh = *att.ErrorHash
+					}
+					if att.Outcome == store.OutcomeFailed && att.ReportPath != nil && *att.ReportPath != "" {
+						et = c.readCachedErrorTail(*att.ReportPath)
 					}
 					return &verifier.GateResult{
 						Outcome:       verifier.Outcome(att.Outcome),
 						CandidateHash: candidateHash,
 						ErrorHash:     eh,
+						ErrorTail:     et,
 						RegressionRan: len(step.RegressionCmd) > 0 && att.Outcome == store.OutcomePassed,
 					}, true, nil
 				default:
@@ -848,7 +852,7 @@ func (c *coordinator) executeLoop(
 				if reason == "" {
 					reason = verifier.PausePreEditAlreadyPassed
 				}
-				pkt := buildEscalationPacket(runRow.RunID, runRow.CurrentRevision, step, 0, c.cfg.Inference.Attempt1ReasoningEffort, reason, "", "", step.VerifyCmd, ptrInt(preRes), errHashOf(preRes), preRes.ErrorTail, nil, nil, c.redactor)
+				pkt := buildEscalationPacket(runRow.RunID, runRow.CurrentRevision, idx, step, 0, c.cfg.Inference.Attempt1ReasoningEffort, reason, "", "", step.VerifyCmd, ptrInt(preRes), errHashOf(preRes), preRes.ErrorTail, nil, nil, c.redactor)
 				summary := c.redactor.RedactString(preRes.ErrorTail)
 				code := ExitPaused
 				c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
@@ -918,6 +922,10 @@ func (c *coordinator) executeLoop(
 
 		priorAttemptNum := startingFailed
 		priorIdleResets := 0
+		initialErrorTail := ""
+		if preLabel == "red" && preRes != nil {
+			initialErrorTail = c.redactor.RedactString(preRes.ErrorTail)
+		}
 		if prevAtts, aerr := c.db.ListAttemptsForStep(ctx, stepPK); aerr != nil {
 			c.warnDB("list attempts for step", aerr)
 		} else {
@@ -928,6 +936,23 @@ func (c *coordinator) executeLoop(
 				if a.Outcome == store.OutcomeReset {
 					priorIdleResets++
 				}
+				if a.Outcome == store.OutcomeFailed && a.ReportPath != nil && *a.ReportPath != "" {
+					if et := c.readCachedErrorTail(*a.ReportPath); et != "" {
+						initialErrorTail = et
+					}
+				}
+			}
+		}
+
+		initialDiff := ""
+		if priorAttemptNum > 0 {
+			if dt, derr := workspace.DiffVsHead(ctx, wtPath, "", false, true); derr != nil {
+				c.warnArtifact("initial resume diff", derr)
+			} else if strings.TrimSpace(dt) != "" {
+				if len(excludePaths) > 0 {
+					dt = stripExcludedDiffs(dt, excludePaths)
+				}
+				initialDiff = c.redactor.RedactString(dt)
 			}
 		}
 
@@ -937,6 +962,8 @@ func (c *coordinator) executeLoop(
 			Step:               step,
 			ContextItems:       p.Context,
 			FileList:           relevantFiles,
+			InitialErrorTail:   initialErrorTail,
+			InitialDiff:        initialDiff,
 			Attempt1Effort:     inference.ReasoningEffort(c.cfg.Inference.Attempt1ReasoningEffort),
 			RetryEffort:        inference.ReasoningEffort(c.cfg.Inference.RetryReasoningEffort),
 			MaxFailedAttempt:   c.cfg.Budgets.MaxFailedAttempts,
@@ -1137,7 +1164,7 @@ func (c *coordinator) executeLoop(
 			}
 
 			pkt := buildEscalationPacket(
-				runRow.RunID, runRow.CurrentRevision, step, attemptNum, pktEffort,
+				runRow.RunID, runRow.CurrentRevision, idx, step, attemptNum, pktEffort,
 				reason, diffStat, diffText, cmdArgv, cmdExit, errHash, errTail,
 				res.Attempts, res.Blocked, c.redactor,
 			)
@@ -1161,7 +1188,7 @@ func (c *coordinator) executeLoop(
 				summary := c.redactor.RedactString(err.Error())
 				code := ExitPaused
 				c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
-				pkt := buildEscalationPacket(runRow.RunID, runRow.CurrentRevision, step, startingFailed, effort, reason, "", "", nil, nil, "", err.Error(), res.Attempts, nil, c.redactor)
+				pkt := buildEscalationPacket(runRow.RunID, runRow.CurrentRevision, idx, step, startingFailed, effort, reason, "", "", nil, nil, "", err.Error(), res.Attempts, nil, c.redactor)
 				return ExitPaused, pkt
 			}
 			reason := "commit_failed"
@@ -1298,6 +1325,25 @@ func filterRelevantFiles(allFiles []string, pe *plan.PolicyEngine, ctxItems []pl
 	}
 	slices.Sort(out)
 	return slices.Compact(out)
+}
+
+func (c *coordinator) readCachedErrorTail(reportPath string) string {
+	f, err := os.Open(reportPath)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	if err != nil {
+		return ""
+	}
+	var report struct {
+		ErrorTail string `json:"error_tail"`
+	}
+	if err := jsonv2.Unmarshal(raw, &report); err != nil {
+		return ""
+	}
+	return verifier.TruncateHeadTailUTF8(c.redactor.RedactString(report.ErrorTail), verifier.DefaultErrorTailBytes)
 }
 
 func newID(prefix string) string {

@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"fmt"
 	"strings"
 	"time"
@@ -68,6 +69,8 @@ type Config struct {
 	ContextWindow      int
 	MaxOutputTokens    int
 	PreserveThinking   bool
+	InitialErrorTail   string
+	InitialDiff        string
 	OnAttemptStart     func(attemptNum int, effort inference.ReasoningEffort)
 	OnUsage            func(attemptNum, turnNum int, usage inference.Usage, latency time.Duration)
 	OnAttemptFinish    func(rec AttemptRecord)
@@ -133,6 +136,10 @@ func (l *Loop) RunStep(ctx context.Context) StepResult {
 	softBudget := max((l.cfg.ContextWindow-l.cfg.MaxOutputTokens)*70/100, 8192)
 	attemptNum := max(failedCount, l.cfg.StartingAttemptNum)
 	idleResets := l.cfg.StartingIdleResets
+	if l.cfg.InitialErrorTail != "" && attemptNum > 0 {
+		lastErrTail = verifier.TruncateHeadTailUTF8(l.cfg.InitialErrorTail, verifier.RalphErrorTailBytes)
+	}
+	useInitialDiff := attemptNum > 0 && l.cfg.InitialDiff != ""
 
 	for failedCount < l.cfg.MaxFailedAttempt {
 		if ctx.Err() != nil {
@@ -148,12 +155,32 @@ func (l *Loop) RunStep(ctx context.Context) StepResult {
 		}
 
 		var brief string
-		if resetNext {
-			diffStat, _ := workspace.DiffStatVsHead(ctx, l.cfg.Router.WorktreeRoot.Dir())
-			brief = BuildRalphResetBrief(l.cfg.Step, l.cfg.FileList, l.cfg.ContextItems, diffStat, lastErrHash, lastErrTail, failedHypotheses)
-			resetNext = false
+		if !resetNext && attemptNum == 1 && lastErrTail == "" {
+			initDiff := l.cfg.InitialDiff
+			if len(l.cfg.Router.ExcludePaths) > 0 {
+				initDiff = filterExcludedDiffSections(initDiff, l.cfg.Router.ExcludePaths)
+			}
+			brief = BuildStepBriefWithContext(l.cfg.Step, l.cfg.FileList, l.cfg.ContextItems, 200, l.cfg.InitialErrorTail, initDiff)
 		} else {
-			brief = BuildStepBrief(l.cfg.Step, l.cfg.FileList, l.cfg.ContextItems, 200)
+			dir := l.cfg.Router.WorktreeRoot.Dir()
+			diffStat, _ := workspace.DiffStatVsHead(ctx, dir)
+			var currentDiff string
+			if useInitialDiff {
+				currentDiff = l.cfg.InitialDiff
+				useInitialDiff = false
+			} else {
+				currentDiff, _ = workspace.DiffVsHead(ctx, dir, "", false, true)
+			}
+			if len(l.cfg.Router.ExcludePaths) > 0 {
+				currentDiff = filterExcludedDiffSections(currentDiff, l.cfg.Router.ExcludePaths)
+			}
+			currentDiff = truncateUTF8Prefix(strings.TrimSpace(currentDiff), maxBriefDiffBytes, "\n... [diff truncated]")
+			repeatedHash := ""
+			if errRepeatCount >= 2 {
+				repeatedHash = lastErrHash
+			}
+			brief = BuildRalphResetBrief(l.cfg.Step, l.cfg.FileList, l.cfg.ContextItems, diffStat, currentDiff, repeatedHash, lastErrTail, failedHypotheses)
+			resetNext = false
 		}
 
 		msgs := []inference.Message{
@@ -251,7 +278,7 @@ func (l *Loop) RunStep(ctx context.Context) StepResult {
 				errRepeatCount = 1
 			}
 			if rec.ErrorTail != "" {
-				lastErrTail = truncateUTF8Tail(rec.ErrorTail, verifier.RalphErrorTailBytes)
+				lastErrTail = verifier.TruncateHeadTailUTF8(rec.ErrorTail, verifier.RalphErrorTailBytes)
 			}
 			// Ralph Loop: fresh-context reset when identical error_hash repeats twice.
 			if errRepeatCount >= 2 {
@@ -289,6 +316,10 @@ func (l *Loop) runAttempt(
 		idleTurns      int
 		unverifiedEdit bool
 		lastHypothesis string
+		lastFailedEdit struct {
+			name string
+			args string
+		}
 	)
 
 	preserve := l.cfg.PreserveThinking
@@ -336,7 +367,7 @@ func (l *Loop) runAttempt(
 		}
 		*msgs = append(*msgs, assistantMsg)
 
-		// Truncated output guard -> smaller patch nudge.
+		// Truncated output guard -> smaller patch nudge (handles both prose and truncated tool_call JSON).
 		if resp.FinishReason == "length" && len(resp.ToolCalls) == 0 {
 			idleTurns++
 			if idleTurns >= l.cfg.MaxIdleTurns {
@@ -349,6 +380,40 @@ func (l *Loop) runAttempt(
 				Content: "Output was truncated (finish_reason=length). Emit a smaller, incremental edit tool call.",
 			})
 			continue
+		}
+		if resp.FinishReason == "length" && len(resp.ToolCalls) > 0 {
+			hasInvalidJSON := false
+			for _, tc := range resp.ToolCalls {
+				if !jsontext.Value(tc.Function.Arguments).IsValid() {
+					hasInvalidJSON = true
+					break
+				}
+			}
+			if hasInvalidJSON {
+				for _, tc := range resp.ToolCalls {
+					content := "skipped: tool call was not executed because another tool call in this truncated response had invalid JSON arguments"
+					if !jsontext.Value(tc.Function.Arguments).IsValid() {
+						content = "error: tool call arguments were truncated (finish_reason=length) and are invalid JSON"
+					}
+					*msgs = append(*msgs, inference.Message{
+						Role:       "tool",
+						ToolCallID: tc.ID,
+						Name:       tc.Function.Name,
+						Content:    content,
+					})
+				}
+				idleTurns++
+				if idleTurns >= l.cfg.MaxIdleTurns {
+					rec.Outcome = verifier.OutcomeReset
+					rec.Hypothesis = "repeated length truncation"
+					return rec
+				}
+				*msgs = append(*msgs, inference.Message{
+					Role:    "user",
+					Content: "Tool call arguments were truncated (finish_reason=length). Emit a smaller edit.",
+				})
+				continue
+			}
 		}
 
 		// Prose turn guard.
@@ -408,11 +473,29 @@ func (l *Loop) runAttempt(
 			}
 
 			out := l.cfg.Router.DispatchTool(ctx, tc)
+			content := out.Content
+			if tc.Function.Name == "edit" {
+				if out.EditOK {
+					lastFailedEdit.name = ""
+					lastFailedEdit.args = ""
+					unverifiedEdit = true
+					didProgress = true
+					// Any edit after a verify in the same turn invalidates the prior gate pass.
+					lastGate = nil
+				} else {
+					editFailedInTurn = true
+					if lastFailedEdit.name == tc.Function.Name && lastFailedEdit.args == tc.Function.Arguments {
+						content += "\n[hint: identical edit failed again — inspect the error or target line range before retrying]"
+					}
+					lastFailedEdit.name = tc.Function.Name
+					lastFailedEdit.args = tc.Function.Arguments
+				}
+			}
 			*msgs = append(*msgs, inference.Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
 				Name:       tc.Function.Name,
-				Content:    out.Content,
+				Content:    content,
 			})
 
 			if out.Blocked != nil {
@@ -420,16 +503,6 @@ func (l *Loop) runAttempt(
 				rec.Blocked = out.Blocked
 				rec.Hypothesis = lastHypothesis
 				return rec
-			}
-			if tc.Function.Name == "edit" {
-				if out.EditOK {
-					unverifiedEdit = true
-					didProgress = true
-					// Any edit after a verify in the same turn invalidates the prior gate pass.
-					lastGate = nil
-				} else {
-					editFailedInTurn = true
-				}
 			}
 			if tc.Function.Name == "verify" && out.GateResult != nil {
 				lastGate = out.GateResult

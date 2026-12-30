@@ -373,6 +373,54 @@ func TestDeduplicatedErrorTailUTF8Safe(t *testing.T) {
 			t.Fatalf("maxBytes=%d produced invalid UTF-8: %q", maxBytes, got)
 		}
 	}
+	for maxBytes := 0; maxBytes <= 12; maxBytes++ {
+		got := TruncateHeadTailUTF8(input, maxBytes)
+		if len(got) > maxBytes || !utf8.ValidString(got) {
+			t.Fatalf("TruncateHeadTailUTF8 maxBytes=%d len=%d valid=%v", maxBytes, len(got), utf8.ValidString(got))
+		}
+	}
+}
+
+func TestDeduplicatedErrorTailHeadTail4060(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("pkg/foo.go:12:5: undefined: rootCauseSymbol\n")
+	b.WriteString("pkg/foo.go:14:9: cannot use x (variable of type int) as string\n")
+	for i := 0; i < 60; i++ {
+		b.WriteString("verbose middle noise line ")
+		b.WriteString(strings.Repeat("é", 12))
+		b.WriteString(string(rune('a' + (i % 26))))
+		b.WriteByte('\n')
+	}
+	b.WriteString("--- FAIL: TestImportant (0.01s)\n")
+	b.WriteString("FAIL\tpkg/foo\t0.123s")
+
+	const limit = 600
+	got := DeduplicatedErrorTail(b.String(), "", limit)
+	if len(got) > limit {
+		t.Fatalf("len=%d > limit=%d", len(got), limit)
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("invalid UTF-8: %q", got)
+	}
+	if !strings.Contains(got, "undefined: rootCauseSymbol") {
+		t.Fatalf("expected head root cause preserved, got:\n%s", got)
+	}
+	if !strings.Contains(got, "lines omitted] ...") {
+		t.Fatalf("expected line-omission marker, got:\n%s", got)
+	}
+	if !strings.Contains(got, "FAIL\tpkg/foo\t0.123s") {
+		t.Fatalf("expected tail summary preserved, got:\n%s", got)
+	}
+
+	// Huge first line still preserves both head and tail via UTF-8 byte fallback.
+	hugeHead := "HEAD_CAUSE_" + strings.Repeat("é", 300) + "\nline2\nline3\nTAIL_SUMMARY"
+	fallback := TruncateHeadTailUTF8(hugeHead, 200)
+	if len(fallback) > 200 || !utf8.ValidString(fallback) {
+		t.Fatalf("fallback len=%d valid=%v", len(fallback), utf8.ValidString(fallback))
+	}
+	if !strings.Contains(fallback, "HEAD_CAUSE_") || !strings.Contains(fallback, "TAIL_SUMMARY") {
+		t.Fatalf("expected fallback to keep head and tail, got:\n%s", fallback)
+	}
 }
 
 func TestMaterializeOracleTestsConflictsAndIdempotency(t *testing.T) {

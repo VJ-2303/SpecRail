@@ -5,6 +5,12 @@ import (
 	"strings"
 
 	"rail/internal/plan"
+	"rail/internal/verifier"
+)
+
+const (
+	maxBriefErrorTailBytes = 2048
+	maxBriefDiffBytes      = 2560
 )
 
 // SystemPrompt returns the 100% immutable static system prompt used across all
@@ -12,17 +18,34 @@ import (
 const SystemPrompt = `You are a focused local software-engineering worker running inside rail.
 You have exactly six tools: blocked, diff, edit, read, search, verify.
 Rules:
-1. Inspect only what you need using search and read.
-2. Modify only files allowed by writable_globs using edit (atomic exact unique matches). Protected files and oracle tests are read-only.
-3. Preserve existing style, formatting, line endings, and EOF newline behavior.
-4. Run verify after completing your edits to prove correctness via exit code 0.
-5. Never claim success without verify returning outcome=passed.
-6. Call blocked immediately if missing dependencies, contradictory specs, or scope conflicts make the step impossible.
+1. Outline a brief 2-4 line plan before your first edit, then issue targeted tool calls.
+2. Inspect only what you need using search and read.
+3. Modify only files allowed by writable_globs using edit (atomic exact unique matches). Protected files and oracle tests are read-only.
+4. Never copy line-number prefixes (e.g. ` + "`  42| `" + `) from ` + "`read`" + ` into ` + "`edit.old_text`" + `.
+5. Preserve existing style, formatting, line endings, and EOF newline behavior.
+6. Run verify after completing your edits to prove correctness via exit code 0.
+7. Pass ` + "`command_id=null`" + ` to ` + "`verify`" + ` so ` + "`regression_cmd`" + ` (if configured) runs as well.
+8. Never claim success without verify returning outcome=passed.
+9. Call blocked immediately if missing dependencies, contradictory specs, or scope conflicts make the step impossible.
 Keep responses concise and prefer tool calls over prose.`
 
 // BuildStepBrief formats the opening user message for a step without mutating
 // the byte-stable system prompt.
 func BuildStepBrief(step plan.Step, fileList []string, contextItems []plan.ContextItem, maxFiles int) string {
+	return BuildStepBriefWithContext(step, fileList, contextItems, maxFiles, "", "")
+}
+
+// BuildStepBriefWithContext formats the opening user message for a step and
+// optionally appends bounded pre-edit failure output and worktree diff without
+// mutating the byte-stable system prompt.
+func BuildStepBriefWithContext(
+	step plan.Step,
+	fileList []string,
+	contextItems []plan.ContextItem,
+	maxFiles int,
+	initialErrorTail string,
+	initialDiff string,
+) string {
 	if maxFiles <= 0 {
 		maxFiles = 200
 	}
@@ -74,33 +97,48 @@ func BuildStepBrief(step plan.Step, fileList []string, contextItems []plan.Conte
 			fmt.Fprintf(&b, "- ... (%d more files; use search)\n", len(fileList)-limit)
 		}
 	}
+
+	if tail := strings.TrimSpace(initialErrorTail); tail != "" {
+		fmt.Fprintf(&b, "\n## Failing Pre-Edit Output\n%s\n", verifier.TruncateHeadTailUTF8(tail, maxBriefErrorTailBytes))
+	}
+	if diff := strings.TrimSpace(initialDiff); diff != "" {
+		fmt.Fprintf(&b, "\n## Current Worktree Diff\n%s\n", truncateUTF8Prefix(diff, maxBriefDiffBytes, "\n... [diff truncated]"))
+	}
 	return b.String()
 }
 
-// BuildRalphResetBrief builds a fresh-context reset user brief after the same
-// normalized error_hash repeats twice, carrying a <= 1 KB error tail and
-// failed hypotheses so the retry at xhigh explores a new approach.
+// BuildRalphResetBrief builds a fresh-context reset user brief for retries and
+// repeated failures, carrying a compact worktree diff, a <= 1 KB head+tail
+// error summary, and failed hypotheses so the retry at xhigh explores a new
+// approach without starting blind.
 func BuildRalphResetBrief(
 	step plan.Step,
 	fileList []string,
 	contextItems []plan.ContextItem,
 	diffStat string,
+	currentDiff string,
 	repeatedErrorHash string,
 	errorTail string,
 	failedHypotheses []string,
 ) string {
 	var b strings.Builder
 	b.WriteString(BuildStepBrief(step, fileList, contextItems, 120))
-	b.WriteString("\n## Fresh-Context Reset (Repeated Failure)\n")
 	if repeatedErrorHash != "" {
+		b.WriteString("\n## Fresh-Context Reset (Repeated Failure)\n")
 		fmt.Fprintf(&b, "The same normalized error_hash (%s) repeated twice. Change strategy.\n", repeatedErrorHash[:min(len(repeatedErrorHash), 12)])
+	} else {
+		b.WriteString("\n## Fresh-Context Reset\n")
 	}
-	if diffStat != "" {
-		fmt.Fprintf(&b, "\n### Current Diff Stat\n%s\n", strings.TrimSpace(diffStat))
+	if diffStat = strings.TrimSpace(diffStat); diffStat != "" {
+		diffStat = truncateUTF8Prefix(diffStat, 1024, "\n... [diff stat truncated]")
+		fmt.Fprintf(&b, "\n### Current Diff Stat\n%s\n", diffStat)
 	}
-	if errorTail != "" {
-		errorTail = truncateUTF8Tail(errorTail, 1024)
-		fmt.Fprintf(&b, "\n### Deduplicated Error Tail (<= 1 KB)\n%s\n", strings.TrimSpace(errorTail))
+	if currentDiff = strings.TrimSpace(currentDiff); currentDiff != "" {
+		fmt.Fprintf(&b, "\n### Current Diff (<= 2.5 KB)\n%s\n", truncateUTF8Prefix(currentDiff, maxBriefDiffBytes, "\n... [diff truncated]"))
+	}
+	if errorTail = strings.TrimSpace(errorTail); errorTail != "" {
+		errorTail = verifier.TruncateHeadTailUTF8(errorTail, verifier.RalphErrorTailBytes)
+		fmt.Fprintf(&b, "\n### Deduplicated Error Tail (<= 1 KB)\n%s\n", errorTail)
 	}
 	if len(failedHypotheses) > 0 {
 		b.WriteString("\n### Do Not Repeat\n")

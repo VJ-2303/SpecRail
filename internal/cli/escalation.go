@@ -38,13 +38,18 @@ type RunSummary struct {
 type EscalationPacket struct {
 	RunID           string                `json:"run_id"`
 	Revision        int                   `json:"revision"`
+	ActiveStepIndex int                   `json:"active_step_index"`
 	StepID          string                `json:"step_id"`
 	AttemptNum      int                   `json:"attempt_num"`
 	ReasoningEffort string                `json:"reasoning_effort"`
 	PauseReason     string                `json:"pause_reason"`
 	ExitCode        int                   `json:"exit_code"`
 	Objective       string                `json:"objective"`
+	Interfaces      []string              `json:"interfaces,omitempty"`
 	Invariants      []string              `json:"invariants"`
+	WritableGlobs   []string              `json:"writable_globs,omitempty"`
+	ProtectedGlobs  []string              `json:"protected_globs,omitempty"`
+	OraclePaths     []string              `json:"oracle_paths,omitempty"`
 	DiffStat        string                `json:"diff_stat,omitempty"`
 	Diff            string                `json:"diff,omitempty"`
 	CommandArgv     []string              `json:"command_argv,omitempty"`
@@ -59,6 +64,7 @@ type EscalationPacket struct {
 func buildEscalationPacket(
 	runID string,
 	revision int,
+	activeStepIdx int,
 	step plan.Step,
 	attemptNum int,
 	effort string,
@@ -94,6 +100,17 @@ func buildEscalationPacket(
 		}
 		invs = append(invs, clean)
 		invBudget -= len(clean)
+	}
+	ifaces := redactClampedList(step.Interfaces, 500, redactor)
+	writable := redactClampedList(step.WritableGlobs, 300, redactor)
+	protected := redactClampedList(step.ProtectedGlobs, 300, redactor)
+	var oraclePaths []string
+	if len(step.OracleTests) > 0 {
+		rawOracles := make([]string, 0, len(step.OracleTests))
+		for _, ot := range step.OracleTests {
+			rawOracles = append(rawOracles, ot.Path)
+		}
+		oraclePaths = redactClampedList(rawOracles, 300, redactor)
 	}
 
 	dStat := clampBytes(redactor.RedactString(strings.TrimSpace(diffStat)), 400)
@@ -144,13 +161,18 @@ func buildEscalationPacket(
 	return EscalationPacket{
 		RunID:           safeRunID,
 		Revision:        revision,
+		ActiveStepIndex: activeStepIdx,
 		StepID:          safeStepID,
 		AttemptNum:      attemptNum,
 		ReasoningEffort: effort,
 		PauseReason:     safeReason,
 		ExitCode:        ExitPaused,
 		Objective:       obj,
+		Interfaces:      ifaces,
 		Invariants:      invs,
+		WritableGlobs:   writable,
+		ProtectedGlobs:  protected,
+		OraclePaths:     oraclePaths,
 		DiffStat:        dStat,
 		Diff:            dBody,
 		CommandArgv:     safeArgv,
@@ -161,6 +183,27 @@ func buildEscalationPacket(
 		Blocked:         safeBlocked,
 		NextCmd:         nextCmd,
 	}
+}
+
+func redactClampedList(items []string, budget int, redactor *redact.Redactor) []string {
+	if len(items) == 0 || budget <= 0 {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	remaining := budget
+	for _, item := range items {
+		clean := redactor.RedactString(item)
+		cost := len(clean) + 3 // account for JSON quotes and comma
+		if cost > remaining {
+			if remaining > 19 {
+				out = append(out, clampBytes(clean, remaining-3))
+			}
+			break
+		}
+		out = append(out, clean)
+		remaining -= cost
+	}
+	return out
 }
 
 func redactBytesJSON(raw []byte, redactor *redact.Redactor) []byte {

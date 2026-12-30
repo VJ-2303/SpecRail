@@ -59,8 +59,8 @@ func NormalizeErrorHash(argv []string, output string) string {
 }
 
 // DeduplicatedErrorTail strips ANSI codes, combines stderr and stdout,
-// collapses duplicate consecutive lines, and keeps at most maxBytes from the
-// end (where compilers and test runners emit root-cause diagnostics).
+// collapses duplicate consecutive lines, and caps output at maxBytes while
+// preserving ~40% head (compiler root causes) and ~60% tail (test summaries).
 func DeduplicatedErrorTail(stdout, stderr string, maxBytes int) string {
 	if maxBytes <= 0 {
 		maxBytes = DefaultErrorTailBytes
@@ -109,39 +109,80 @@ func DeduplicatedErrorTail(stdout, stderr string, maxBytes int) string {
 	}
 	flushRun()
 
-	// Keep the tail bounded at line boundaries.
 	result := strings.Join(deduped, "\n")
-	if len(result) <= maxBytes {
-		return result
+	return TruncateHeadTailUTF8(result, maxBytes)
+}
+
+// TruncateHeadTailUTF8 caps s at maxBytes while staying UTF-8-safe.
+// When line boundaries fit, it keeps roughly 40% head (compiler root causes)
+// and 60% tail (test runner summaries) separated by an omission marker.
+func TruncateHeadTailUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
 	}
-	// Walk backward keeping full trailing lines.
-	var kept []string
-	total := 0
-	const marker = "... [truncated]\n"
-	budget := max(maxBytes-len(marker), 64)
-	for i := len(deduped) - 1; i >= 0; i-- {
-		lineLen := len(deduped[i]) + 1
-		if total+lineLen > budget && len(kept) > 0 {
-			break
+	if len(s) <= maxBytes {
+		return s
+	}
+
+	lines := strings.Split(s, "\n")
+	worstMarkerLen := len(fmt.Sprintf("\n... [%d lines omitted] ...\n", len(lines)))
+	if len(lines) >= 3 && maxBytes > worstMarkerLen+2 {
+		budget := maxBytes - worstMarkerLen
+		headBudget := budget * 40 / 100
+		headEnd := 0
+		headBytes := 0
+		for headEnd < len(lines) {
+			add := len(lines[headEnd])
+			if headEnd > 0 {
+				add++
+			}
+			if headBytes+add > headBudget {
+				break
+			}
+			headBytes += add
+			headEnd++
 		}
-		kept = append(kept, deduped[i])
-		total += lineLen
-	}
-	var out strings.Builder
-	out.WriteString(marker)
-	for i := len(kept) - 1; i >= 0; i-- {
-		if i < len(kept)-1 {
-			out.WriteByte('\n')
+		tailBudget := budget - headBytes
+		tailStart := len(lines)
+		tailBytes := 0
+		for tailStart > headEnd {
+			add := len(lines[tailStart-1])
+			if tailStart < len(lines) {
+				add++
+			}
+			if tailBytes+add > tailBudget {
+				break
+			}
+			tailBytes += add
+			tailStart--
 		}
-		out.WriteString(kept[i])
-	}
-	s := out.String()
-	if len(s) > maxBytes {
-		start := len(s) - maxBytes
-		for start < len(s) && !utf8.RuneStart(s[start]) {
-			start++
+		if headEnd > 0 && tailStart < len(lines) && tailStart > headEnd {
+			omitted := tailStart - headEnd
+			marker := fmt.Sprintf("\n... [%d lines omitted] ...\n", omitted)
+			return strings.Join(lines[:headEnd], "\n") + marker + strings.Join(lines[tailStart:], "\n")
 		}
-		return s[start:]
 	}
-	return s
+
+	// Byte-level UTF-8-safe 40% head / 60% tail fallback for huge lines or small limits.
+	const shortMarker = "\n...\n"
+	if maxBytes > len(shortMarker)+2 {
+		rem := maxBytes - len(shortMarker)
+		headBudget := rem * 40 / 100
+		tailBudget := rem - headBudget
+		headEnd := headBudget
+		for headEnd > 0 && !utf8.RuneStart(s[headEnd]) {
+			headEnd--
+		}
+		tailStart := len(s) - tailBudget
+		for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+			tailStart++
+		}
+		return s[:headEnd] + shortMarker + s[tailStart:]
+	}
+
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
 }

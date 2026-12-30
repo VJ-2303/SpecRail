@@ -12,6 +12,7 @@ import (
 	"math"
 	"os/exec"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,7 +35,11 @@ const (
 	maxVerifyStdoutInTool = 10 * 1024
 	maxVerifyTimeoutSec   = 300
 	maxSearchStdoutBytes  = 4 * 1024 * 1024
+	maxEditReceiptBytes   = 1536
 )
+
+// Match toolRead's "%4d| " format strictly (space prefix, pipe+space or EOL).
+var reReadLinePrefix = regexp.MustCompile(`^ *\d+\|(?: |$)`)
 
 // ToolDefs returns the canonical, flat, lexicographically sorted 6-tool surface
 // (blocked, diff, edit, read, search, verify) with zero $ref/anyOf/oneOf and
@@ -146,7 +151,7 @@ func ToolDefs() []inference.ToolDef {
 			Type: "function",
 			Function: inference.FunctionDef{
 				Name:        "verify",
-				Description: "Run the step verification gate in the isolated Linux sandbox.",
+				Description: `Run the step verification gate in the isolated Linux sandbox. command_id: null or "verify" runs verify_cmd and regression_cmd; "verify_only" runs verify_cmd only; "regression" runs regression_cmd only.`,
 				Parameters: jsontext.Value(`{
   "type": "object",
   "additionalProperties": false,
@@ -366,7 +371,7 @@ func (tr *ToolRouter) toolEdit(raw string) ToolOutput {
 		}
 
 	case "replace":
-		if args.Content != nil {
+		if args.Content != nil && *args.Content != "" {
 			return ToolOutput{Content: "error: mode=replace requires null content"}
 		}
 		if len(args.Edits) == 0 {
@@ -388,6 +393,7 @@ func (tr *ToolRouter) toolEdit(raw string) ToolOutput {
 		if normalizeSpan {
 			working = strings.ReplaceAll(working, "\r\n", "\n")
 		}
+		fileLines := splitIndexedLines(working)
 
 		// Validate ALL edits against original content before modifying any byte.
 		type span struct {
@@ -395,6 +401,8 @@ func (tr *ToolRouter) toolEdit(raw string) ToolOutput {
 			newText    string
 		}
 		spans := make([]span, 0, len(args.Edits))
+		autoStrippedPrefixes := false
+		normalizedIndent := false
 		for i, e := range args.Edits {
 			if e.OldText == "" {
 				return ToolOutput{Content: fmt.Sprintf("error: edit[%d].old_text must not be empty", i)}
@@ -406,13 +414,85 @@ func (tr *ToolRouter) toolEdit(raw string) ToolOutput {
 				newTarget = strings.ReplaceAll(e.NewText, "\r\n", "\n")
 			}
 			matches := findAllOccurrences(working, oldTarget)
+			strippedThisEdit := false
+			if len(matches) == 0 {
+				if strippedOld, ok := stripReadLinePrefixes(oldTarget); ok {
+					candMatches := findAllOccurrences(working, strippedOld)
+					if len(candMatches) > 0 {
+						oldTarget = strippedOld
+						strippedThisEdit = true
+						if strippedNew, okNew := stripReadLinePrefixes(newTarget); okNew {
+							newTarget = strippedNew
+						}
+						matches = candMatches
+					}
+				}
+			}
 			switch len(matches) {
 			case 0:
+				oldBody := oldTarget
+				oldHasTrailingNL := false
+				if !normalizeSpan && strings.HasSuffix(oldBody, "\r\n") {
+					oldBody = strings.TrimSuffix(oldBody, "\r\n")
+					oldHasTrailingNL = true
+				} else if strings.HasSuffix(oldBody, "\n") {
+					oldBody = strings.TrimSuffix(oldBody, "\n")
+					oldHasTrailingNL = true
+				}
+				oldLines := strings.Split(oldBody, "\n")
+				if !normalizeSpan {
+					for idx := range oldLines {
+						oldLines[idx] = strings.TrimSuffix(oldLines[idx], "\r")
+					}
+				}
+				trimmedMatches := findTrimmedMatches(fileLines, oldLines)
+				if len(trimmedMatches) == 1 {
+					mIdx := trimmedMatches[0]
+					endLine := fileLines[mIdx+len(oldLines)-1]
+					block := formatLineNumberedBlock(fileLines, mIdx, len(oldLines))
+					mismatchErr := fmt.Sprintf("error: edit[%d].old_text not found in %s: indentation mismatch — copy exact leading whitespace shown below:\n%s", i, clean, block)
+					if !normalizeSpan && strings.Contains(newTarget, "\n") {
+						return ToolOutput{Content: mismatchErr}
+					}
+					if oldHasTrailingNL && (endLine.eol == "" || (newTarget != "" && !strings.HasSuffix(newTarget, "\n"))) {
+						return ToolOutput{Content: mismatchErr}
+					}
+					mode, delta, ok := computeUniformIndentDelta(fileLines, mIdx, oldLines)
+					if !ok {
+						return ToolOutput{Content: mismatchErr}
+					}
+					adjustedNew, ok := applyIndentDelta(newTarget, mode, delta)
+					if !ok {
+						return ToolOutput{Content: mismatchErr}
+					}
+					spanEnd := endLine.start + len(endLine.content)
+					if oldHasTrailingNL {
+						spanEnd = endLine.end
+					}
+					spans = append(spans, span{start: fileLines[mIdx].start, end: spanEnd, newText: adjustedNew})
+					normalizedIndent = true
+					if strippedThisEdit {
+						autoStrippedPrefixes = true
+					}
+					continue
+				}
+				if len(trimmedMatches) > 1 {
+					lineNums := make([]string, 0, len(trimmedMatches))
+					for _, idx := range trimmedMatches {
+						lineNums = append(lineNums, strconv.Itoa(idx+1))
+					}
+					return ToolOutput{
+						Content: fmt.Sprintf("error: edit[%d].old_text matched %d times in %s ignoring indentation (lines %s); include more surrounding context", i, len(trimmedMatches), clean, strings.Join(lineNums, ", ")),
+					}
+				}
 				hint := nearestLineHint(working, oldTarget)
 				return ToolOutput{
 					Content: fmt.Sprintf("error: edit[%d].old_text not found in %s%s", i, clean, hint),
 				}
 			case 1:
+				if strippedThisEdit {
+					autoStrippedPrefixes = true
+				}
 				spans = append(spans, span{start: matches[0], end: matches[0] + len(oldTarget), newText: newTarget})
 			default:
 				lineNums := make([]string, 0, len(matches))
@@ -439,19 +519,24 @@ func (tr *ToolRouter) toolEdit(raw string) ToolOutput {
 		}
 
 		var outBuf strings.Builder
+		applied := make([][2]int, 0, len(spans))
 		cursor := 0
 		for _, sp := range spans {
 			outBuf.WriteString(working[cursor:sp.start])
+			newStart := outBuf.Len()
 			outBuf.WriteString(sp.newText)
+			newEnd := outBuf.Len()
+			applied = append(applied, [2]int{newStart, newEnd})
 			cursor = sp.end
 		}
 		outBuf.WriteString(working[cursor:])
+		resultText := outBuf.String()
 
 		var finalBytes []byte
 		if normalizeSpan {
-			finalBytes = workspace.NormalizeLineEndings([]byte(outBuf.String()), origEOL)
+			finalBytes = workspace.NormalizeLineEndings([]byte(resultText), origEOL)
 		} else {
-			finalBytes = []byte(outBuf.String())
+			finalBytes = []byte(resultText)
 		}
 		_, newEOFNL := workspace.DetectEOL(finalBytes)
 
@@ -464,9 +549,19 @@ func (tr *ToolRouter) toolEdit(raw string) ToolOutput {
 		}
 
 		msg := fmt.Sprintf("updated %s (%d edit(s), eol=%s)", clean, len(args.Edits), origEOL)
+		if autoStrippedPrefixes {
+			msg += " [auto-stripped read line prefixes]"
+		}
+		if normalizedIndent {
+			msg += " [normalized indentation]"
+		}
 		if origEOFNL != newEOFNL {
 			msg += fmt.Sprintf(" [warning: eof_newline changed %t -> %t]", origEOFNL, newEOFNL)
 		}
+		if len(args.Edits) <= 4 {
+			msg += buildEditReceipt(resultText, applied)
+		}
+		msg = truncateUTF8Prefix(msg, maxEditReceiptBytes, "\n... [receipt truncated]")
 		return ToolOutput{Content: msg, OK: true, EditOK: true}
 
 	default:
@@ -667,7 +762,7 @@ func (tr *ToolRouter) toolVerify(ctx context.Context, raw string) ToolOutput {
 	}
 	b.WriteByte('\n')
 	if res.ErrorTail != "" {
-		tail := truncateUTF8Tail(res.ErrorTail, maxVerifyStdoutInTool)
+		tail := verifier.TruncateHeadTailUTF8(res.ErrorTail, maxVerifyStdoutInTool)
 		b.WriteString(tail)
 		b.WriteByte('\n')
 	}
@@ -696,6 +791,249 @@ func findAllOccurrences(haystack, needle string) []int {
 
 func lineNumberAt(s string, byteIdx int) int {
 	return 1 + strings.Count(s[:byteIdx], "\n")
+}
+
+type indexedLine struct {
+	start   int
+	end     int
+	content string
+	eol     string
+}
+
+func splitIndexedLines(s string) []indexedLine {
+	if s == "" {
+		return nil
+	}
+	var out []indexedLine
+	start := 0
+	for start < len(s) {
+		nl := strings.IndexByte(s[start:], '\n')
+		if nl < 0 {
+			content := s[start:]
+			eol := ""
+			if strings.HasSuffix(content, "\r") {
+				content = strings.TrimSuffix(content, "\r")
+				eol = "\r"
+			}
+			out = append(out, indexedLine{start: start, end: len(s), content: content, eol: eol})
+			break
+		}
+		end := start + nl + 1
+		content := s[start : start+nl]
+		eol := "\n"
+		if strings.HasSuffix(content, "\r") {
+			content = strings.TrimSuffix(content, "\r")
+			eol = "\r\n"
+		}
+		out = append(out, indexedLine{start: start, end: end, content: content, eol: eol})
+		start = end
+	}
+	return out
+}
+
+func stripReadLinePrefixes(s string) (string, bool) {
+	lines := strings.Split(s, "\n")
+	stripped := make([]string, len(lines))
+	matchedCount := 0
+	for i, line := range lines {
+		if strings.TrimRight(line, "\r") == "" {
+			stripped[i] = line
+			continue
+		}
+		loc := reReadLinePrefix.FindStringIndex(line)
+		if loc == nil {
+			return s, false
+		}
+		matchedCount++
+		stripped[i] = line[loc[1]:]
+	}
+	// Require at least 2 prefixed non-empty lines to avoid accidentally stripping
+	// legitimate single-line pipe expressions (e.g., "1|2").
+	if matchedCount < 2 {
+		return s, false
+	}
+	out := strings.Join(stripped, "\n")
+	if out == "" {
+		return s, false
+	}
+	return out, true
+}
+
+func findTrimmedMatches(fileLines []indexedLine, oldLines []string) []int {
+	if len(oldLines) == 0 || len(oldLines) > len(fileLines) {
+		return nil
+	}
+	hasNonEmpty := false
+	oldTrimmed := make([]string, len(oldLines))
+	for i, l := range oldLines {
+		t := strings.TrimSpace(l)
+		if t != "" {
+			hasNonEmpty = true
+		}
+		oldTrimmed[i] = t
+	}
+	if !hasNonEmpty {
+		return nil
+	}
+	var out []int
+	for i := 0; i <= len(fileLines)-len(oldTrimmed); i++ {
+		match := true
+		for j, want := range oldTrimmed {
+			if strings.TrimSpace(fileLines[i+j].content) != want {
+				match = false
+				break
+			}
+		}
+		if match {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+func leadingWhitespace(s string) string {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	return s[:i]
+}
+
+func trailingWhitespace(s string) string {
+	i := len(s)
+	for i > 0 && (s[i-1] == ' ' || s[i-1] == '\t') {
+		i--
+	}
+	return s[i:]
+}
+
+func computeUniformIndentDelta(fileLines []indexedLine, matchIdx int, oldLines []string) (int, string, bool) {
+	mode := 0
+	delta := ""
+	seen := false
+	for j, oldLine := range oldLines {
+		if strings.TrimSpace(oldLine) == "" {
+			continue
+		}
+		fileLine := fileLines[matchIdx+j].content
+		if trailingWhitespace(fileLine) != trailingWhitespace(oldLine) {
+			return 0, "", false
+		}
+		fIndent := leadingWhitespace(fileLine)
+		oIndent := leadingWhitespace(oldLine)
+		var curMode int
+		var curDelta string
+		switch {
+		case fIndent == oIndent:
+			curMode = 0
+			curDelta = ""
+		case strings.HasPrefix(fIndent, oIndent):
+			curMode = 1
+			curDelta = fIndent[len(oIndent):]
+		case strings.HasPrefix(oIndent, fIndent):
+			curMode = -1
+			curDelta = oIndent[len(fIndent):]
+		default:
+			return 0, "", false
+		}
+		if !seen {
+			seen = true
+			mode = curMode
+			delta = curDelta
+			continue
+		}
+		if curMode != mode || curDelta != delta {
+			return 0, "", false
+		}
+	}
+	if !seen || mode == 0 || delta == "" {
+		return 0, "", false
+	}
+	return mode, delta, true
+}
+
+func applyIndentDelta(newText string, mode int, delta string) (string, bool) {
+	if newText == "" || mode == 0 || delta == "" {
+		return newText, true
+	}
+	// Never rewrite indentation inside multiline raw/triple-quoted/heredoc literals.
+	if mode > 0 {
+		for _, delim := range []string{"`", `"""`, `'''`, "<<"} {
+			if strings.Contains(newText, delim) {
+				return "", false
+			}
+		}
+	}
+	deltaHasTab := strings.ContainsRune(delta, '\t')
+	deltaHasSpace := strings.ContainsRune(delta, ' ')
+	lines := strings.Split(newText, "\n")
+	for i, line := range lines {
+		if strings.TrimSpace(strings.TrimRight(line, "\r")) == "" {
+			continue
+		}
+		if mode > 0 {
+			// Refuse shifts that would mix tabs and spaces on indented lines.
+			if (deltaHasTab && strings.HasPrefix(line, " ")) || (deltaHasSpace && strings.HasPrefix(line, "\t")) {
+				return "", false
+			}
+			lines[i] = delta + line
+			continue
+		}
+		if !strings.HasPrefix(line, delta) {
+			return "", false
+		}
+		lines[i] = line[len(delta):]
+	}
+	return strings.Join(lines, "\n"), true
+}
+
+func formatLineNumberedBlock(fileLines []indexedLine, startIdx, count int) string {
+	endIdx := min(startIdx+count, len(fileLines))
+	var b strings.Builder
+	for i := startIdx; i < endIdx; i++ {
+		fmt.Fprintf(&b, "%4d| %s\n", i+1, fileLines[i].content)
+	}
+	return truncateUTF8Prefix(strings.TrimSuffix(b.String(), "\n"), 1200, "\n... [block truncated]")
+}
+
+func buildEditReceipt(resultText string, applied [][2]int) string {
+	if resultText == "" || len(applied) == 0 {
+		return ""
+	}
+	lines := strings.Split(resultText, "\n")
+	if strings.HasSuffix(resultText, "\n") && len(lines) > 0 {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	type win struct{ start, end int }
+	wins := make([]win, 0, len(applied))
+	for _, sp := range applied {
+		sIdx := min(sp[0], len(resultText))
+		eIdx := min(sp[1], len(resultText))
+		if eIdx > sIdx && resultText[eIdx-1] == '\n' {
+			eIdx--
+		}
+		startLine := lineNumberAt(resultText, sIdx)
+		endLine := lineNumberAt(resultText, eIdx)
+		lo := max(1, startLine-2)
+		hi := min(len(lines), endLine+2)
+		if len(wins) > 0 && lo <= wins[len(wins)-1].end {
+			wins[len(wins)-1].end = max(wins[len(wins)-1].end, hi)
+		} else {
+			wins = append(wins, win{start: lo, end: hi})
+		}
+	}
+	var b strings.Builder
+	for _, w := range wins {
+		fmt.Fprintf(&b, "\n--- lines %d-%d ---\n", w.start, w.end)
+		for ln := w.start; ln <= w.end; ln++ {
+			text := strings.TrimSuffix(lines[ln-1], "\r")
+			fmt.Fprintf(&b, "%4d| %s\n", ln, text)
+		}
+	}
+	return b.String()
 }
 
 // nearestLineHint returns a short similarity hint pointing at the closest
