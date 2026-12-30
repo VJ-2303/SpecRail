@@ -573,3 +573,32 @@ func TestStreamChat_TLSInstantShutdownCancellation(t *testing.T) {
 		t.Fatal("TLS server did not observe immediate TCP shutdown")
 	}
 }
+
+func TestParseSSEStream_ReasoningTokensFallback(t *testing.T) {
+	omitted := strings.Join([]string{
+		`data: {"choices":[{"index":0,"delta":{"reasoning_content":"checking edge cases carefully"}}]}`,
+		`data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}`,
+		`data: {"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":40}}}`,
+		`data: [DONE]`,
+	}, "\n\n")
+	resp, err := parseSSEStream(strings.NewReader(omitted), 99, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Usage.Source != UsageSourceServer || resp.Usage.CachedTokens != 40 || resp.Usage.ReasoningTokens <= 0 {
+		t.Fatalf("expected server usage with estimated reasoning tokens, got %+v", resp.Usage)
+	}
+
+	explicitZero := strings.Join([]string{
+		`data: {"choices":[{"index":0,"delta":{"reasoning_content":"checking"}}]}`,
+		`data: {"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":20,"completion_tokens_details":{"reasoning_tokens":0}}}`,
+		`data: [DONE]`,
+	}, "\n\n")
+	respZero, err := parseSSEStream(strings.NewReader(explicitZero), 99, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if respZero.Usage.ReasoningTokens != 0 {
+		t.Fatalf("expected explicit server reasoning_tokens=0 preserved, got %+v", respZero.Usage)
+	}
+}

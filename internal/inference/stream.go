@@ -69,16 +69,17 @@ type toolCallBuilder struct {
 
 func parseSSEStream(r io.Reader, promptEstimate int, onDelta func(StreamDelta)) (*ChatResponse, error) {
 	var (
-		contentBuf   strings.Builder
-		reasoningBuf strings.Builder
-		splitter     thinkTagSplitter
-		finishReason string
-		rawModel     string
-		usage        Usage
-		sawUsage     bool
-		builders     = make(map[int]*toolCallBuilder)
-		activeIdx    = -1
-		nextSeqIdx   = 0
+		contentBuf         strings.Builder
+		reasoningBuf       strings.Builder
+		splitter           thinkTagSplitter
+		finishReason       string
+		rawModel           string
+		usage              Usage
+		sawUsage           bool
+		sawReasoningTokens bool
+		builders           = make(map[int]*toolCallBuilder)
+		activeIdx          = -1
+		nextSeqIdx         = 0
 	)
 
 	cfg := &sse.ReadConfig{MaxEventSize: maxSSEEventBytes}
@@ -103,6 +104,8 @@ func parseSSEStream(r io.Reader, promptEstimate int, onDelta func(StreamDelta)) 
 		}
 		if chunk.Usage != nil {
 			sawUsage = true
+			prevReason := usage.ReasoningTokens
+			prevSawReason := sawReasoningTokens
 			usage = Usage{
 				PromptTokens:     chunk.Usage.PromptTokens,
 				CompletionTokens: chunk.Usage.CompletionTokens,
@@ -113,6 +116,10 @@ func parseSSEStream(r io.Reader, promptEstimate int, onDelta func(StreamDelta)) 
 			}
 			if chunk.Usage.CompletionTokensDetails != nil {
 				usage.ReasoningTokens = chunk.Usage.CompletionTokensDetails.ReasoningTokens
+				sawReasoningTokens = true
+			} else {
+				usage.ReasoningTokens = prevReason
+				sawReasoningTokens = prevSawReason
 			}
 		}
 
@@ -217,6 +224,8 @@ func parseSSEStream(r io.Reader, promptEstimate int, onDelta func(StreamDelta)) 
 			ReasoningTokens:  EstimateTokens(reasoningBuf.String()),
 			Source:           UsageSourceEstimated,
 		}
+	} else if !sawReasoningTokens && reasoningBuf.Len() > 0 {
+		usage.ReasoningTokens = EstimateTokens(reasoningBuf.String())
 	}
 
 	return &ChatResponse{

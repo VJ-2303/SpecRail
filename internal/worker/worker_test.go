@@ -1151,3 +1151,56 @@ func TestToolRouter_RejectsBinaryReadAndEdit(t *testing.T) {
 		t.Fatalf("binary file was mutated: %q", string(got))
 	}
 }
+
+func TestLoop_ProductiveExplorationDoesNotTripIdleGuard(t *testing.T) {
+	dir, sha, root := setupWorkerRepo(t, map[string]string{
+		"a.go": "package p\nvar A = 1\n",
+		"b.go": "package p\nvar B = 1\n",
+		"c.go": "package p\nvar C = 1\n",
+		"d.go": "package p\nvar D = 1\n",
+	})
+	_ = dir
+	step := plan.Step{ID: "s1", Objective: "o", WritableGlobs: []string{"a.go"}, VerifyCmd: []string{"true"}}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	v, _ := verifier.New(verifier.Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			return sandbox.ExecResult{ExitCode: 0}, nil
+		}},
+	})
+	router := &ToolRouter{WorktreeRoot: root, Policy: pe, Verifier: v}
+
+	// 4 distinct read turns (exceeding MaxIdleTurns=3) followed by edit + verify must pass in 1 attempt.
+	client := &scriptedClient{
+		responses: []*inference.ChatResponse{
+			{ToolCalls: []inference.ToolCall{{ID: "1", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"a.go","start_line":null,"end_line":null}`}}}},
+			{ToolCalls: []inference.ToolCall{{ID: "2", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"b.go","start_line":null,"end_line":null}`}}}},
+			{ToolCalls: []inference.ToolCall{{ID: "3", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"c.go","start_line":null,"end_line":null}`}}}},
+			{ToolCalls: []inference.ToolCall{{ID: "4", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"d.go","start_line":null,"end_line":null}`}}}},
+			{ToolCalls: []inference.ToolCall{{ID: "5", Type: "function", Function: inference.ToolCallFunction{Name: "edit", Arguments: `{"path":"a.go","mode":"replace","edits":[{"old_text":"A = 1","new_text":"A = 2"}],"content":null}`}}}},
+			{ToolCalls: []inference.ToolCall{{ID: "6", Type: "function", Function: inference.ToolCallFunction{Name: "verify", Arguments: `{"command_id":null,"timeout_s":null}`}}}},
+		},
+	}
+	loop, err := NewLoop(Config{Client: client, Router: router, Step: step, MaxIdleTurns: 3, MaxFailedAttempt: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := loop.RunStep(context.Background())
+	if res.Outcome != verifier.OutcomePassed || len(res.Attempts) != 1 {
+		t.Fatalf("expected pass on attempt 1 after 4 distinct reads, got outcome=%s attempts=%d reason=%s", res.Outcome, len(res.Attempts), res.PauseReason)
+	}
+
+	// Repeating the exact same read must still trip the idle guard and report idle_loop.
+	dupCall := inference.ToolCall{ID: "d", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"a.go","start_line":null,"end_line":null}`}}
+	var dupResps []*inference.ChatResponse
+	for range 12 {
+		dupResps = append(dupResps, &inference.ChatResponse{ToolCalls: []inference.ToolCall{dupCall}})
+	}
+	dupClient := &scriptedClient{responses: dupResps}
+	dupLoop, _ := NewLoop(Config{Client: dupClient, Router: router, Step: step, MaxIdleTurns: 3, MaxFailedAttempt: 2})
+	dupRes := dupLoop.RunStep(context.Background())
+	if dupRes.Outcome != verifier.OutcomeFailed || dupRes.PauseReason != "idle_loop" {
+		t.Fatalf("expected idle_loop on repeated identical reads, got outcome=%s reason=%s", dupRes.Outcome, dupRes.PauseReason)
+	}
+}

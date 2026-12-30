@@ -17,6 +17,8 @@ const (
 	maxProseNudges   = 2
 	defaultMaxTurns  = 40
 	defaultKeepTools = 3
+	exploreNudgeTurn = 8
+	maxExploreTurns  = 12
 )
 
 // Client is the minimal inference contract required by the worker loop.
@@ -240,7 +242,7 @@ func (l *Loop) RunStep(ctx context.Context) StepResult {
 			idleResets++
 			if idleResets >= l.cfg.MaxFailedAttempt {
 				result.Outcome = verifier.OutcomeFailed
-				result.PauseReason = "max_attempts_exhausted"
+				result.PauseReason = "idle_loop"
 				return result
 			}
 			if rec.Hypothesis != "" {
@@ -323,6 +325,8 @@ func (l *Loop) runAttempt(
 	var (
 		proseNudges        int
 		idleTurns          int
+		exploreTurns       int
+		seenReadCalls      = make(map[string]struct{})
 		unverifiedEdit     bool
 		lastHypothesis     string
 		lastFailedEditArgs string
@@ -458,6 +462,7 @@ func (l *Loop) runAttempt(
 		proseNudges = 0
 		editFailedInTurn := false
 		didProgress := false
+		didExplore := false
 		var lastGate *verifier.GateResult
 
 		for _, tc := range resp.ToolCalls {
@@ -473,11 +478,13 @@ func (l *Loop) runAttempt(
 
 			out := l.cfg.Router.DispatchTool(ctx, tc)
 			content := out.Content
-			if tc.Function.Name == "edit" {
+			switch tc.Function.Name {
+			case "edit":
 				if out.EditOK {
 					lastFailedEditArgs = ""
 					unverifiedEdit = true
 					didProgress = true
+					clear(seenReadCalls)
 					// Any edit after a verify in the same turn invalidates the prior gate pass.
 					lastGate = nil
 				} else {
@@ -486,6 +493,14 @@ func (l *Loop) runAttempt(
 						content += "\n[hint: identical edit failed again — inspect the error or target line range before retrying]"
 					}
 					lastFailedEditArgs = tc.Function.Arguments
+				}
+			case "read", "search", "diff":
+				callKey := tc.Function.Name + "\x00" + tc.Function.Arguments
+				if _, dup := seenReadCalls[callKey]; dup {
+					content += "\n[hint: identical call already returned earlier in this attempt — use that result or inspect a different path/range]"
+				} else if out.OK {
+					seenReadCalls[callKey] = struct{}{}
+					didExplore = true
 				}
 			}
 			*msgs = append(*msgs, inference.Message{
@@ -544,6 +559,20 @@ func (l *Loop) runAttempt(
 
 		if didProgress {
 			idleTurns = 0
+			exploreTurns = 0
+		} else if didExplore {
+			idleTurns = 0
+			exploreTurns++
+			if exploreTurns == exploreNudgeTurn {
+				*msgs = append(*msgs, inference.Message{
+					Role:    "user",
+					Content: fmt.Sprintf("You have spent %d turns exploring without editing or verifying. Outline your plan and issue your first edit tool call, or call blocked if the step cannot be completed.", exploreTurns),
+				})
+			} else if exploreTurns >= maxExploreTurns {
+				rec.Outcome = verifier.OutcomeReset
+				rec.Hypothesis = fmt.Sprintf("spent %d consecutive turns exploring without editing or verifying", exploreTurns)
+				return rec
+			}
 		} else {
 			idleTurns++
 			if idleTurns >= l.cfg.MaxIdleTurns {

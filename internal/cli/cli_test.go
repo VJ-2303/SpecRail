@@ -584,6 +584,30 @@ func TestBuildEscalationPacketLedgerSingleLineAndNewest(t *testing.T) {
 	}
 }
 
+func TestFilterRelevantFiles_PrioritizesWritableAndCapsProtected(t *testing.T) {
+	pe, err := plan.NewPolicyEngine(plan.Step{
+		ID:             "s1",
+		Objective:      "o",
+		WritableGlobs:  []string{"src/parser.py"},
+		ProtectedGlobs: []string{"tests/**"},
+		VerifyCmd:      []string{"true"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := []string{"src/parser.py", "docs/note.md"}
+	for i := range 60 {
+		all = append(all, "tests/fixture_"+itoa64(int64(i))+".toml")
+	}
+	got := filterRelevantFiles(all, pe, []plan.ContextItem{{Source: "docs/note.md:10", Statement: "s"}})
+	if len(got) != 2+maxProtectedFilesInBrief {
+		t.Fatalf("len=%d want %d: %v", len(got), 2+maxProtectedFilesInBrief, got)
+	}
+	if got[0] != "docs/note.md" || got[1] != "src/parser.py" {
+		t.Fatalf("expected priority files first, got %v", got[:2])
+	}
+}
+
 func itoa64(v int64) string {
 	return strconv.FormatInt(v, 10)
 }

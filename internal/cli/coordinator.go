@@ -1310,6 +1310,8 @@ func decodeIncludedPaths(raw *string) map[string]bool {
 	return out
 }
 
+const maxProtectedFilesInBrief = 20
+
 func filterRelevantFiles(allFiles []string, pe *plan.PolicyEngine, ctxItems []plan.ContextItem) []string {
 	ctxSources := make(map[string]struct{}, len(ctxItems))
 	for _, ci := range ctxItems {
@@ -1319,19 +1321,24 @@ func filterRelevantFiles(allFiles []string, pe *plan.PolicyEngine, ctxItems []pl
 		}
 		ctxSources[path.Clean(src)] = struct{}{}
 	}
-	var out []string
+	var priority, protectedOnly []string
 	for _, f := range allFiles {
 		clean := path.Clean(f)
-		if pe.MatchWritable(clean) || pe.MatchProtected(clean) || pe.IsOraclePath(clean) {
-			out = append(out, clean)
-			continue
-		}
-		if _, ok := ctxSources[clean]; ok {
-			out = append(out, clean)
+		_, isCtx := ctxSources[clean]
+		if pe.MatchWritable(clean) || pe.IsOraclePath(clean) || isCtx {
+			priority = append(priority, clean)
+		} else if pe.MatchProtected(clean) {
+			protectedOnly = append(protectedOnly, clean)
 		}
 	}
-	slices.Sort(out)
-	return slices.Compact(out)
+	slices.Sort(priority)
+	priority = slices.Compact(priority)
+	slices.Sort(protectedOnly)
+	protectedOnly = slices.Compact(protectedOnly)
+	if len(protectedOnly) > maxProtectedFilesInBrief {
+		protectedOnly = protectedOnly[:maxProtectedFilesInBrief]
+	}
+	return append(priority, protectedOnly...)
 }
 
 func (c *coordinator) readAttemptReport(reportPath string) (hypothesis, errorTail string) {
