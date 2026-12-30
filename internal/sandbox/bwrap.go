@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/sys/unix"
 )
@@ -32,10 +33,6 @@ var forbiddenEnvPrefixes = []string{
 	"_RAIL_",
 	"BWRAP_",
 	"XDG_",
-}
-
-var allowedEnvExceptions = map[string]bool{
-	"RAIL_PROBE_ADDR": true,
 }
 
 // ParseBwrapVersion extracts major.minor.patch from `bwrap --version` output.
@@ -77,15 +74,13 @@ func validateSandboxEnv(env map[string]string, cacheDir string) (map[string]stri
 		if k == "" || strings.ContainsAny(k, "=\x00") || strings.ContainsRune(v, '\x00') {
 			return nil, fmt.Errorf("%w: malformed entry %q", ErrInvalidEnv, k)
 		}
-		if !allowedEnvExceptions[k] {
-			upper := strings.ToUpper(k)
-			if forbiddenEnvKeys[upper] {
+		upper := strings.ToUpper(k)
+		if forbiddenEnvKeys[upper] {
+			return nil, fmt.Errorf("%w: forbidden override %q", ErrInvalidEnv, k)
+		}
+		for _, prefix := range forbiddenEnvPrefixes {
+			if strings.HasPrefix(upper, prefix) {
 				return nil, fmt.Errorf("%w: forbidden override %q", ErrInvalidEnv, k)
-			}
-			for _, prefix := range forbiddenEnvPrefixes {
-				if strings.HasPrefix(upper, prefix) {
-					return nil, fmt.Errorf("%w: forbidden override %q", ErrInvalidEnv, k)
-				}
 			}
 		}
 		out[k] = expandRailCache(v, cacheDir)
@@ -93,19 +88,55 @@ func validateSandboxEnv(env map[string]string, cacheDir string) (map[string]stri
 	return out, nil
 }
 
+func sortedKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func isShellIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// expandRailCache replaces strictly $RAIL_CACHE and ${RAIL_CACHE} with cacheDir,
+// leaving $$ escapes and all other $VAR/${VAR} references byte-for-byte unchanged.
 func expandRailCache(val, cacheDir string) string {
 	if !strings.Contains(val, "RAIL_CACHE") {
 		return val
 	}
-	return os.Expand(val, func(name string) string {
-		if name == "RAIL_CACHE" {
-			return cacheDir
+	const varName = "RAIL_CACHE"
+	var b strings.Builder
+	b.Grow(len(val))
+	for i := 0; i < len(val); {
+		if val[i] != '$' {
+			b.WriteByte(val[i])
+			i++
+			continue
 		}
-		if name == "$" {
-			return "$$"
+		// Preserve literal "$$" sequences without expanding a following RAIL_CACHE.
+		if i+1 < len(val) && val[i+1] == '$' {
+			b.WriteString("$$")
+			i += 2
+			continue
 		}
-		return "${" + name + "}"
-	})
+		rest := val[i+1:]
+		if strings.HasPrefix(rest, "{"+varName+"}") {
+			b.WriteString(cacheDir)
+			i += 1 + len(varName) + 2
+			continue
+		}
+		if strings.HasPrefix(rest, varName) && (len(rest) == len(varName) || !isShellIdentChar(rest[len(varName)])) {
+			b.WriteString(cacheDir)
+			i += 1 + len(varName)
+			continue
+		}
+		b.WriteByte('$')
+		i++
+	}
+	return b.String()
 }
 
 type bwrapRunner struct {
@@ -190,22 +221,24 @@ func (r *bwrapRunner) ExecIsolated(ctx context.Context, req ExecRequest) (ExecRe
 		snapFD = fd
 	}
 	snapFile := os.NewFile(uintptr(snapFD), "rail-snapshot")
-	closeSnap := func() { _ = snapFile.Close() }
+	var closeSnapOnce sync.Once
+	closeSnap := func() { closeSnapOnce.Do(func() { _ = snapFile.Close() }) }
+	defer closeSnap()
 
 	// bwrap isolates networking via --unshare-net (keeping loopback functional for local tests),
 	// so do not block AF_INET/AF_INET6 inside the seccomp filter here.
 	seccompFilter, err := BuildSeccompFilter(false)
 	if err != nil {
-		closeSnap()
 		return ExecResult{}, err
 	}
 	seccompFile, err := ExportSeccompMemFD(seccompFilter)
 	seccompFilter.Release()
 	if err != nil {
-		closeSnap()
 		return ExecResult{}, err
 	}
-	closeSeccomp := func() { _ = seccompFile.Close() }
+	var closeSeccompOnce sync.Once
+	closeSeccomp := func() { closeSeccompOnce.Do(func() { _ = seccompFile.Close() }) }
+	defer closeSeccomp()
 
 	limits := req.Limits.withDefaults()
 	homeDir, _ := os.UserHomeDir()
@@ -239,27 +272,7 @@ func (r *bwrapRunner) ExecIsolated(ctx context.Context, req ExecRequest) (ExecRe
 		closeSnap()
 		closeSeccomp()
 	})
-	if runErr != nil {
-		return ExecResult{
-			ExitCode: outcome.exitCode,
-			Stdout:   outcome.stdout,
-			Stderr:   outcome.stderr,
-			TimedOut: outcome.timedOut,
-			Backend:  BackendBwrap,
-			Duration: outcome.duration,
-		}, runErr
-	}
-
-	return ExecResult{
-		ExitCode:  outcome.exitCode,
-		Stdout:    outcome.stdout,
-		Stderr:    outcome.stderr,
-		TimedOut:  outcome.timedOut,
-		OOMKilled: outcome.oomKilled,
-		Signal:    outcome.signal,
-		Backend:   BackendBwrap,
-		Duration:  outcome.duration,
-	}, nil
+	return outcomeToExecResult(outcome, BackendBwrap), runErr
 }
 
 func buildBwrapArgs(homeDir, cacheDir string, snapshotFD, seccompFD int, env map[string]string, argv []string) []string {
@@ -302,12 +315,7 @@ func buildBwrapArgs(homeDir, cacheDir string, snapshotFD, seccompFD int, env map
 		"--setenv", "RAIL_CACHE", cacheDir,
 	)
 
-	keys := make([]string, 0, len(env))
-	for k := range env {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
+	for _, k := range sortedKeys(env) {
 		args = append(args, "--setenv", k, env[k])
 	}
 
@@ -441,18 +449,25 @@ func credentialMaskArgs(homeDir string) []string {
 		if !strings.HasPrefix(resolved, homePrefix) {
 			continue
 		}
-		if seen[resolved] {
+		// Map symlink-resolved targets back onto absHome so masks land inside
+		// the `--ro-bind homeDir homeDir` mount even when homeDir itself is a symlink.
+		rel, err := filepath.Rel(resolvedHome, resolved)
+		if err != nil {
+			continue
+		}
+		mountTarget := filepath.Join(absHome, rel)
+		if seen[mountTarget] {
 			continue
 		}
 		fi, err := os.Stat(resolved)
 		if err != nil {
 			continue
 		}
-		seen[resolved] = true
+		seen[mountTarget] = true
 		if fi.IsDir() {
-			args = append(args, "--tmpfs", resolved)
+			args = append(args, "--tmpfs", mountTarget)
 		} else if fi.Mode().IsRegular() {
-			args = append(args, "--ro-bind", "/dev/null", resolved)
+			args = append(args, "--ro-bind", "/dev/null", mountTarget)
 		}
 	}
 	return args

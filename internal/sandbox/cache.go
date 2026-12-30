@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -35,24 +36,34 @@ func AcquireCacheDir(baseCacheDir, repoRoot string, maxBytes int64) (cacheDir st
 		return "", nil, fmt.Errorf("%w: empty cache base or repo root", ErrInvalidRequest)
 	}
 	dir := RepoCacheDir(baseCacheDir, repoRoot)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", nil, fmt.Errorf("create repo cache dir %q: %w", dir, err)
-	}
-
 	lockPath := filepath.Join(dir, cacheLockFileName)
-	fd, err := unix.Open(lockPath, unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o600)
-	if err != nil {
-		return "", nil, fmt.Errorf("open cache lock %q: %w", lockPath, err)
-	}
-	for {
-		if err := unix.Flock(fd, unix.LOCK_SH); err != nil {
-			if errors.Is(err, unix.EINTR) {
-				continue
-			}
+	var fd int
+	for attempt := range 3 {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return "", nil, fmt.Errorf("create repo cache dir %q: %w", dir, err)
+		}
+		var err error
+		fd, err = unix.Open(lockPath, unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o600)
+		if err != nil {
+			return "", nil, fmt.Errorf("open cache lock %q: %w", lockPath, err)
+		}
+		if err := flockRetryEINTR(fd, unix.LOCK_SH); err != nil {
 			_ = unix.Close(fd)
 			return "", nil, fmt.Errorf("acquire shared cache lock %q: %w", lockPath, err)
 		}
-		break
+		// Verify the locked inode is still linked at lockPath (guards against a
+		// racing EvictCacheLRU removing dir right before we acquired LOCK_SH).
+		var fdStat, pathStat unix.Stat_t
+		fErr := unix.Fstat(fd, &fdStat)
+		pErr := unix.Lstat(lockPath, &pathStat)
+		if fErr == nil && pErr == nil && fdStat.Dev == pathStat.Dev && fdStat.Ino == pathStat.Ino {
+			break
+		}
+		_ = unix.Flock(fd, unix.LOCK_UN)
+		_ = unix.Close(fd)
+		if attempt == 2 {
+			return "", nil, fmt.Errorf("acquire stable cache lock %q after retries", lockPath)
+		}
 	}
 
 	var once sync.Once
@@ -148,11 +159,12 @@ func EvictCacheLRU(baseCacheDir string, maxBytes int64) (int64, error) {
 		if total <= maxBytes {
 			break
 		}
-		if isCacheDirLocked(item.path) {
-			continue
+		evicted, err := evictCacheDirIfUnlocked(item.path)
+		if err != nil {
+			return freed, err
 		}
-		if err := os.RemoveAll(item.path); err != nil {
-			return freed, fmt.Errorf("evict cache dir %q: %w", item.path, err)
+		if !evicted {
+			continue
 		}
 		total -= item.size
 		freed += item.size
@@ -186,18 +198,43 @@ func dirUsageAndLastAccess(dir string) (size int64, lastUsed time.Time) {
 	return size, lastUsed
 }
 
-func isCacheDirLocked(dir string) bool {
+func flockRetryEINTR(fd, how int) error {
+	for {
+		err := unix.Flock(fd, how)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
+// evictCacheDirIfUnlocked holds LOCK_EX|LOCK_NB on <dir>/.rail-cache.lock across
+// os.RemoveAll(dir) so no concurrent AcquireCacheDir can start writing mid-eviction.
+func evictCacheDirIfUnlocked(dir string) (bool, error) {
 	lockPath := filepath.Join(dir, cacheLockFileName)
 	fd, err := unix.Open(lockPath, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
-		return false
+		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) {
+			if rmErr := os.RemoveAll(dir); rmErr != nil {
+				return false, fmt.Errorf("evict cache dir %q: %w", dir, rmErr)
+			}
+			return true, nil
+		}
+		return false, nil
 	}
 	defer func() { _ = unix.Close(fd) }()
-	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN)
+
+	if err := flockRetryEINTR(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+			return false, nil
+		}
+		return false, nil
 	}
-	_ = unix.Flock(fd, unix.LOCK_UN)
-	return false
+	defer func() { _ = unix.Flock(fd, unix.LOCK_UN) }()
+
+	if rmErr := os.RemoveAll(dir); rmErr != nil {
+		return false, fmt.Errorf("evict cache dir %q: %w", dir, rmErr)
+	}
+	return true, nil
 }
 
 // CheckCacheHeadroom verifies cacheDir is writable and reports available filesystem space.
@@ -248,7 +285,15 @@ func CheckCacheHeadroom(cacheDir string, maxBytes int64) ProbeCheck {
 			Detail:  err.Error(),
 		}
 	}
-	avail := int64(st.Bavail) * st.Bsize
+	var avail int64
+	if st.Bsize > 0 {
+		bsize := uint64(st.Bsize)
+		if st.Bavail > math.MaxInt64/bsize {
+			avail = math.MaxInt64
+		} else {
+			avail = int64(st.Bavail * bsize)
+		}
+	}
 	threshold := maxBytes
 	if threshold <= 0 {
 		threshold = minWarnAvailableBytes

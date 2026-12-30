@@ -44,6 +44,7 @@ var forbiddenEnvPrefixes = []string{
 	"RAIL_",
 	"_RAIL_",
 	"BWRAP_",
+	"XDG_",
 }
 
 var shellBinaries = map[string]struct{}{
@@ -53,6 +54,11 @@ var shellBinaries = map[string]struct{}{
 	"zsh":  {},
 	"fish": {},
 	"ksh":  {},
+	"ash":  {},
+	"mksh": {},
+	"csh":  {},
+	"tcsh": {},
+	"yash": {},
 }
 
 // Issue is a single validation diagnostic collected during ParseAndValidate.
@@ -553,28 +559,73 @@ func validateArgv(argv []string, fieldPath string, ve *ValidationError) {
 		return
 	}
 	for i, arg := range argv {
+		ap := fmt.Sprintf("%s[%d]", fieldPath, i)
 		if strings.ContainsRune(arg, 0) {
-			ve.add(fmt.Sprintf("%s[%d]", fieldPath, i), "invalid_arg", "must not contain NUL byte")
+			ve.add(ap, "invalid_arg", "must not contain NUL byte")
 		}
 		if i == 0 && strings.TrimSpace(arg) == "" {
-			ve.add(fmt.Sprintf("%s[0]", fieldPath), "blank", "executable must not be empty")
+			ve.add(ap, "blank", "executable must not be empty")
+		} else if i > 0 && arg == "" {
+			ve.add(ap, "blank", "argument must not be empty")
 		}
 	}
-	base, rest := resolveInvokedBinary(argv)
-	if _, isShell := shellBinaries[base]; isShell {
-		for _, arg := range rest[1:] {
+	base, rest, envSplit := resolveInvokedBinary(argv)
+	if envSplit {
+		ve.add(fieldPath, "shell_string_forbidden", "env -S/--split-string command strings are forbidden; pass executable argv directly")
+		return
+	}
+	if _, isShell := shellBinaries[base]; isShell && shellHasCommandString(rest) {
+		ve.add(fieldPath, "shell_string_forbidden", "shell -c string commands are forbidden; pass executable argv directly")
+	}
+}
+
+// shellHasCommandString reports whether shell argv (rest[0] is the shell
+// binary) requests command-string execution via -c/--command. Only shell
+// options before the first script/operand are inspected, and "--" ends option
+// parsing.
+func shellHasCommandString(rest []string) bool {
+	if len(rest) < 2 {
+		return false
+	}
+	args := rest[1:]
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			return false
+		}
+		if arg == "-" || !strings.HasPrefix(arg, "-") {
+			return false
+		}
+		if strings.HasPrefix(arg, "--") {
 			if isShellCommandFlag(arg) {
-				ve.add(fieldPath, "shell_string_forbidden", "shell -c string commands are forbidden; pass executable argv directly")
-				break
+				return true
+			}
+			name, _, hasValue := strings.Cut(arg[2:], "=")
+			if !hasValue && (name == "rcfile" || name == "init-file") {
+				i++ // option consumes the next argv element
+			}
+			continue
+		}
+		cluster := arg[1:]
+		for j := 0; j < len(cluster); j++ {
+			switch cluster[j] {
+			case 'c':
+				return true
+			case 'o', 'O':
+				if j == len(cluster)-1 {
+					i++ // option name is supplied as the next argv element
+				}
+				j = len(cluster)
 			}
 		}
 	}
+	return false
 }
 
 // isShellCommandFlag reports whether arg asks a shell to execute a command
 // string, including combined short flags such as -xc, -lce, or --command.
 func isShellCommandFlag(arg string) bool {
-	if arg == "--command" {
+	if arg == "--command" || strings.HasPrefix(arg, "--command=") {
 		return true
 	}
 	if len(arg) < 2 || arg[0] != '-' || arg[1] == '-' {
@@ -585,8 +636,9 @@ func isShellCommandFlag(arg string) bool {
 
 // resolveInvokedBinary unwraps env (with its options and KEY=VALUE
 // assignments) and busybox wrappers to find the actual invoked binary and the
-// argv slice starting at that binary.
-func resolveInvokedBinary(argv []string) (string, []string) {
+// argv slice starting at that binary. The third return value reports whether
+// env -S/--split-string was encountered.
+func resolveInvokedBinary(argv []string) (string, []string, bool) {
 	i := 0
 	for i < len(argv) {
 		switch path.Base(argv[i]) {
@@ -598,15 +650,22 @@ func resolveInvokedBinary(argv []string) (string, []string) {
 					i++
 					break
 				}
-				if strings.HasPrefix(arg, "-") && arg != "-" {
-					if takesEnvOptionArg(arg) && i+1 < len(argv) {
+				if strings.HasPrefix(arg, "-") {
+					takesArg, splitString := envOption(arg)
+					if splitString {
+						return "", nil, true
+					}
+					if takesArg && i+1 < len(argv) {
 						i += 2
 					} else {
 						i++
 					}
 					continue
 				}
-				if isEnvAssignment(arg) {
+				// env(1) treats any operand containing '=' as a variable
+				// assignment, regardless of whether the name is a valid shell
+				// identifier.
+				if strings.Contains(arg, "=") {
 					i++
 					continue
 				}
@@ -618,35 +677,54 @@ func resolveInvokedBinary(argv []string) (string, []string) {
 				i++
 			}
 		default:
-			return path.Base(argv[i]), argv[i:]
+			return path.Base(argv[i]), argv[i:], false
 		}
 	next:
 	}
-	return "", nil
+	return "", nil, false
 }
 
-func takesEnvOptionArg(arg string) bool {
-	if strings.ContainsRune(arg, '=') {
-		return false
+// envOption classifies an env(1) wrapper option. It returns whether the option
+// consumes the next argv element and whether it is -S/--split-string.
+func envOption(arg string) (takesArg, splitString bool) {
+	if strings.HasPrefix(arg, "--") {
+		name, _, hasValue := strings.Cut(arg[2:], "=")
+		if name != "" && longOptionMatches(name, "split-string") {
+			return false, true
+		}
+		if name != "" && (longOptionMatches(name, "argv0") ||
+			longOptionMatches(name, "env0-from") ||
+			longOptionMatches(name, "unset") ||
+			longOptionMatches(name, "chdir")) {
+			return !hasValue, false
+		}
+		return false, false
 	}
-	switch arg {
-	case "-u", "--unset", "-C", "--chdir", "-S", "--split-string":
-		return true
+	for i := 1; i < len(arg); i++ {
+		switch arg[i] {
+		case 'S':
+			return false, true
+		case 'a', 'u', 'C':
+			if i == len(arg)-1 {
+				return true, false
+			}
+			return false, false
+		}
 	}
-	return false
+	return false, false
 }
 
-func isEnvAssignment(arg string) bool {
-	k, _, ok := strings.Cut(arg, "=")
-	return ok && envKeyRe.MatchString(k)
+func longOptionMatches(abbrev, full string) bool {
+	return strings.HasPrefix(full, abbrev)
 }
 
 func isForbiddenEnvKey(k string) bool {
-	if _, bad := forbiddenEnvKeys[k]; bad {
+	upper := strings.ToUpper(k)
+	if _, bad := forbiddenEnvKeys[upper]; bad {
 		return true
 	}
 	for _, prefix := range forbiddenEnvPrefixes {
-		if strings.HasPrefix(k, prefix) {
+		if strings.HasPrefix(upper, prefix) {
 			return true
 		}
 	}
@@ -692,7 +770,6 @@ func ValidateResumePlan(existing, updated *Plan, activeStepIndex int) *Validatio
 	}
 	if activeStepIndex < len(existing.Steps) && len(updated.Steps) <= activeStepIndex {
 		ve.add("$.steps", "missing_active_step", fmt.Sprintf("updated plan has %d steps; cannot drop active step at index %d", len(updated.Steps), activeStepIndex))
-		return ve
 	}
 	for i := range activeStepIndex {
 		sp := fmt.Sprintf("$.steps[%d]", i)

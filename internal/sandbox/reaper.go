@@ -133,14 +133,27 @@ func (r *reaper) Close() error {
 }
 
 func (r *reaper) run(ctx context.Context, cmd *exec.Cmd, timeout time.Duration, maxOutputBytes int, onStarted func()) (execOutcome, error) {
+	cleanupStarted := func() {
+		if onStarted != nil {
+			fn := onStarted
+			onStarted = nil
+			fn()
+		}
+	}
+	defer cleanupStarted()
+
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		return execOutcome{}, fmt.Errorf("%w: sandbox reaper is closed", ErrSandboxUnavailable)
+		return execOutcome{exitCode: -1}, fmt.Errorf("%w: sandbox reaper is closed", ErrSandboxUnavailable)
 	}
 	r.wg.Add(1)
 	r.mu.Unlock()
 	defer r.wg.Done()
+
+	if err := ctx.Err(); err != nil {
+		return execOutcome{exitCode: -1, err: err}, err
+	}
 
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
@@ -150,12 +163,12 @@ func (r *reaper) run(ctx context.Context, cmd *exec.Cmd, timeout time.Duration, 
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
-		return execOutcome{}, fmt.Errorf("create stdout pipe: %w", err)
+		return execOutcome{exitCode: -1}, fmt.Errorf("create stdout pipe: %w", err)
 	}
 	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
 		_ = stdoutPipe.Close()
-		return execOutcome{}, fmt.Errorf("create stderr pipe: %w", err)
+		return execOutcome{exitCode: -1}, fmt.Errorf("create stderr pipe: %w", err)
 	}
 
 	outBuf := newLimitedBuffer(maxOutputBytes)
@@ -172,16 +185,12 @@ func (r *reaper) run(ctx context.Context, cmd *exec.Cmd, timeout time.Duration, 
 	startTime := time.Now()
 	respCh := make(chan error, 1)
 	r.startCh <- startRequest{cmd: cmd, resp: respCh}
-	if startErr := <-respCh; startErr != nil {
+	startErr := <-respCh
+	cleanupStarted()
+	if startErr != nil {
 		_ = stdoutPipe.Close()
 		_ = stderrPipe.Close()
-		if onStarted != nil {
-			onStarted()
-		}
-		return execOutcome{}, fmt.Errorf("start process: %w", startErr)
-	}
-	if onStarted != nil {
-		onStarted()
+		return execOutcome{exitCode: -1}, fmt.Errorf("start process: %w", startErr)
 	}
 
 	pgid := cmd.Process.Pid

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
@@ -354,8 +355,16 @@ func (r *Root) ReadLines(rel string, startLine, endLine, maxLines int, maxBytes 
 					truncated = true
 				} else if selectedBytes+int64(len(line)) > maxBytes {
 					if selectedBytes == 0 {
-						// Return a bounded prefix of the single oversized line.
+						// Return a UTF-8-safe bounded prefix of the single oversized line.
 						take := min(int64(len(line)), maxBytes)
+						if take < int64(len(line)) {
+							for take > 0 && !utf8.RuneStart(line[take]) {
+								take--
+							}
+							if take == 0 && len(line) > 0 {
+								take = min(int64(len(line)), maxBytes)
+							}
+						}
 						builder.Write(line[:take])
 						selectedBytes += take
 						actualEnd = totalLines
@@ -388,8 +397,6 @@ func (r *Root) ReadLines(rel string, startLine, endLine, maxLines int, maxBytes 
 
 	if totalLines == 0 || startLine > totalLines {
 		actualEnd = 0
-	} else if endLine > 0 && endLine < totalLines && !truncated {
-		actualEnd = endLine
 	}
 
 	return ReadLinesResult{
@@ -415,22 +422,28 @@ func (r *Root) MkdirAll(rel string, perm os.FileMode) error {
 	}
 	defer r.releaseFD()
 
+	curFD, err := walkCreateDirs(dirfd, strings.Split(rel, "/"), perm)
+	if err != nil {
+		return fmt.Errorf("mkdir %q: %w", rel, err)
+	}
+	return unix.Close(curFD)
+}
+
+func walkCreateDirs(dirfd int, parts []string, perm os.FileMode) (int, error) {
 	curFD, err := unix.FcntlInt(uintptr(dirfd), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
-		return fmt.Errorf("dup root fd: %w", err)
+		return -1, fmt.Errorf("dup root fd: %w", err)
 	}
-	defer func() { _ = unix.Close(curFD) }()
-
-	parts := strings.Split(rel, "/")
 	for _, seg := range parts {
 		nextFD, err := openOrCreateDir(curFD, seg, perm)
 		if err != nil {
-			return fmt.Errorf("mkdir %q (segment %q): %w", rel, seg, err)
+			_ = unix.Close(curFD)
+			return -1, fmt.Errorf("segment %q: %w", seg, err)
 		}
 		_ = unix.Close(curFD)
 		curFD = nextFD
 	}
-	return nil
+	return curFD, nil
 }
 
 func openOrCreateDir(parentFD int, name string, perm os.FileMode) (int, error) {
@@ -459,23 +472,16 @@ func openOrCreateDir(parentFD int, name string, perm os.FileMode) (int, error) {
 func (r *Root) ensureParentFD(dirfd int, rel string, dirPerm os.FileMode) (parentFD int, baseName string, err error) {
 	dirPart := path.Dir(rel)
 	baseName = path.Base(rel)
-
-	curFD, err := unix.FcntlInt(uintptr(dirfd), unix.F_DUPFD_CLOEXEC, 0)
-	if err != nil {
-		return -1, "", fmt.Errorf("dup root fd: %w", err)
-	}
 	if dirPart == "." {
+		curFD, err := unix.FcntlInt(uintptr(dirfd), unix.F_DUPFD_CLOEXEC, 0)
+		if err != nil {
+			return -1, "", fmt.Errorf("dup root fd: %w", err)
+		}
 		return curFD, baseName, nil
 	}
-
-	for _, seg := range strings.Split(dirPart, "/") {
-		nextFD, err := openOrCreateDir(curFD, seg, dirPerm)
-		if err != nil {
-			_ = unix.Close(curFD)
-			return -1, "", err
-		}
-		_ = unix.Close(curFD)
-		curFD = nextFD
+	curFD, err := walkCreateDirs(dirfd, strings.Split(dirPart, "/"), dirPerm)
+	if err != nil {
+		return -1, "", err
 	}
 	return curFD, baseName, nil
 }
@@ -524,18 +530,9 @@ func (r *Root) WriteFileAtomic(rel string, data []byte, perm os.FileMode) error 
 		return fmt.Errorf("validate target %q: %w", rel, err)
 	}
 
-	tmpName, err := randomTempName()
+	tmpName, tmpFD, err := openTempFile(parentFD, perm)
 	if err != nil {
-		return err
-	}
-	how := &unix.OpenHow{
-		Flags:   unix.O_CREAT | unix.O_EXCL | unix.O_WRONLY | unix.O_CLOEXEC,
-		Mode:    uint64(perm.Perm()),
-		Resolve: resolveStrict,
-	}
-	tmpFD, err := unix.Openat2(parentFD, tmpName, how)
-	if err != nil {
-		return fmt.Errorf("create temp file for %q: %w", rel, mapErrno(err))
+		return fmt.Errorf("create temp file for %q: %w", rel, err)
 	}
 
 	renamed := false
@@ -551,23 +548,48 @@ func (r *Root) WriteFileAtomic(rel string, data []byte, perm os.FileMode) error 
 	if err := writeAllFD(tmpFD, data); err != nil {
 		return fmt.Errorf("write temp file for %q: %w", rel, err)
 	}
+	closeErr := finalizeTempFile(parentFD, tmpFD, tmpName, baseName, rel, perm)
+	tmpFD = -1
+	if closeErr != nil {
+		return closeErr
+	}
+	renamed = true
+	return nil
+}
+
+func openTempFile(parentFD int, perm os.FileMode) (string, int, error) {
+	tmpName, err := randomTempName()
+	if err != nil {
+		return "", -1, err
+	}
+	how := &unix.OpenHow{
+		Flags:   unix.O_CREAT | unix.O_EXCL | unix.O_WRONLY | unix.O_CLOEXEC,
+		Mode:    uint64(perm.Perm()),
+		Resolve: resolveStrict,
+	}
+	tmpFD, err := unix.Openat2(parentFD, tmpName, how)
+	if err != nil {
+		return "", -1, mapErrno(err)
+	}
+	return tmpName, tmpFD, nil
+}
+
+// finalizeTempFile always closes tmpFD before returning.
+func finalizeTempFile(parentFD, tmpFD int, tmpName, baseName, rel string, perm os.FileMode) error {
 	if err := unix.Fchmod(tmpFD, uint32(perm.Perm())); err != nil {
+		_ = unix.Close(tmpFD)
 		return fmt.Errorf("fchmod temp file for %q: %w", rel, mapErrno(err))
 	}
 	if err := unix.Fsync(tmpFD); err != nil {
+		_ = unix.Close(tmpFD)
 		return fmt.Errorf("fsync temp file for %q: %w", rel, mapErrno(err))
 	}
 	if err := unix.Close(tmpFD); err != nil {
-		tmpFD = -1
 		return fmt.Errorf("close temp file for %q: %w", rel, mapErrno(err))
 	}
-	tmpFD = -1
-
 	if err := unix.Renameat(parentFD, tmpName, parentFD, baseName); err != nil {
 		return fmt.Errorf("rename temp file to %q: %w", rel, mapErrno(err))
 	}
-	renamed = true
-
 	if err := fsyncDirFD(parentFD); err != nil {
 		return fmt.Errorf("fsync parent directory for %q: %w", rel, err)
 	}
@@ -674,18 +696,9 @@ func (r *Root) CopyInto(dstRoot *Root, rel string) error {
 		return fmt.Errorf("validate dst target %q: %w", rel, err)
 	}
 
-	tmpName, err := randomTempName()
+	tmpName, tmpFD, err := openTempFile(parentFD, perm)
 	if err != nil {
-		return err
-	}
-	how := &unix.OpenHow{
-		Flags:   unix.O_CREAT | unix.O_EXCL | unix.O_WRONLY | unix.O_CLOEXEC,
-		Mode:    uint64(perm.Perm()),
-		Resolve: resolveStrict,
-	}
-	tmpFD, err := unix.Openat2(parentFD, tmpName, how)
-	if err != nil {
-		return fmt.Errorf("create dst temp file for %q: %w", rel, mapErrno(err))
+		return fmt.Errorf("create dst temp file for %q: %w", rel, err)
 	}
 	tmpFile := os.NewFile(uintptr(tmpFD), tmpName)
 	renamed := false

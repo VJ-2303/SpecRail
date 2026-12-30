@@ -303,7 +303,7 @@ func probeBwrapLive(ctx context.Context, versionOK bool) (check ProbeCheck, ok b
 			Message: "bwrap user+net namespaces, --disable-userns, --ro-bind-fd, and --add-seccomp-fd verified",
 		}, true, false
 	}
-	exitCode := 1
+	exitCode := -1
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
 		exitCode = ee.ExitCode()

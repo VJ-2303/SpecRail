@@ -134,7 +134,12 @@ func matchAnyGlob(globs []string, cleanPath string) bool {
 }
 
 func isGitPath(cleanPath string) bool {
-	return cleanPath == ".git" || strings.HasPrefix(cleanPath, ".git/")
+	for seg := range strings.SplitSeq(cleanPath, "/") {
+		if seg == ".git" {
+			return true
+		}
+	}
+	return false
 }
 
 // ValidateConcretePath rejects empty, absolute, traversal, leading -/@,
@@ -196,67 +201,80 @@ func ValidateGlobPattern(pattern string, isWritable bool) error {
 		return fmt.Errorf("%w: invalid glob syntax", ErrInvalidGlob)
 	}
 
-	clean := path.Clean(pattern)
+	alternatives, ok := expandBraceAlternatives(pattern, maxGlobBraceAlternatives)
+	if !ok {
+		return fmt.Errorf("%w: glob brace expansion exceeds %d alternatives or is malformed", ErrInvalidGlob, maxGlobBraceAlternatives)
+	}
+	for _, alt := range alternatives {
+		if strings.HasPrefix(alt, "/") {
+			return fmt.Errorf("%w: glob must be relative", ErrInvalidGlob)
+		}
+		if strings.HasPrefix(alt, "-") || strings.HasPrefix(alt, "@") {
+			return fmt.Errorf("%w: glob must not start with '-' or '@'", ErrInvalidGlob)
+		}
+		if hasDotDotSegment(alt) {
+			return fmt.Errorf("%w: glob must not contain '..' segment", ErrInvalidGlob)
+		}
+		if !doublestar.ValidatePattern(alt) {
+			return fmt.Errorf("%w: invalid glob syntax", ErrInvalidGlob)
+		}
+	}
+
 	if isWritable {
-		if isOverlyBroadWritableGlob(clean) {
+		if isOverlyBroadWritableGlob(pattern) {
 			return fmt.Errorf("%w: overly broad writable glob %q is forbidden", ErrInvalidGlob, pattern)
 		}
-		if isGitPath(clean) || strings.HasPrefix(clean, ".git*") {
-			return fmt.Errorf("%w: writable glob must not target .git", ErrProtectedPath)
+		for _, alt := range alternatives {
+			if isGitGlobPath(path.Clean(alt)) {
+				return fmt.Errorf("%w: writable glob must not target .git", ErrProtectedPath)
+			}
 		}
 	}
 	return nil
 }
 
-// isOverlyBroadWritableGlob reports whether a cleaned writable glob matches
-// every path at the repository root (including brace-expanded alternatives).
-func isOverlyBroadWritableGlob(clean string) bool {
-	if clean == "." || clean == "**/.*" {
-		return true
+const maxGlobBraceAlternatives = 256
+
+// expandBraceAlternatives expands doublestar brace groups (including nested
+// groups and groups with prefix/suffix text) while bounding the total number
+// of alternatives. It returns false on malformed input or when the limit would
+// be exceeded.
+func expandBraceAlternatives(s string, limit int) ([]string, bool) {
+	if limit <= 0 {
+		return nil, false
 	}
-	segs := strings.Split(clean, "/")
-	allWild := true
-	for _, seg := range segs {
-		if seg != "*" && seg != "**" {
-			allWild = false
+	open := -1
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '[':
+			i = skipGlobClass(s, i)
+		case '{':
+			open = i
+		}
+		if open >= 0 {
 			break
 		}
 	}
-	if allWild {
-		return true
+	if open < 0 {
+		return []string{s}, true
 	}
-	if alts, ok := splitTopLevelBraceAlternatives(clean); ok {
-		for _, alt := range alts {
-			if isOverlyBroadWritableGlob(path.Clean(alt)) {
-				return true
-			}
-		}
-	}
-	return false
-}
 
-// splitTopLevelBraceAlternatives splits "{a,b,...}" into its top-level
-// alternatives. It returns false unless the entire pattern is one brace group
-// with at least two alternatives.
-func splitTopLevelBraceAlternatives(s string) ([]string, bool) {
-	if !strings.HasPrefix(s, "{") {
-		return nil, false
-	}
 	depth := 0
-	start := 1
+	start := open + 1
 	var alts []string
-	for i := 0; i < len(s); i++ {
+	var closeIdx int
+	for i := open; i < len(s); i++ {
 		switch s[i] {
+		case '[':
+			i = skipGlobClass(s, i)
 		case '{':
 			depth++
 		case '}':
 			depth--
 			if depth == 0 {
-				if i != len(s)-1 {
-					return nil, false
-				}
 				alts = append(alts, s[start:i])
-				return alts, len(alts) > 1
+				closeIdx = i
+				goto matched
 			}
 		case ',':
 			if depth == 1 {
@@ -266,6 +284,115 @@ func splitTopLevelBraceAlternatives(s string) ([]string, bool) {
 		}
 	}
 	return nil, false
+
+matched:
+	prefix := s[:open]
+	suffixExp, ok := expandBraceAlternatives(s[closeIdx+1:], limit)
+	if !ok {
+		return nil, false
+	}
+	var out []string
+	for _, alt := range alts {
+		altExp, ok := expandBraceAlternatives(alt, limit)
+		if !ok {
+			return nil, false
+		}
+		for _, ae := range altExp {
+			for _, se := range suffixExp {
+				if len(out) >= limit {
+					return nil, false
+				}
+				out = append(out, prefix+ae+se)
+			}
+		}
+	}
+	return out, true
+}
+
+// skipGlobClass returns the index of the closing ']' for the character class
+// starting at start, or len(s)-1 if there is no closing bracket.
+func skipGlobClass(s string, start int) int {
+	j := start + 1
+	if j < len(s) && (s[j] == '^' || s[j] == '!') {
+		j++
+	}
+	if j < len(s) && s[j] == ']' {
+		j++
+	}
+	for j < len(s) {
+		if s[j] == ']' {
+			return j
+		}
+		j++
+	}
+	return len(s) - 1
+}
+
+// isOverlyBroadWritableGlob reports whether any brace-expanded alternative of
+// pattern is a root-wide wildcard or a broad dotfile pattern.
+func isOverlyBroadWritableGlob(pattern string) bool {
+	alts, ok := expandBraceAlternatives(pattern, maxGlobBraceAlternatives)
+	if !ok {
+		return true
+	}
+	for _, alt := range alts {
+		clean := path.Clean(alt)
+		if isOverlyBroadCleanGlob(clean) || isBroadDotfileGlob(clean) {
+			return true
+		}
+	}
+	return false
+}
+
+func isOverlyBroadCleanGlob(clean string) bool {
+	if clean == "" || clean == "." || clean == "/" {
+		return true
+	}
+	for _, seg := range strings.Split(clean, "/") {
+		if !isWildcardOnlySegment(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+func isWildcardOnlySegment(seg string) bool {
+	if seg == "" {
+		return false
+	}
+	for i := 0; i < len(seg); i++ {
+		if seg[i] != '*' {
+			return false
+		}
+	}
+	return true
+}
+
+// isBroadDotfileGlob rejects writable patterns that broadly blanket hidden
+// files/directories such as "*", ".*", or "**/.*/**".
+func isBroadDotfileGlob(clean string) bool {
+	for _, seg := range strings.Split(clean, "/") {
+		if len(seg) >= 2 && seg[0] == '.' && strings.ContainsAny(seg[1:2], "*?[") {
+			return true
+		}
+	}
+	return false
+}
+
+// isGitGlobPath reports whether a writable glob explicitly targets a .git
+// directory segment (for example ".git/**", "**/.git/**", or ".git*").
+func isGitGlobPath(clean string) bool {
+	for _, seg := range strings.Split(clean, "/") {
+		if seg == ".git" {
+			return true
+		}
+		if strings.ContainsAny(seg, "*?[") && !isWildcardOnlySegment(seg) {
+			if ok, err := doublestar.Match(seg, ".git"); err == nil && ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func hasDotDotSegment(p string) bool {
@@ -418,8 +545,27 @@ func ComputeCandidateHash(assignmentHash string, verifyCmd []string, fileDigests
 		vc = []string{}
 	}
 	files := make([]canonicalEnvEntry, 0, len(fileDigests))
-	for _, k := range slices.Sorted(maps.Keys(fileDigests)) {
-		files = append(files, canonicalEnvEntry{Key: path.Clean(k), Value: fileDigests[k]})
+	for k, v := range fileDigests {
+		files = append(files, canonicalEnvEntry{Key: path.Clean(k), Value: v})
+	}
+	slices.SortFunc(files, func(a, b canonicalEnvEntry) int {
+		if c := strings.Compare(a.Key, b.Key); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Value, b.Value)
+	})
+	// Deduplicate identical entries that arose from raw keys such as "a.go"
+	// and "./a.go" normalizing to the same cleaned path.
+	if len(files) > 1 {
+		deduped := files[:1]
+		for _, f := range files[1:] {
+			last := deduped[len(deduped)-1]
+			if f.Key == last.Key && f.Value == last.Value {
+				continue
+			}
+			deduped = append(deduped, f)
+		}
+		files = deduped
 	}
 	return canonicalSHA256(canonicalCandidate{
 		AssignmentHash: assignmentHash,

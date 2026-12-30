@@ -3,7 +3,8 @@ package workspace
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"path"
 	"slices"
@@ -108,10 +109,9 @@ type canonicalCandidate struct {
 	Files          []candidateDigestEntry `json:"files"`
 }
 
-// ComputeCandidateHash returns a deterministic SHA-256 hex digest over assignmentHash,
-// verifyCmd, and the cleaned, sorted (relPath, digest) pairs in hashes.
-// Note: plan.ComputeCandidateHash is the canonical RFC 8785 implementation used for
-// verification caching; this helper is retained for compatibility.
+// ComputeCandidateHash returns the deterministic SHA-256 hex digest over
+// assignmentHash, verifyCmd, and cleaned sorted (relPath, digest) pairs using
+// RFC 8785 canonical JSON matching plan.ComputeCandidateHash.
 func ComputeCandidateHash(assignmentHash string, verifyCmd []string, hashes map[string]string) string {
 	cleaned := make(map[string]string, len(hashes))
 	for p, d := range hashes {
@@ -134,7 +134,7 @@ func ComputeCandidateHash(assignmentHash string, verifyCmd []string, hashes map[
 	cmdCopy := make([]string, len(verifyCmd))
 	copy(cmdCopy, verifyCmd)
 
-	payload, err := json.Marshal(canonicalCandidate{
+	payload, err := jsonv2.Marshal(canonicalCandidate{
 		AssignmentHash: assignmentHash,
 		VerifyCmd:      cmdCopy,
 		Files:          files,
@@ -143,6 +143,10 @@ func ComputeCandidateHash(assignmentHash string, verifyCmd []string, hashes map[
 		// Marshaling only strings and structs of strings cannot fail.
 		panic(fmt.Sprintf("marshal canonical candidate: %v", err))
 	}
-	sum := sha256.Sum256(payload)
+	jv := jsontext.Value(payload)
+	if err := jv.Canonicalize(); err != nil {
+		panic(fmt.Sprintf("canonicalize candidate JSON: %v", err))
+	}
+	sum := sha256.Sum256(jv)
 	return hex.EncodeToString(sum[:])
 }

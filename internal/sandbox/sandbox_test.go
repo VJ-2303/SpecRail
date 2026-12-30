@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -42,21 +43,42 @@ func TestParseBwrapVersionAndAppArmor(t *testing.T) {
 
 func TestValidateEnv(t *testing.T) {
 	got, err := validateSandboxEnv(map[string]string{
-		"GOCACHE":         "$RAIL_CACHE/go",
-		"CARGO_HOME":      "${RAIL_CACHE}/cargo",
-		"UNTOUCHED_1":     "$RAIL_CACHE_FOO",
-		"UNTOUCHED_2":     "${RAIL_CACHE_FOO}/bar",
-		"GOPROXY":         "off",
-		"RAIL_PROBE_ADDR": "127.0.0.1:12345",
+		"GOCACHE":       "$RAIL_CACHE/go",
+		"CARGO_HOME":    "${RAIL_CACHE}/cargo",
+		"UNTOUCHED_1":   "$RAIL_CACHE_FOO",
+		"UNTOUCHED_2":   "${RAIL_CACHE_FOO}/bar",
+		"GOPROXY":       "off",
+		"NETPROBE_ADDR": "127.0.0.1:12345",
 	}, "/tmp/cache")
 	if err != nil {
 		t.Fatalf("validateSandboxEnv unexpected error: %v", err)
 	}
-	if got["GOCACHE"] != "/tmp/cache/go" || got["CARGO_HOME"] != "/tmp/cache/cargo" || got["GOPROXY"] != "off" || got["RAIL_PROBE_ADDR"] != "127.0.0.1:12345" {
+	if got["GOCACHE"] != "/tmp/cache/go" || got["CARGO_HOME"] != "/tmp/cache/cargo" || got["GOPROXY"] != "off" || got["NETPROBE_ADDR"] != "127.0.0.1:12345" {
 		t.Fatalf("unexpected expanded env: %+v", got)
+	}
+	if _, err := validateSandboxEnv(map[string]string{"RAIL_PROBE_ADDR": "127.0.0.1:12345"}, "/tmp/cache"); err == nil {
+		t.Fatal("expected RAIL_PROBE_ADDR to be rejected after removing allowlist exception")
 	}
 	if strings.Contains(got["UNTOUCHED_1"], "/tmp/cache") || strings.Contains(got["UNTOUCHED_2"], "/tmp/cache") {
 		t.Fatalf("$RAIL_CACHE_FOO must not be rewritten: %+v", got)
+	}
+	// Verify unrelated $VAR and $$ escapes remain byte-for-byte intact.
+	preserved, err := validateSandboxEnv(map[string]string{
+		"MIXED_1": "$FOO:$RAIL_CACHE/a:${BAR}",
+		"MIXED_2": "$$RAIL_CACHE:$RAIL_CACHE",
+		"MIXED_3": "${RAIL_CACHE}:$$:${RAIL_CACHE}",
+	}, "/tmp/cache")
+	if err != nil {
+		t.Fatalf("validateSandboxEnv preserved unexpected error: %v", err)
+	}
+	if preserved["MIXED_1"] != "$FOO:/tmp/cache/a:${BAR}" {
+		t.Fatalf("MIXED_1 = %q, want %q", preserved["MIXED_1"], "$FOO:/tmp/cache/a:${BAR}")
+	}
+	if preserved["MIXED_2"] != "$$RAIL_CACHE:/tmp/cache" {
+		t.Fatalf("MIXED_2 = %q, want %q", preserved["MIXED_2"], "$$RAIL_CACHE:/tmp/cache")
+	}
+	if preserved["MIXED_3"] != "/tmp/cache:$$:/tmp/cache" {
+		t.Fatalf("MIXED_3 = %q, want %q", preserved["MIXED_3"], "/tmp/cache:$$:/tmp/cache")
 	}
 	for _, badKey := range []string{
 		"LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_CUSTOM",
@@ -752,5 +774,276 @@ func TestAcquireCacheDirLockingAndSymlink(t *testing.T) {
 	}
 	if _, err := os.Stat(dir1); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unlocked cache dir should have been removed, err=%v", err)
+	}
+}
+
+func TestProbeEnvAppArmorFallbackAndVersionThresholds(t *testing.T) {
+	if _, err := ProbeLandlockABI(); err != nil {
+		t.Skipf("Landlock unavailable: %v", err)
+	}
+
+	writeFakeBwrap := func(t *testing.T, verLine, liveStderr string, liveExit int) string {
+		t.Helper()
+		binDir := t.TempDir()
+		script := fmt.Sprintf(`#!/bin/sh
+case "$1" in
+  --version)
+    echo %q
+    exit 0
+    ;;
+  --help)
+    echo "Usage: bwrap [OPTION...] --ro-bind-fd FD DEST --add-seccomp-fd FD --disable-userns"
+    exit 0
+    ;;
+  *)
+    echo %q >&2
+    exit %d
+    ;;
+esac
+`, verLine, liveStderr, liveExit)
+		path := filepath.Join(binDir, "bwrap")
+		if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return binDir
+	}
+
+	origPATH := os.Getenv("PATH")
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	ctx := context.Background()
+
+	t.Run("apparmor_fallback_selects_landlock", func(t *testing.T) {
+		fakeBin := writeFakeBwrap(t, "bubblewrap 0.13.1", "bwrap: setting up uid map: Permission denied", 1)
+		t.Setenv("PATH", fakeBin+string(filepath.ListSeparator)+origPATH)
+
+		report := ProbeEnv(ctx, cacheDir, 1<<20, nil)
+		if report.SelectedBackend != BackendLandlock {
+			t.Fatalf("SelectedBackend = %q, want %q (report=%+v)", report.SelectedBackend, BackendLandlock, report)
+		}
+		if !report.OK {
+			t.Fatalf("expected ProbeEnv OK=true with Landlock fallback, got %+v", report)
+		}
+		var sawLiveWarn, sawFallbackPass bool
+		for _, c := range report.Checks {
+			if c.Name == "bwrap_live_probe" && c.Status == StatusWarn && strings.Contains(strings.ToLower(c.Message), "apparmor") {
+				sawLiveWarn = true
+			}
+			if c.Name == "landlock_abi_seccomp" && c.Status == StatusPass && strings.Contains(c.Message, "AppArmor fallback active") {
+				sawFallbackPass = true
+			}
+		}
+		if !sawLiveWarn || !sawFallbackPass {
+			t.Fatalf("missing AppArmor warning/fallback messages in checks: %+v", report.Checks)
+		}
+	})
+
+	t.Run("version_below_floor_falls_back_to_landlock", func(t *testing.T) {
+		fakeBin := writeFakeBwrap(t, "bubblewrap 0.11.9", "", 0)
+		t.Setenv("PATH", fakeBin+string(filepath.ListSeparator)+origPATH)
+
+		report := ProbeEnv(ctx, cacheDir, 1<<20, nil)
+		if report.SelectedBackend != BackendLandlock {
+			t.Fatalf("SelectedBackend = %q, want %q", report.SelectedBackend, BackendLandlock)
+		}
+		if report.Checks[1].Status != StatusWarn || !strings.Contains(report.Checks[1].Message, "0.12.0") {
+			t.Fatalf("unexpected bwrap_version_flags check: %+v", report.Checks[1])
+		}
+	})
+
+	t.Run("version_between_floor_and_recommended_warns", func(t *testing.T) {
+		fakeBin := writeFakeBwrap(t, "bubblewrap 0.12.5", "", 0)
+		t.Setenv("PATH", fakeBin+string(filepath.ListSeparator)+origPATH)
+
+		report := ProbeEnv(ctx, cacheDir, 1<<20, nil)
+		if report.SelectedBackend != BackendBwrap {
+			t.Fatalf("SelectedBackend = %q, want %q", report.SelectedBackend, BackendBwrap)
+		}
+		if report.Checks[1].Status != StatusWarn || !strings.Contains(report.Checks[1].Message, "0.13.1") {
+			t.Fatalf("unexpected bwrap_version_flags check: %+v", report.Checks[1])
+		}
+	})
+}
+
+func TestCredentialMaskArgsSymlinkedHomeAndDotfiles(t *testing.T) {
+	realHome := t.TempDir()
+	homeLink := filepath.Join(t.TempDir(), "home-link")
+	if err := os.Symlink(realHome, homeLink); err != nil {
+		t.Fatal(err)
+	}
+
+	mustWrite := func(rel string) {
+		p := filepath.Join(realHome, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("top-secret\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("dotfiles/.netrc")
+	mustWrite("dotfiles/.ssh/id_ed25519")
+	if err := os.Symlink("dotfiles/.netrc", filepath.Join(realHome, ".netrc")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("dotfiles/.ssh", filepath.Join(realHome, ".ssh")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
+
+	maskArgs := strings.Join(credentialMaskArgs(homeLink), " ")
+	wantNetrc := "--ro-bind /dev/null " + filepath.Join(homeLink, "dotfiles", ".netrc")
+	wantSSH := "--tmpfs " + filepath.Join(homeLink, "dotfiles", ".ssh")
+	if !strings.Contains(maskArgs, wantNetrc) {
+		t.Fatalf("expected %q in credentialMaskArgs(homeLink): %s", wantNetrc, maskArgs)
+	}
+	if !strings.Contains(maskArgs, wantSSH) {
+		t.Fatalf("expected %q in credentialMaskArgs(homeLink): %s", wantSSH, maskArgs)
+	}
+
+	// Verify live bwrap masks symlinked dotfiles when bwrap is available.
+	ctx := context.Background()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	report := ProbeEnv(ctx, cacheDir, 1<<20, nil)
+	if report.SelectedBackend != BackendBwrap {
+		return
+	}
+	t.Setenv("HOME", homeLink)
+	runner, err := NewBwrapRunner(report.HasCgroupV2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = runner.Close() }()
+	snapDir := t.TempDir()
+	res, err := runner.ExecIsolated(ctx, ExecRequest{
+		// Note: bwrap applies MS_NODEV to --ro-bind /dev/null, so reading a masked
+		// dotfile fails closed with EACCES rather than exposing secret contents.
+		Argv:        []string{"sh", "-c", fmt.Sprintf("if cat %q 2>/dev/null; then echo READ_OK; fi; echo '---'; ls -A %q", filepath.Join(homeLink, ".netrc"), filepath.Join(homeLink, ".ssh")+string(filepath.Separator))},
+		SnapshotDir: snapDir,
+		CacheDir:    cacheDir,
+	})
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("bwrap symlinked dotfile check failed: res=%+v err=%v", res, err)
+	}
+	if strings.Contains(res.Stdout, "top-secret") || strings.Contains(res.Stdout, "id_ed25519") || strings.Contains(res.Stdout, "READ_OK") {
+		t.Fatalf("expected symlinked .netrc and .ssh to be masked, got stdout=%q stderr=%q", res.Stdout, res.Stderr)
+	}
+}
+
+func TestReaperNoGoroutineLeakAndOOMDetection(t *testing.T) {
+	baseGoroutines := runtime.NumGoroutine()
+	r := newReaper(200 * time.Millisecond)
+
+	// 1. Normal exit.
+	if out, err := r.run(context.Background(), exec.Command("true"), 5*time.Second, 1024, nil); err != nil || out.exitCode != 0 {
+		t.Fatalf("true failed: out=%+v err=%v", out, err)
+	}
+
+	// 2. Start error still invokes onStarted callback.
+	var called int
+	if _, err := r.run(context.Background(), exec.Command("/nonexistent-rail-binary"), 5*time.Second, 1024, func() { called++ }); err == nil || called != 1 {
+		t.Fatalf("start error expected err!=nil and called=1, got err=%v called=%d", err, called)
+	}
+
+	// 3. OOMKilled detection via SIGKILL, exit 137, and stderr markers.
+	for _, tc := range []struct {
+		name   string
+		script string
+	}{
+		{"sigkill", "kill -9 $$"},
+		{"exit_137", "exit 137"},
+		{"stderr_oom_kill", "echo 'cgroup oom-kill invoked' >&2; exit 1"},
+		{"stderr_out_of_memory", "echo 'fatal: out of memory' >&2; exit 1"},
+	} {
+		out, err := r.run(context.Background(), exec.Command("sh", "-c", tc.script), 5*time.Second, 1024, nil)
+		if err != nil {
+			t.Fatalf("%s error: %v", tc.name, err)
+		}
+		if !out.oomKilled {
+			t.Fatalf("%s expected oomKilled=true, got %+v", tc.name, out)
+		}
+	}
+
+	// 4. Close reaper; subsequent run must fail closed AND invoke cleanup callback.
+	if err := r.Close(); err != nil {
+		t.Fatalf("reaper.Close: %v", err)
+	}
+	called = 0
+	if _, err := r.run(context.Background(), exec.Command("true"), 5*time.Second, 1024, func() { called++ }); !errors.Is(err, ErrSandboxUnavailable) || called != 1 {
+		t.Fatalf("closed reaper expected ErrSandboxUnavailable and called=1, got err=%v called=%d", err, called)
+	}
+
+	// Allow scheduler to retire the exited reaper goroutine.
+	deadline := time.Now().Add(2 * time.Second)
+	for runtime.NumGoroutine() > baseGoroutines && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := runtime.NumGoroutine(); got > baseGoroutines {
+		t.Fatalf("goroutine leak detected: before=%d after=%d", baseGoroutines, got)
+	}
+}
+
+func TestLandlockCrossDirRenameAndClosedReaper(t *testing.T) {
+	abi, err := ProbeLandlockABI()
+	if err != nil {
+		t.Skipf("Landlock unavailable: %v", err)
+	}
+	runner, err := NewLandlockRunner("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapDir := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+
+	if abi >= 2 {
+		res, err := runner.ExecIsolated(context.Background(), ExecRequest{
+			Argv:        []string{"sh", "-c", "mkdir -p \"$RAIL_CACHE/a\" \"$RAIL_CACHE/b\" && echo hi > \"$TMPDIR/f\" && mv \"$TMPDIR/f\" \"$RAIL_CACHE/a/f\" && mv \"$RAIL_CACHE/a/f\" \"$RAIL_CACHE/b/f\" && cat \"$RAIL_CACHE/b/f\""},
+			SnapshotDir: snapDir,
+			CacheDir:    cacheDir,
+		})
+		if err != nil || res.ExitCode != 0 || strings.TrimSpace(res.Stdout) != "hi" {
+			_ = runner.Close()
+			t.Fatalf("cross-dir rename under Landlock ABI v%d failed: res=%+v err=%v", abi, res, err)
+		}
+	}
+
+	if err := runner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Calling ExecIsolated on a closed runner must return promptly without hanging writer goroutine.
+	if _, err := runner.ExecIsolated(context.Background(), ExecRequest{
+		Argv:        []string{"true"},
+		SnapshotDir: snapDir,
+		CacheDir:    cacheDir,
+	}); !errors.Is(err, ErrSandboxUnavailable) {
+		t.Fatalf("closed Landlock runner err = %v, want ErrSandboxUnavailable", err)
+	}
+}
+
+func TestEvictCacheLRUEdgeCasesAndHeadroomErrors(t *testing.T) {
+	// Missing scratch dir returns (0, nil).
+	emptyBase := t.TempDir()
+	if freed, err := EvictCacheLRU(emptyBase, 100); err != nil || freed != 0 {
+		t.Fatalf("missing scratch dir: freed=%d err=%v", freed, err)
+	}
+	// Empty scratch dir returns (0, nil).
+	if err := os.MkdirAll(filepath.Join(emptyBase, "scratch"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if freed, err := EvictCacheLRU(emptyBase, 100); err != nil || freed != 0 {
+		t.Fatalf("empty scratch dir: freed=%d err=%v", freed, err)
+	}
+	// Empty cache dir path fails headroom probe.
+	if c := CheckCacheHeadroom("", 100); c.Status != StatusFail {
+		t.Fatalf("empty cacheDir headroom = %+v, want fail", c)
+	}
+	// Regular file at cacheDir path fails headroom probe.
+	filePath := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(filePath, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c := CheckCacheHeadroom(filePath, 100); c.Status != StatusFail {
+		t.Fatalf("file cacheDir headroom = %+v, want fail", c)
 	}
 }

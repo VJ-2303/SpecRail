@@ -2,6 +2,7 @@ package inference
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
@@ -407,5 +408,191 @@ func TestParseSSEStream_UnnamedArgumentChunksStillAccumulate(t *testing.T) {
 	}
 	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Function.Arguments != `{"p":"a.go"}` {
 		t.Fatalf("unexpected tool calls: %+v", resp.ToolCalls)
+	}
+}
+
+func TestMarshalRequestBody_SortsUnsortedTools(t *testing.T) {
+	c, err := NewClient(ClientConfig{BaseURL: "http://127.0.0.1:8000/v1", ModelID: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := c.MarshalRequestBody(ChatRequest{
+		Messages: []Message{{Role: "user", Content: "hi"}},
+		Tools: []ToolDef{
+			{Type: "function", Function: FunctionDef{Name: "verify", Parameters: jsontext.Value(`{"type":"object"}`)}},
+			{Type: "function", Function: FunctionDef{Name: "blocked", Parameters: jsontext.Value(`{"type":"object"}`)}},
+			{Type: "function", Function: FunctionDef{Name: "read", Parameters: jsontext.Value(`{"type":"object"}`)}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(body)
+	bi := strings.Index(s, `"name":"blocked"`)
+	ri := strings.Index(s, `"name":"read"`)
+	vi := strings.Index(s, `"name":"verify"`)
+	if bi < 0 || ri < bi || vi < ri {
+		t.Fatalf("tools were not sorted: %s", s)
+	}
+}
+
+func TestStreamChat_APIErrorAndProbeRedactSecrets(t *testing.T) {
+	const key = "SUPER_SECRET_KEY"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "bad key "+key+" (Bearer "+key+")", http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientConfig{BaseURL: srv.URL, APIKey: key, ModelID: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.StreamChat(context.Background(), ChatRequest{Messages: []Message{{Role: "user", Content: "x"}}})
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("expected APIError, got %v", err)
+	}
+	if strings.Contains(apiErr.Body, key) || strings.Contains(apiErr.Endpoint, key) || strings.Contains(apiErr.Error(), key) {
+		t.Fatalf("APIError leaked secret: %+v", apiErr)
+	}
+
+	probe := client.Probe(context.Background())
+	if probe.OK || strings.Contains(probe.Message, key) {
+		t.Fatalf("Probe leaked secret or succeeded: %+v", probe)
+	}
+}
+
+func TestParseSSEStream_EdgeCases(t *testing.T) {
+	stream := strings.Join([]string{
+		`: keepalive`, ``,
+		`data:`, ``,
+		`data: {"model":"m","choices":[{"index":0,"delta":{"reasoning":"r1","content":"a"}}]}`, ``,
+		`: another comment`, ``,
+		`data: {"choices":[{"index":0,"delta":{"reasoning_content":"r2","content":"b"}}]}`, ``,
+		// Abrupt EOF without [DONE] after a complete event.
+		``,
+	}, "\n")
+	resp, err := parseSSEStream(strings.NewReader(stream), 10, nil)
+	if err != nil {
+		t.Fatalf("parseSSEStream: %v", err)
+	}
+	if resp.Content != "ab" || resp.ReasoningContent != "r1r2" {
+		t.Fatalf("unexpected response: content=%q reasoning=%q", resp.Content, resp.ReasoningContent)
+	}
+	if resp.Usage.Source != UsageSourceEstimated {
+		t.Fatalf("expected estimated usage, got %+v", resp.Usage)
+	}
+}
+
+func TestParseSSEStream_SplitUTF8Chunks(t *testing.T) {
+	payload := `data: {"choices":[{"index":0,"delta":{"content":"héllo 世界"}}]}` + "\n\ndata: [DONE]\n\n"
+	r := &oneByteReader{data: []byte(payload)}
+	resp, err := parseSSEStream(r, 10, nil)
+	if err != nil {
+		t.Fatalf("parseSSEStream: %v", err)
+	}
+	if resp.Content != "héllo 世界" {
+		t.Fatalf("Content = %q", resp.Content)
+	}
+}
+
+type oneByteReader struct {
+	data []byte
+}
+
+func (r *oneByteReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	p[0] = r.data[0]
+	r.data = r.data[1:]
+	return 1, nil
+}
+
+func TestThinkTagSplitter_UnclosedAndNested(t *testing.T) {
+	open := "<" + "think" + ">"
+	close := "<" + "/" + "think" + ">"
+
+	var sp thinkTagSplitter
+	c1, r1 := sp.Feed("prefix " + open + "outer " + open + "inner " + close + " tail")
+	if c1 != "prefix  tail" || r1 != "outer "+open+"inner " {
+		t.Fatalf("unexpected split: content=%q reasoning=%q", c1, r1)
+	}
+
+	var unclosed thinkTagSplitter
+	c2, r2 := unclosed.Feed("prefix " + open + "never closed")
+	cf, rf := unclosed.Flush()
+	if c2+cf != "prefix " || r2+rf != "never closed" {
+		t.Fatalf("unclosed think split: content=%q reasoning=%q", c2+cf, r2+rf)
+	}
+}
+
+func TestStreamChat_TLSInstantShutdownCancellation(t *testing.T) {
+	serverClosed := make(chan struct{})
+	stopServer := make(chan struct{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"start\"}}]}\n\n")
+		flusher.Flush()
+		select {
+		case <-r.Context().Done():
+			close(serverClosed)
+		case <-stopServer:
+		}
+	}))
+	defer func() {
+		close(stopServer)
+		srv.Close()
+	}()
+
+	client, err := NewClient(ClientConfig{BaseURL: srv.URL, ModelID: "m", Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	tr := client.httpClient.Transport.(*http.Transport)
+	tlsCfg := tr.TLSClientConfig.Clone()
+	tlsCfg.RootCAs = pool
+	tr.TLSClientConfig = tlsCfg
+
+	ctx, cancel := context.WithCancel(context.Background())
+	gotChunk := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.StreamChat(ctx, ChatRequest{
+			Messages: []Message{{Role: "user", Content: "go"}},
+			OnDelta: func(d StreamDelta) {
+				if d.Content == "start" {
+					close(gotChunk)
+				}
+			},
+		})
+		done <- err
+	}()
+
+	select {
+	case <-gotChunk:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first TLS chunk")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("TLS StreamChat did not cancel promptly via SHUT_RDWR")
+	}
+	select {
+	case <-serverClosed:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("TLS server did not observe immediate TCP shutdown")
 	}
 }

@@ -608,6 +608,36 @@ func TestCompleteStepCommitMismatchAndRollback(t *testing.T) {
 		}
 		checkUnchanged(t)
 	})
+	t.Run("step id mismatch", func(t *testing.T) {
+		bad := pc
+		bad.StepID = "other-step"
+		if err := s.SetPendingCommit(ctx, "run-m", bad); err != nil {
+			t.Fatalf("SetPendingCommit bad id: %v", err)
+		}
+		err := s.CompleteStepCommit(ctx, "run-m", stepPK, "commit-x", "parent-1", "tree-1", 1, false)
+		if !errors.Is(err, ErrPendingCommitMismatch) {
+			t.Fatalf("error = %v, want ErrPendingCommitMismatch", err)
+		}
+		checkUnchanged(t)
+		if err := s.SetPendingCommit(ctx, "run-m", pc); err != nil {
+			t.Fatalf("restore pending: %v", err)
+		}
+	})
+	t.Run("step index mismatch", func(t *testing.T) {
+		bad := pc
+		bad.StepIndex = 1
+		if err := s.SetPendingCommit(ctx, "run-m", bad); err != nil {
+			t.Fatalf("SetPendingCommit bad index: %v", err)
+		}
+		err := s.CompleteStepCommit(ctx, "run-m", stepPK, "commit-x", "parent-1", "tree-1", 1, false)
+		if !errors.Is(err, ErrPendingCommitMismatch) {
+			t.Fatalf("error = %v, want ErrPendingCommitMismatch", err)
+		}
+		checkUnchanged(t)
+		if err := s.SetPendingCommit(ctx, "run-m", pc); err != nil {
+			t.Fatalf("restore pending: %v", err)
+		}
+	})
 	t.Run("step not found rolls back", func(t *testing.T) {
 		err := s.CompleteStepCommit(ctx, "run-m", "missing-step", "commit-x", "parent-1", "tree-1", 1, false)
 		if !errors.Is(err, ErrNotFound) {
@@ -989,6 +1019,60 @@ func TestAttemptsAndDedupCache(t *testing.T) {
 		if err := s.RecordAttempt(ctx, a); err != nil {
 			t.Errorf("outcome %q rejected: %v", outcome, err)
 		}
+	}
+}
+
+func TestFindCachedAttemptOrdering(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	_, stepPK := seedRunRevisionStep(t, s, "run-order", "/repos/order")
+	record := func(id, outcome, candidate, assignment string) {
+		t.Helper()
+		if err := s.RecordAttempt(ctx, Attempt{
+			AttemptID:       id,
+			RunID:           "run-order",
+			StepPK:          stepPK,
+			AssignmentHash:  assignment,
+			CandidateHash:   candidate,
+			AttemptNum:      1,
+			ReasoningEffort: ReasoningHigh,
+			Outcome:         outcome,
+		}); err != nil {
+			t.Fatalf("RecordAttempt(%s): %v", id, err)
+		}
+	}
+
+	record("fail-old", OutcomeFailed, "cand-1", "assign-1")
+	record("fail-new", OutcomeFailed, "cand-1", "assign-1")
+	got, err := s.FindCachedAttempt(ctx, "run-order", "assign-1", "cand-1")
+	if err != nil {
+		t.Fatalf("FindCachedAttempt failed: %v", err)
+	}
+	if got.AttemptID != "fail-new" {
+		t.Errorf("newest failed attempt = %q, want fail-new", got.AttemptID)
+	}
+
+	record("pass-old", OutcomePassed, "cand-1", "assign-1")
+	got, err = s.FindCachedAttempt(ctx, "run-order", "assign-1", "cand-1")
+	if err != nil {
+		t.Fatalf("FindCachedAttempt passed: %v", err)
+	}
+	if got.AttemptID != "pass-old" {
+		t.Errorf("passed attempt = %q, want pass-old", got.AttemptID)
+	}
+
+	record("pass-new", OutcomePassed, "cand-1", "assign-1")
+	got, err = s.FindCachedAttempt(ctx, "run-order", "assign-1", "cand-1")
+	if err != nil {
+		t.Fatalf("FindCachedAttempt newest passed: %v", err)
+	}
+	if got.AttemptID != "pass-new" {
+		t.Errorf("newest passed attempt = %q, want pass-new", got.AttemptID)
+	}
+
+	// Another assignment hash must not match the cached rows.
+	if _, err := s.FindCachedAttempt(ctx, "run-order", "assign-other", "cand-1"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("wrong assignment error = %v, want ErrNotFound", err)
 	}
 }
 

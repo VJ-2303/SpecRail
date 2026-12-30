@@ -36,8 +36,12 @@ func (w *artifactWriter) appendEvent(event map[string]any) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	event["ts"] = time.Now().UTC().Format(time.RFC3339Nano)
-	raw, err := jsonv2.Marshal(event)
+	entry := make(map[string]any, len(event)+1)
+	for k, v := range event {
+		entry[k] = v
+	}
+	entry["ts"] = time.Now().UTC().Format(time.RFC3339Nano)
+	raw, err := jsonv2.Marshal(entry)
 	if err != nil {
 		return err
 	}
@@ -60,11 +64,11 @@ func (w *artifactWriter) appendEvent(event map[string]any) error {
 	return cerr
 }
 
-func (w *artifactWriter) writeAttemptFiles(stepIdx, attemptNum int, diffText string, report any) (diffPath, reportPath string, err error) {
+func (w *artifactWriter) writeAttemptFiles(stepIdx, revNum, attemptNum int, diffText string, report any) (diffPath, reportPath string, err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	base := fmt.Sprintf("step-%d-att-%d", stepIdx, attemptNum)
+	base := fmt.Sprintf("step-%d-rev-%d-att-%d", stepIdx, revNum, attemptNum)
 	diffPath = filepath.Join(w.runDir, "attempts", base+".diff")
 	reportPath = filepath.Join(w.runDir, "attempts", base+".json")
 

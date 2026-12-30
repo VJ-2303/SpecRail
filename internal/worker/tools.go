@@ -8,6 +8,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os/exec"
 	"path"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"rail/internal/inference"
 	"rail/internal/plan"
@@ -207,9 +209,7 @@ func (tr *ToolRouter) DispatchTool(ctx context.Context, tc inference.ToolCall) T
 			OK:      false,
 		}
 	}
-	if len(out.Content) > maxToolResultBytes {
-		out.Content = out.Content[:maxToolResultBytes] + "\n... [output truncated]"
-	}
+	out.Content = truncateUTF8Prefix(out.Content, maxToolResultBytes, "\n... [output truncated]")
 	return out
 }
 
@@ -266,9 +266,7 @@ func (tr *ToolRouter) toolDiff(ctx context.Context, raw string) ToolOutput {
 	if strings.TrimSpace(diff) == "" {
 		return ToolOutput{Content: "(no diff)", OK: true}
 	}
-	if len(diff) > maxDiffOutputBytes {
-		diff = diff[:maxDiffOutputBytes] + "\n... [diff truncated]"
-	}
+	diff = truncateUTF8Prefix(diff, maxDiffOutputBytes, "\n... [diff truncated]")
 	return ToolOutput{Content: diff, OK: true}
 }
 
@@ -368,6 +366,9 @@ func (tr *ToolRouter) toolEdit(raw string) ToolOutput {
 		}
 
 	case "replace":
+		if args.Content != nil {
+			return ToolOutput{Content: "error: mode=replace requires null content"}
+		}
 		if len(args.Edits) == 0 {
 			return ToolOutput{Content: "error: mode=replace requires at least one edit"}
 		}
@@ -539,6 +540,9 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 	}
 	rgArgs = append(rgArgs, "--", args.Query, ".")
 
+	if err := ctx.Err(); err != nil {
+		return ToolOutput{Content: "error: search canceled: " + err.Error()}
+	}
 	searchCtx, cancelSearch := context.WithCancel(ctx)
 	defer cancelSearch()
 
@@ -548,9 +552,11 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 	if err != nil {
 		return ToolOutput{Content: "error: search pipe failed: " + err.Error()}
 	}
+	defer func() { _ = stdoutPipe.Close() }()
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
+		_ = stdoutPipe.Close()
 		return ToolOutput{Content: "error: search failed: " + err.Error()}
 	}
 
@@ -558,6 +564,7 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 	count := 0
 	bytesRead := 0
 	truncated := false
+	var readErr error
 	br := bufio.NewReaderSize(stdoutPipe, 32*1024)
 	for {
 		line, rerr := br.ReadBytes('\n')
@@ -569,15 +576,15 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 				if env.Data.Lines.Bytes == "" && env.Data.Path.Text != "" {
 					p := path.Clean(strings.TrimPrefix(env.Data.Path.Text, "./"))
 					if !tr.ExcludePaths[p] && !isSecretFilename(p) && !isGitInternalPath(p) {
-						text := strings.TrimRight(env.Data.Lines.Text, "\r\n")
-						fmt.Fprintf(&out, "%s:%d: %s\n", p, env.Data.LineNumber, text)
-						count++
 						if count >= limit {
 							fmt.Fprintf(&out, "... [capped at %d matches]\n", limit)
 							truncated = true
 							cancelSearch()
 							break
 						}
+						text := strings.TrimRight(env.Data.Lines.Text, "\r\n")
+						fmt.Fprintf(&out, "%s:%d: %s\n", p, env.Data.LineNumber, text)
+						count++
 					}
 				}
 			}
@@ -589,22 +596,33 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 			break
 		}
 		if rerr != nil {
+			if !errors.Is(rerr, io.EOF) {
+				readErr = rerr
+			}
 			break
 		}
 	}
 	_ = stdoutPipe.Close()
 	waitErr := cmd.Wait()
-	if !truncated && waitErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 1 {
-			return ToolOutput{Content: "(0 matches)", OK: true}
+	if !truncated {
+		if err := ctx.Err(); err != nil {
+			return ToolOutput{Content: "error: search canceled: " + err.Error()}
 		}
-		if errMsg := strings.TrimSpace(stderr.String()); errMsg != "" {
-			return ToolOutput{Content: "error: search failed: " + errMsg}
+		if waitErr != nil {
+			var exitErr *exec.ExitError
+			if errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 1 {
+				return ToolOutput{Content: "(0 matches)", OK: true}
+			}
+			if errMsg := strings.TrimSpace(stderr.String()); errMsg != "" {
+				return ToolOutput{Content: "error: search failed: " + errMsg}
+			}
+			return ToolOutput{Content: "error: search failed: " + waitErr.Error()}
 		}
-		return ToolOutput{Content: "error: search failed: " + waitErr.Error()}
+		if readErr != nil {
+			return ToolOutput{Content: "error: search read failed: " + readErr.Error()}
+		}
 	}
-	if count == 0 {
+	if count == 0 && !truncated {
 		return ToolOutput{Content: "(0 matches)", OK: true}
 	}
 	return ToolOutput{Content: out.String(), OK: true}
@@ -649,10 +667,7 @@ func (tr *ToolRouter) toolVerify(ctx context.Context, raw string) ToolOutput {
 	}
 	b.WriteByte('\n')
 	if res.ErrorTail != "" {
-		tail := res.ErrorTail
-		if len(tail) > maxVerifyStdoutInTool {
-			tail = tail[len(tail)-maxVerifyStdoutInTool:]
-		}
+		tail := truncateUTF8Tail(res.ErrorTail, maxVerifyStdoutInTool)
 		b.WriteString(tail)
 		b.WriteByte('\n')
 	}
@@ -664,6 +679,9 @@ func (tr *ToolRouter) toolVerify(ctx context.Context, raw string) ToolOutput {
 }
 
 func findAllOccurrences(haystack, needle string) []int {
+	if needle == "" {
+		return nil
+	}
 	var out []int
 	off := 0
 	for {
@@ -672,7 +690,7 @@ func findAllOccurrences(haystack, needle string) []int {
 			return out
 		}
 		out = append(out, off+idx)
-		off += idx + max(len(needle), 1)
+		off += idx + 1
 	}
 }
 
@@ -713,9 +731,7 @@ func nearestLineHint(content, needle string) string {
 	}
 	end := min(bestStart+win, len(fileLines))
 	snippet := strings.Join(fileLines[bestStart:end], "\n")
-	if len(snippet) > 400 {
-		snippet = snippet[:400] + "..."
-	}
+	snippet = truncateUTF8Prefix(snippet, 400, "...")
 	return fmt.Sprintf(" (closest match at lines %d-%d, similarity=%.0f%%):\n%s", bestStart+1, end, math.Round(bestScore*100), snippet)
 }
 
@@ -755,29 +771,254 @@ func isSecretFilename(clean string) bool {
 		strings.HasSuffix(base, ".pem") || strings.HasSuffix(base, ".key")
 }
 
+func truncateUTF8Prefix(s string, maxBytes int, suffix string) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	if len(suffix) > maxBytes {
+		suffix = suffix[:maxBytes]
+	}
+	budget := maxBytes - len(suffix)
+	if budget <= 0 {
+		return suffix
+	}
+	cut := min(budget, len(s))
+	for cut > 0 && cut < len(s) && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + suffix
+}
+
+func truncateUTF8Tail(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
+}
+
 func filterExcludedDiffSections(diff string, excluded map[string]bool) string {
+	if diff == "" || len(excluded) == 0 {
+		return diff
+	}
 	lines := strings.Split(diff, "\n")
-	var out strings.Builder
-	skip := false
-	for i, line := range lines {
-		if strings.HasPrefix(line, "diff --git ") {
-			skip = false
-			fields := strings.Fields(line)
-			if len(fields) >= 4 {
-				a := strings.TrimPrefix(fields[2], "a/")
-				b := strings.TrimPrefix(fields[3], "b/")
-				if excluded[path.Clean(a)] || excluded[path.Clean(b)] {
-					skip = true
-				}
-			}
-		}
-		if skip {
+	kept := make([]string, 0, len(lines))
+	for i := 0; i < len(lines); {
+		if !strings.HasPrefix(lines[i], "diff --git ") {
+			kept = append(kept, lines[i])
+			i++
 			continue
 		}
-		out.WriteString(line)
-		if i < len(lines)-1 {
-			out.WriteByte('\n')
+		j := i + 1
+		for j < len(lines) && !strings.HasPrefix(lines[j], "diff --git ") {
+			j++
+		}
+		if !diffSectionExcluded(lines[i:j], excluded) {
+			kept = append(kept, lines[i:j]...)
+		}
+		i = j
+	}
+	return strings.Join(kept, "\n")
+}
+
+func diffSectionExcluded(section []string, excluded map[string]bool) bool {
+	for _, line := range section {
+		if strings.HasPrefix(line, "@@") {
+			break
+		}
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			a, b := splitDiffGitHeader(strings.TrimPrefix(line, "diff --git "))
+			if (a != "" && excluded[a]) || (b != "" && excluded[b]) {
+				return true
+			}
+		case strings.HasPrefix(line, "--- "):
+			if p := parseDiffFileLine(strings.TrimPrefix(line, "--- ")); p != "" && excluded[p] {
+				return true
+			}
+		case strings.HasPrefix(line, "+++ "):
+			if p := parseDiffFileLine(strings.TrimPrefix(line, "+++ ")); p != "" && excluded[p] {
+				return true
+			}
+		case strings.HasPrefix(line, "Binary files ") && strings.HasSuffix(line, " differ"):
+			body := strings.TrimSuffix(strings.TrimPrefix(line, "Binary files "), " differ")
+			if a, b, ok := splitBinaryFilesLine(body); ok && (excluded[a] || excluded[b]) {
+				return true
+			}
 		}
 	}
-	return out.String()
+	return false
+}
+
+func parseDiffFileLine(raw string) string {
+	raw = strings.TrimSuffix(raw, "\t")
+	if strings.HasPrefix(raw, `"`) {
+		if decoded, ok := unquoteGitPath(raw); ok {
+			raw = decoded
+		}
+	}
+	return normalizeDiffPath(raw)
+}
+
+func normalizeDiffPath(p string) string {
+	if p == "" || p == "/dev/null" {
+		return ""
+	}
+	if len(p) >= 2 && p[1] == '/' && strings.ContainsRune("abcwio12", rune(p[0])) {
+		p = p[2:]
+	}
+	if p == "" {
+		return ""
+	}
+	return path.Clean(p)
+}
+
+func unquoteGitPath(raw string) (string, bool) {
+	if len(raw) < 2 || raw[0] != '"' {
+		return raw, true
+	}
+	var b strings.Builder
+	for i := 1; i < len(raw); i++ {
+		c := raw[i]
+		if c == '"' {
+			return b.String(), true
+		}
+		if c != '\\' {
+			b.WriteByte(c)
+			continue
+		}
+		i++
+		if i >= len(raw) {
+			return raw, false
+		}
+		switch raw[i] {
+		case 'a':
+			b.WriteByte('\a')
+		case 'b':
+			b.WriteByte('\b')
+		case 'f':
+			b.WriteByte('\f')
+		case 'n':
+			b.WriteByte('\n')
+		case 'r':
+			b.WriteByte('\r')
+		case 't':
+			b.WriteByte('\t')
+		case 'v':
+			b.WriteByte('\v')
+		case '\\', '"':
+			b.WriteByte(raw[i])
+		default:
+			if raw[i] >= '0' && raw[i] <= '7' {
+				val := 0
+				digits := 0
+				for digits < 3 && i < len(raw) && raw[i] >= '0' && raw[i] <= '7' {
+					val = val*8 + int(raw[i]-'0')
+					i++
+					digits++
+				}
+				i--
+				b.WriteByte(byte(val))
+			} else {
+				b.WriteByte(raw[i])
+			}
+		}
+	}
+	return raw, false
+}
+
+func parseDiffHeaderToken(tok string) string {
+	tok = strings.TrimSpace(tok)
+	if strings.HasPrefix(tok, `"`) {
+		if decoded, ok := unquoteGitPath(tok); ok {
+			tok = decoded
+		}
+	}
+	return normalizeDiffPath(tok)
+}
+
+func splitDiffGitHeader(rest string) (string, string) {
+	var tokens []string
+	for i := 0; i < len(rest); {
+		for i < len(rest) && rest[i] == ' ' {
+			i++
+		}
+		if i >= len(rest) {
+			break
+		}
+		start := i
+		if rest[i] == '"' {
+			i++
+			for i < len(rest) {
+				if rest[i] == '\\' {
+					i += 2
+					continue
+				}
+				if rest[i] == '"' {
+					i++
+					break
+				}
+				i++
+			}
+		} else {
+			for i < len(rest) && rest[i] != ' ' {
+				i++
+			}
+		}
+		tokens = append(tokens, rest[start:i])
+	}
+	if len(tokens) == 2 {
+		return parseDiffHeaderToken(tokens[0]), parseDiffHeaderToken(tokens[1])
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] != ' ' {
+			continue
+		}
+		left := strings.TrimSpace(rest[:i])
+		right := strings.TrimSpace(rest[i+1:])
+		if looksDiffPrefixed(left) && looksDiffPrefixed(right) {
+			return parseDiffHeaderToken(left), parseDiffHeaderToken(right)
+		}
+	}
+	return "", ""
+}
+
+func looksDiffPrefixed(tok string) bool {
+	raw := tok
+	if strings.HasPrefix(raw, `"`) {
+		decoded, ok := unquoteGitPath(raw)
+		if !ok {
+			return false
+		}
+		raw = decoded
+	}
+	return len(raw) >= 2 && raw[1] == '/' && strings.ContainsRune("abcwio12", rune(raw[0]))
+}
+
+func splitBinaryFilesLine(body string) (string, string, bool) {
+	off := 0
+	for {
+		idx := strings.Index(body[off:], " and ")
+		if idx < 0 {
+			return "", "", false
+		}
+		idx += off
+		left := strings.TrimSpace(body[:idx])
+		right := strings.TrimSpace(body[idx+5:])
+		a := parseDiffHeaderToken(left)
+		b := parseDiffHeaderToken(right)
+		if a != "" && b != "" {
+			return a, b, true
+		}
+		off = idx + 1
+	}
 }

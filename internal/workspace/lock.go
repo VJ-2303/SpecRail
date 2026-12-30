@@ -62,17 +62,23 @@ func AcquireLock(lockPath string) (*RepoLock, error) {
 		return nil, fmt.Errorf("create lock directory %q: %w", parent, err)
 	}
 
-	fd, err := unix.Open(lockPath, unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC, 0o600)
+	fd, err := unix.Open(lockPath, unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open lock file %q: %w", lockPath, err)
 	}
 
-	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		_ = unix.Close(fd)
-		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
-			return nil, fmt.Errorf("%w: %s", ErrLockHeld, lockPath)
+	for {
+		if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			_ = unix.Close(fd)
+			if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+				return nil, fmt.Errorf("%w: %s", ErrLockHeld, lockPath)
+			}
+			return nil, fmt.Errorf("acquire flock on %q: %w", lockPath, err)
 		}
-		return nil, fmt.Errorf("acquire flock on %q: %w", lockPath, err)
+		break
 	}
 
 	return &RepoLock{

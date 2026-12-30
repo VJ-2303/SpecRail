@@ -25,18 +25,19 @@ type Client interface {
 
 // AttemptRecord summarizes one attempt for SQLite persistence and escalation packets.
 type AttemptRecord struct {
-	AttemptNum int
-	Effort     inference.ReasoningEffort
-	Outcome    verifier.Outcome
-	Hypothesis string
-	ErrorHash  string
-	ErrorTail  string
-	DiffStat   string
-	TurnsUsed  int
-	Blocked    *BlockedSignal
-	GateResult *verifier.GateResult
-	StartedAt  time.Time
-	FinishedAt time.Time
+	AttemptNum  int
+	Effort      inference.ReasoningEffort
+	Outcome     verifier.Outcome
+	Hypothesis  string
+	ErrorHash   string
+	ErrorTail   string
+	DiffStat    string
+	TurnsUsed   int
+	Blocked     *BlockedSignal
+	GateResult  *verifier.GateResult
+	PauseReason string
+	StartedAt   time.Time
+	FinishedAt  time.Time
 }
 
 // StepResult is returned by Loop.RunStep.
@@ -51,24 +52,26 @@ type StepResult struct {
 
 // Config configures one worker Loop execution for a single active step.
 type Config struct {
-	Client           Client
-	Router           *ToolRouter
-	Step             plan.Step
-	ContextItems     []plan.ContextItem
-	FileList         []string
-	Attempt1Effort   inference.ReasoningEffort
-	RetryEffort      inference.ReasoningEffort
-	MaxFailedAttempt int
-	StartingFailed   int
-	MaxIdleTurns     int
-	MaxTurnsPerAtt   int
-	ContextWindow    int
-	MaxOutputTokens  int
-	PreserveThinking bool
-	OnAttemptStart   func(attemptNum int, effort inference.ReasoningEffort)
-	OnUsage          func(attemptNum, turnNum int, usage inference.Usage, latency time.Duration)
-	OnAttemptFinish  func(rec AttemptRecord)
-	OnTurn           func(attemptNum, turnNum int, toolNames []string)
+	Client             Client
+	Router             *ToolRouter
+	Step               plan.Step
+	ContextItems       []plan.ContextItem
+	FileList           []string
+	Attempt1Effort     inference.ReasoningEffort
+	RetryEffort        inference.ReasoningEffort
+	MaxFailedAttempt   int
+	StartingFailed     int
+	StartingAttemptNum int
+	StartingIdleResets int
+	MaxIdleTurns       int
+	MaxTurnsPerAtt     int
+	ContextWindow      int
+	MaxOutputTokens    int
+	PreserveThinking   bool
+	OnAttemptStart     func(attemptNum int, effort inference.ReasoningEffort)
+	OnUsage            func(attemptNum, turnNum int, usage inference.Usage, latency time.Duration)
+	OnAttemptFinish    func(rec AttemptRecord)
+	OnTurn             func(attemptNum, turnNum int, toolNames []string)
 }
 
 // Loop drives the local 30B-35B coding worker across attempts with effort
@@ -128,7 +131,8 @@ func (l *Loop) RunStep(ctx context.Context) StepResult {
 	)
 
 	softBudget := max((l.cfg.ContextWindow-l.cfg.MaxOutputTokens)*70/100, 8192)
-	attemptNum := failedCount
+	attemptNum := max(failedCount, l.cfg.StartingAttemptNum)
+	idleResets := l.cfg.StartingIdleResets
 
 	for failedCount < l.cfg.MaxFailedAttempt {
 		if ctx.Err() != nil {
@@ -188,14 +192,28 @@ func (l *Loop) RunStep(ctx context.Context) StepResult {
 
 		case verifier.OutcomeInfraError, verifier.OutcomeFlaky:
 			result.Outcome = rec.Outcome
-			if rec.GateResult != nil {
+			result.PauseReason = rec.PauseReason
+			if result.PauseReason == "" && rec.GateResult != nil {
 				result.PauseReason = rec.GateResult.PauseReason
+			}
+			if result.PauseReason == "" {
+				if rec.Outcome == verifier.OutcomeInfraError {
+					result.PauseReason = verifier.PauseInfraUnavailable
+				} else {
+					result.PauseReason = verifier.PauseFlakyTestDetected
+				}
 			}
 			return result
 
 		case verifier.OutcomeReset:
-			// Idle guard triggered a fresh-context reset.
-			failedCount++
+			// Idle guard triggered a fresh-context reset. Cap separately from failedCount
+			// so in-memory counts match step_states.failed_attempts across restarts.
+			idleResets++
+			if idleResets >= l.cfg.MaxFailedAttempt {
+				result.Outcome = verifier.OutcomeFailed
+				result.PauseReason = "max_attempts_exhausted"
+				return result
+			}
 			if rec.Hypothesis != "" {
 				failedHypotheses = append(failedHypotheses, rec.Hypothesis)
 			}
@@ -233,11 +251,7 @@ func (l *Loop) RunStep(ctx context.Context) StepResult {
 				errRepeatCount = 1
 			}
 			if rec.ErrorTail != "" {
-				tail := rec.ErrorTail
-				if len(tail) > verifier.RalphErrorTailBytes {
-					tail = tail[len(tail)-verifier.RalphErrorTailBytes:]
-				}
-				lastErrTail = tail
+				lastErrTail = truncateUTF8Tail(rec.ErrorTail, verifier.RalphErrorTailBytes)
 			}
 			// Ralph Loop: fresh-context reset when identical error_hash repeats twice.
 			if errRepeatCount >= 2 {
@@ -301,6 +315,7 @@ func (l *Loop) runAttempt(
 				return rec
 			}
 			rec.Outcome = verifier.OutcomeInfraError
+			rec.PauseReason = verifier.PauseInfraUnavailable
 			rec.ErrorTail = err.Error()
 			return rec
 		}
@@ -310,10 +325,7 @@ func (l *Loop) runAttempt(
 		}
 
 		if t := strings.TrimSpace(resp.Content); t != "" {
-			if len(t) > 160 {
-				t = t[:160] + "..."
-			}
-			lastHypothesis = t
+			lastHypothesis = truncateUTF8Prefix(t, 160, "...")
 		}
 
 		assistantMsg := inference.Message{
@@ -350,6 +362,7 @@ func (l *Loop) runAttempt(
 						return rec
 					}
 					rec.Outcome = verifier.OutcomeInfraError
+					rec.PauseReason = verifier.PauseInfraUnavailable
 					rec.ErrorTail = err.Error()
 					return rec
 				}

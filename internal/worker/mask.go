@@ -2,6 +2,7 @@ package worker
 
 import (
 	"fmt"
+	"strings"
 
 	"rail/internal/inference"
 )
@@ -41,7 +42,7 @@ func MaskOldObservations(msgs []inference.Message, tools []inference.ToolDef, so
 		if m.Name == "blocked" || len(m.Content) <= 160 {
 			continue
 		}
-		if len(m.Content) > 8 && m.Content[:8] == "[masked " {
+		if strings.HasPrefix(m.Content, "[masked ") {
 			continue
 		}
 		name := m.Name

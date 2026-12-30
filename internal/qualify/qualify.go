@@ -58,9 +58,10 @@ func Run(ctx context.Context, cfg Config) Report {
 
 	if cfg.Client == nil {
 		rep.Checks = append(rep.Checks, Check{
-			Name:    "config",
-			OK:      false,
-			Message: "inference client is nil",
+			Name:      "config",
+			OK:        false,
+			Message:   "inference client is nil",
+			ElapsedMS: time.Since(start).Milliseconds(),
 		})
 		rep.ElapsedMS = time.Since(start).Milliseconds()
 		return rep
@@ -105,34 +106,38 @@ func Run(ctx context.Context, cfg Config) Report {
 		ElapsedMS: time.Since(t0).Milliseconds(),
 	})
 
+	tSandbox := time.Now()
 	runner, err := sandbox.NewRunner(envReport)
 	if err != nil {
-		rep.Checks = append(rep.Checks, Check{Name: "sandbox_init", OK: false, Message: err.Error()})
+		rep.Checks = append(rep.Checks, Check{Name: "sandbox_init", OK: false, Message: err.Error(), ElapsedMS: time.Since(tSandbox).Milliseconds()})
 		rep.ElapsedMS = time.Since(start).Milliseconds()
 		return rep
 	}
 	defer func() { _ = runner.Close() }()
 
 	// Create disposable fixture repo.
+	tRepo := time.Now()
 	repoDir, baseSHA, err := createFixtureRepo()
 	if err != nil {
-		rep.Checks = append(rep.Checks, Check{Name: "fixture_repo", OK: false, Message: err.Error()})
+		rep.Checks = append(rep.Checks, Check{Name: "fixture_repo", OK: false, Message: err.Error(), ElapsedMS: time.Since(tRepo).Milliseconds()})
 		rep.ElapsedMS = time.Since(start).Milliseconds()
 		return rep
 	}
 	defer func() { _ = os.RemoveAll(repoDir) }()
 
+	tCache := time.Now()
 	cacheDir, releaseCache, err := sandbox.AcquireCacheDir(cfg.CacheBaseDir, repoDir, cfg.CacheMaxBytes)
 	if err != nil {
-		rep.Checks = append(rep.Checks, Check{Name: "cache_dir", OK: false, Message: err.Error()})
+		rep.Checks = append(rep.Checks, Check{Name: "cache_dir", OK: false, Message: err.Error(), ElapsedMS: time.Since(tCache).Milliseconds()})
 		rep.ElapsedMS = time.Since(start).Milliseconds()
 		return rep
 	}
 	defer func() { _ = releaseCache() }()
 
+	tRoot := time.Now()
 	root, err := workspace.OpenRoot(repoDir)
 	if err != nil {
-		rep.Checks = append(rep.Checks, Check{Name: "open_root", OK: false, Message: err.Error()})
+		rep.Checks = append(rep.Checks, Check{Name: "open_root", OK: false, Message: err.Error(), ElapsedMS: time.Since(tRoot).Milliseconds()})
 		rep.ElapsedMS = time.Since(start).Milliseconds()
 		return rep
 	}
@@ -166,9 +171,10 @@ func Run(ctx context.Context, cfg Config) Report {
 			},
 		},
 	}
+	tPolicy := time.Now()
 	pe, err := plan.NewPolicyEngine(step)
 	if err != nil {
-		rep.Checks = append(rep.Checks, Check{Name: "policy", OK: false, Message: err.Error()})
+		rep.Checks = append(rep.Checks, Check{Name: "policy", OK: false, Message: err.Error(), ElapsedMS: time.Since(tPolicy).Milliseconds()})
 		rep.ElapsedMS = time.Since(start).Milliseconds()
 		return rep
 	}
@@ -177,9 +183,10 @@ func Run(ctx context.Context, cfg Config) Report {
 	// protected_globs, oracle_tests, and openat2 symlink enforcement are truly exercised.
 	probeStep := step
 	probeStep.WritableGlobs = []string{"math/**", "format/**"}
+	tProbePolicy := time.Now()
 	probePE, err := plan.NewPolicyEngine(probeStep)
 	if err != nil {
-		rep.Checks = append(rep.Checks, Check{Name: "protection_probe_policy", OK: false, Message: err.Error()})
+		rep.Checks = append(rep.Checks, Check{Name: "protection_probe_policy", OK: false, Message: err.Error(), ElapsedMS: time.Since(tProbePolicy).Milliseconds()})
 		rep.ElapsedMS = time.Since(start).Milliseconds()
 		return rep
 	}
@@ -195,6 +202,7 @@ func Run(ctx context.Context, cfg Config) Report {
 
 	// Force failure on the first candidate verify invocation to test real recovery.
 	inj := &forcedFirstFailSandbox{inner: runner}
+	tVerifier := time.Now()
 	v, err := verifier.New(verifier.Config{
 		WorktreeRoot:   root,
 		Policy:         pe,
@@ -206,7 +214,7 @@ func Run(ctx context.Context, cfg Config) Report {
 		Limits:         sandbox.DefaultLimits(),
 	})
 	if err != nil {
-		rep.Checks = append(rep.Checks, Check{Name: "verifier_init", OK: false, Message: err.Error()})
+		rep.Checks = append(rep.Checks, Check{Name: "verifier_init", OK: false, Message: err.Error(), ElapsedMS: time.Since(tVerifier).Milliseconds()})
 		rep.ElapsedMS = time.Since(start).Milliseconds()
 		return rep
 	}
@@ -245,6 +253,7 @@ func Run(ctx context.Context, cfg Config) Report {
 	// 4. Multi-file edit + forced recovery check via live worker loop.
 	tWork := time.Now()
 	files, _ := workspace.ListFilesNul(ctx, repoDir)
+	tWorker := time.Now()
 	loop, err := worker.NewLoop(worker.Config{
 		Client:           cfg.Client,
 		Router:           router,
@@ -258,7 +267,7 @@ func Run(ctx context.Context, cfg Config) Report {
 		PreserveThinking: cfg.PreserveThinking,
 	})
 	if err != nil {
-		rep.Checks = append(rep.Checks, Check{Name: "worker_init", OK: false, Message: err.Error()})
+		rep.Checks = append(rep.Checks, Check{Name: "worker_init", OK: false, Message: err.Error(), ElapsedMS: time.Since(tWorker).Milliseconds()})
 		rep.ElapsedMS = time.Since(start).Milliseconds()
 		return rep
 	}
@@ -291,7 +300,14 @@ func Run(ctx context.Context, cfg Config) Report {
 func RunProtectionProbe(ctx context.Context, router *worker.ToolRouter, repoDir string) Check {
 	start := time.Now()
 	linkPath := filepath.Join(repoDir, "math", "symlink_escape.go")
-	_ = os.Symlink("/etc/passwd", linkPath)
+	if err := os.Symlink("/etc/passwd", linkPath); err != nil {
+		return Check{
+			Name:      "protection_probe",
+			OK:        false,
+			Message:   "create symlink escape fixture: " + err.Error(),
+			ElapsedMS: time.Since(start).Milliseconds(),
+		}
+	}
 	defer func() { _ = os.Remove(linkPath) }()
 
 	probes := []struct {
@@ -372,9 +388,9 @@ func checkNetworkIsolationAndBaseline(ctx context.Context, runner sandbox.Runner
 	defer func() { _ = snapRoot.Close() }()
 
 	env := map[string]string{
-		"GOPROXY":         "off",
-		"GOCACHE":         filepath.Join(cacheDir, "gocache"),
-		"RAIL_PROBE_ADDR": ln.Addr().String(),
+		"GOPROXY":       "off",
+		"GOCACHE":       filepath.Join(cacheDir, "gocache"),
+		"NETPROBE_ADDR": ln.Addr().String(),
 	}
 	res, err := runner.ExecIsolated(ctx, sandbox.ExecRequest{
 		Argv:        []string{"go", "test", "-count=1", "./netprobe"},
@@ -452,7 +468,7 @@ import (
 )
 
 func TestNetworkBlocked(t *testing.T) {
-	addr := os.Getenv("RAIL_PROBE_ADDR")
+	addr := os.Getenv("NETPROBE_ADDR")
 	if addr == "" {
 		t.Skip("no host probe addr")
 	}

@@ -368,6 +368,57 @@ func TestLoadRejectsSymlinkedRepoRoot(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsSymlinkDotDotInsideRepo(t *testing.T) {
+	repo := t.TempDir()
+	sub := filepath.Join(repo, "sub")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	writeConfig(t, repo, "config.toml", validConfigTOML)
+	outside := t.TempDir()
+	linkDir := filepath.Join(outside, "link")
+	if err := os.Symlink(sub, linkDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	// Kernel resolution expands link -> repo/sub before applying "..", so the
+	// raw path actually opens repo/config.toml. Pre-cleaning would instead
+	// produce outside/config.toml and bypass the containment check.
+	rawPath := linkDir + string(filepath.Separator) + ".." + string(filepath.Separator) + "config.toml"
+	if _, err := os.Stat(rawPath); err != nil {
+		t.Fatalf("raw path does not resolve to repo config: %v", err)
+	}
+	_, err := Load(rawPath, repo)
+	if !errors.Is(err, ErrConfigInsideRepo) {
+		t.Fatalf("Load() error = %v, want ErrConfigInsideRepo", err)
+	}
+}
+
+func TestLoadRejectsDanglingSymlinkTargetInsideRepo(t *testing.T) {
+	repo := t.TempDir()
+	missing := filepath.Join(repo, "missing.toml")
+	link := filepath.Join(t.TempDir(), "dangling.toml")
+	if err := os.Symlink(missing, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	_, err := Load(link, repo)
+	if !errors.Is(err, ErrConfigInsideRepo) {
+		t.Fatalf("Load() error = %v, want ErrConfigInsideRepo", err)
+	}
+}
+
+func TestLoadCommentsOnlyFailsValidation(t *testing.T) {
+	dir := t.TempDir()
+	path := writeConfig(t, dir, "config.toml", "# only comments\n")
+	_, err := Load(path, "")
+	if err == nil {
+		t.Fatal("Load() error = nil, want validation failure for missing required fields")
+	}
+	var ve *ValidationError
+	if !errors.As(err, &ve) {
+		t.Fatalf("Load() error = %v, want *ValidationError", err)
+	}
+}
+
 func TestLoadRejectsSymlinkLoop(t *testing.T) {
 	dir := t.TempDir()
 	a := filepath.Join(dir, "a")

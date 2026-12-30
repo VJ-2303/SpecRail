@@ -99,9 +99,7 @@ func BuildRalphResetBrief(
 		fmt.Fprintf(&b, "\n### Current Diff Stat\n%s\n", strings.TrimSpace(diffStat))
 	}
 	if errorTail != "" {
-		if len(errorTail) > 1024 {
-			errorTail = errorTail[len(errorTail)-1024:]
-		}
+		errorTail = truncateUTF8Tail(errorTail, 1024)
 		fmt.Fprintf(&b, "\n### Deduplicated Error Tail (<= 1 KB)\n%s\n", strings.TrimSpace(errorTail))
 	}
 	if len(failedHypotheses) > 0 {

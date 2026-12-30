@@ -307,32 +307,75 @@ func (c *Config) ResolveAPIKey() (string, error) {
 }
 
 // resolvePath makes p absolute and resolves symlinks along every existing path
-// component while preserving components that do not yet exist.
+// component while preserving components that do not yet exist. Components are
+// walked left-to-right so that ".." is applied after any preceding symlink is
+// expanded, matching kernel path resolution (for example "link/.." resolves
+// relative to the symlink target, not the lexical parent directory).
 func resolvePath(p string) (string, error) {
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return "", err
+	if p == "" {
+		return "", errors.New("config: path is empty")
 	}
-	cur := filepath.Clean(abs)
-	var tail []string
-	for {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			for i := len(tail) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, tail[i])
+	raw := p
+	if !filepath.IsAbs(raw) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		raw = wd + string(filepath.Separator) + raw
+	}
+
+	sep := string(filepath.Separator)
+	var resolved []string
+	queue := strings.Split(raw, sep)
+	symlinks := 0
+	const maxSymlinks = 255
+	for len(queue) > 0 {
+		comp := queue[0]
+		queue = queue[1:]
+		switch comp {
+		case "", ".":
+			continue
+		case "..":
+			if len(resolved) > 0 {
+				resolved = resolved[:len(resolved)-1]
 			}
-			return filepath.Clean(resolved), nil
+			continue
 		}
-		if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+
+		parts := append(append([]string(nil), resolved...), comp)
+		candidate := sep + strings.Join(parts, sep)
+		info, err := os.Lstat(candidate)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				resolved = append(resolved, comp)
+				continue
+			}
 			return "", err
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
+		if info.Mode()&os.ModeSymlink == 0 {
+			resolved = append(resolved, comp)
+			continue
+		}
+
+		symlinks++
+		if symlinks > maxSymlinks {
+			return "", fmt.Errorf("config: too many symlinks resolving %q", p)
+		}
+		target, err := os.Readlink(candidate)
+		if err != nil {
 			return "", err
 		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
+		if filepath.IsAbs(target) {
+			resolved = resolved[:0]
+		}
+		targetParts := strings.Split(target, sep)
+		queue = append(targetParts, queue...)
 	}
+
+	if len(resolved) == 0 {
+		return sep, nil
+	}
+	return sep + strings.Join(resolved, sep), nil
 }
 
 func isInside(root, target string) bool {

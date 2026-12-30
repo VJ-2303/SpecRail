@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -158,21 +159,38 @@ func loadConfigForRepo(repoRoot string) (*config.Config, error) {
 
 func runCheckEnv(ctx context.Context, cmd CheckEnvCmd, stdout, stderr io.Writer) int {
 	cfg, cfgErr := loadConfigForRepo("")
-	cacheBase, _ := config.CacheBaseDir()
+	cacheBase, cacheErr := config.CacheBaseDir()
 	cacheMax := int64(config.DefaultCacheMaxBytes)
 	var apiKey string
 	var infProbe func(context.Context) sandbox.ProbeCheck
 	if cfgErr == nil && cfg != nil {
 		cacheMax = cfg.Budgets.CacheMaxBytes
-		apiKey, _ = cfg.ResolveAPIKey()
-		if client, err := inference.NewClient(inference.ClientConfig{
+		var keyErr error
+		apiKey, keyErr = cfg.ResolveAPIKey()
+		if keyErr != nil {
+			infProbe = func(_ context.Context) sandbox.ProbeCheck {
+				return sandbox.ProbeCheck{
+					Name:    "inference_probe",
+					Status:  sandbox.StatusFail,
+					Message: keyErr.Error(),
+				}
+			}
+		} else if client, err := inference.NewClient(inference.ClientConfig{
 			BaseURL:        cfg.Inference.BaseURL,
 			APIKey:         apiKey,
 			ModelID:        cfg.Inference.ModelID,
 			Timeout:        time.Duration(cfg.Inference.TimeoutS) * time.Second,
 			Attempt1Effort: inference.ReasoningEffort(cfg.Inference.Attempt1ReasoningEffort),
 			RetryEffort:    inference.ReasoningEffort(cfg.Inference.RetryReasoningEffort),
-		}); err == nil {
+		}); err != nil {
+			infProbe = func(_ context.Context) sandbox.ProbeCheck {
+				return sandbox.ProbeCheck{
+					Name:    "inference_probe",
+					Status:  sandbox.StatusFail,
+					Message: "inference client init failed: " + err.Error(),
+				}
+			}
+		} else {
 			infProbe = func(pctx context.Context) sandbox.ProbeCheck {
 				pr := client.Probe(pctx)
 				st := sandbox.StatusFail
@@ -189,34 +207,49 @@ func runCheckEnv(ctx context.Context, cmd CheckEnvCmd, stdout, stderr io.Writer)
 		}
 	} else {
 		infProbe = func(_ context.Context) sandbox.ProbeCheck {
+			msg := "config unavailable"
+			if cfgErr != nil {
+				msg += ": " + cfgErr.Error()
+			}
 			return sandbox.ProbeCheck{
 				Name:    "inference_probe",
 				Status:  sandbox.StatusFail,
-				Message: "config unavailable: " + cfgErr.Error(),
+				Message: msg,
 			}
 		}
 	}
 
-	report := sandbox.ProbeEnv(ctx, cacheBase, cacheMax, infProbe)
 	redactor := redact.NewFromEnv(apiKey)
+	if cacheErr != nil {
+		return emitResult(cmd.JSON, ExitInfra, RunSummary{Status: "infra_error", ExitCode: ExitInfra, Message: cacheErr.Error()}, redactor, stdout, stderr)
+	}
+
+	report := sandbox.ProbeEnv(ctx, cacheBase, cacheMax, infProbe)
+	exitCode := ExitOK
+	if ctx.Err() != nil {
+		exitCode = ExitInterrupted
+	} else if !report.OK {
+		exitCode = ExitInfra
+	}
 
 	if cmd.JSON {
-		raw, err := marshalBoundedJSON(report, redactor)
+		raw, err := marshalBoundedJSONWithExit(report, exitCode, redactor)
 		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "error: %s\n", redactor.RedactString(err.Error()))
 			return ExitInfra
 		}
 		_, _ = stdout.Write(raw)
 	} else {
 		for _, ch := range report.Checks {
-			_, _ = fmt.Fprintf(stdout, "[%s] %s: %s\n", strings.ToUpper(string(ch.Status)), ch.Name, redactor.RedactString(ch.Message))
+			msg := redactor.RedactString(ch.Message)
+			if ch.Status == sandbox.StatusFail && ch.Detail != "" {
+				msg += " (" + redactor.RedactString(ch.Detail) + ")"
+			}
+			_, _ = fmt.Fprintf(stdout, "[%s] %s: %s\n", strings.ToUpper(string(ch.Status)), ch.Name, msg)
 		}
 		_, _ = fmt.Fprintf(stdout, "selected_backend=%s ok=%t\n", report.SelectedBackend, report.OK)
 	}
-	if !report.OK {
-		return ExitInfra
-	}
-	return ExitOK
+	return exitCode
 }
 
 func runQualify(ctx context.Context, cmd QualifyCmd, stdout, stderr io.Writer) int {
@@ -248,7 +281,10 @@ func runQualify(ctx context.Context, cmd QualifyCmd, stdout, stderr io.Writer) i
 	if err != nil {
 		return emitResult(cmd.JSON, ExitInfra, RunSummary{Status: "infra_error", ExitCode: ExitInfra, Message: err.Error()}, redactor, stdout, stderr)
 	}
-	cacheBase, _ := config.CacheBaseDir()
+	cacheBase, err := config.CacheBaseDir()
+	if err != nil {
+		return emitResult(cmd.JSON, ExitInfra, RunSummary{Status: "infra_error", ExitCode: ExitInfra, Message: err.Error()}, redactor, stdout, stderr)
+	}
 	rep := qualify.Run(ctx, qualify.Config{
 		Client:           client,
 		ModelID:          cfg.Inference.ModelID,
@@ -260,10 +296,16 @@ func runQualify(ctx context.Context, cmd QualifyCmd, stdout, stderr io.Writer) i
 		ContextWindow:    cfg.Inference.ContextWindow,
 		PreserveThinking: cfg.Inference.PreserveThinking,
 	})
+	exitCode := ExitOK
+	if ctx.Err() != nil {
+		exitCode = ExitInterrupted
+	} else if !rep.OK {
+		exitCode = ExitInfra
+	}
 	if cmd.JSON {
-		raw, err := marshalBoundedJSON(rep, redactor)
+		raw, err := marshalBoundedJSONWithExit(rep, exitCode, redactor)
 		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "error: %s\n", redactor.RedactString(err.Error()))
 			return ExitInfra
 		}
 		_, _ = stdout.Write(raw)
@@ -276,14 +318,17 @@ func runQualify(ctx context.Context, cmd QualifyCmd, stdout, stderr io.Writer) i
 			_, _ = fmt.Fprintf(stdout, "[%s] %s: %s\n", state, ch.Name, redactor.RedactString(ch.Message))
 		}
 	}
-	if !rep.OK {
-		return ExitInfra
-	}
-	return ExitOK
+	return exitCode
 }
 
 func runPlanCmd(sigCtx context.Context, cmd RunCmd, stdout, stderr io.Writer) int {
 	baseRedactor := redact.NewFromEnv()
+	if cmd.WallBudget <= 0 {
+		return emitResult(cmd.JSON, ExitInvalidPlan, RunSummary{Status: "invalid_plan", ExitCode: ExitInvalidPlan, Errors: []string{"--wall-budget must be > 0"}}, baseRedactor, stdout, stderr)
+	}
+	if cmd.MaxSteps < 0 {
+		return emitResult(cmd.JSON, ExitInvalidPlan, RunSummary{Status: "invalid_plan", ExitCode: ExitInvalidPlan, Errors: []string{"--max-steps must be >= 0"}}, baseRedactor, stdout, stderr)
+	}
 	cwd, _ := os.Getwd()
 	repoRoot, rerr := workspace.RepoRoot(sigCtx, cwd)
 	if rerr != nil {
@@ -293,17 +338,16 @@ func runPlanCmd(sigCtx context.Context, cmd RunCmd, stdout, stderr io.Writer) in
 	if err != nil {
 		return emitResult(cmd.JSON, ExitInfra, RunSummary{Status: "infra_error", ExitCode: ExitInfra, Message: err.Error()}, baseRedactor, stdout, stderr)
 	}
+	if apiKey, kerr := cfg.ResolveAPIKey(); kerr == nil && apiKey != "" {
+		baseRedactor = redact.NewFromEnv(apiKey)
+	}
 	coord, err := newCoordinator(cfg, stderr)
 	if err != nil {
 		return emitResult(cmd.JSON, ExitInfra, RunSummary{Status: "infra_error", ExitCode: ExitInfra, Message: err.Error()}, baseRedactor, stdout, stderr)
 	}
 	defer func() { _ = coord.close() }()
 
-	wallBudget := cmd.WallBudget
-	if wallBudget <= 0 {
-		wallBudget = 100 * time.Second
-	}
-	wallCtx, cancel := context.WithTimeout(sigCtx, wallBudget)
+	wallCtx, cancel := context.WithTimeout(sigCtx, cmd.WallBudget)
 	defer cancel()
 
 	resolvedRepo := ""
@@ -316,6 +360,12 @@ func runPlanCmd(sigCtx context.Context, cmd RunCmd, stdout, stderr io.Writer) in
 
 func runResumeCmd(sigCtx context.Context, cmd ResumeCmd, stdout, stderr io.Writer) int {
 	baseRedactor := redact.NewFromEnv()
+	if cmd.WallBudget <= 0 {
+		return emitResult(cmd.JSON, ExitInvalidPlan, RunSummary{Status: "invalid_plan", ExitCode: ExitInvalidPlan, Errors: []string{"--wall-budget must be > 0"}}, baseRedactor, stdout, stderr)
+	}
+	if cmd.ExtendBudget < 0 {
+		return emitResult(cmd.JSON, ExitInvalidPlan, RunSummary{Status: "invalid_plan", ExitCode: ExitInvalidPlan, Errors: []string{"--extend-budget must be >= 0"}}, baseRedactor, stdout, stderr)
+	}
 	cwd, _ := os.Getwd()
 	repoRoot, rerr := workspace.RepoRoot(sigCtx, cwd)
 	if rerr != nil {
@@ -325,17 +375,16 @@ func runResumeCmd(sigCtx context.Context, cmd ResumeCmd, stdout, stderr io.Write
 	if err != nil {
 		return emitResult(cmd.JSON, ExitInfra, RunSummary{Status: "infra_error", ExitCode: ExitInfra, Message: err.Error()}, baseRedactor, stdout, stderr)
 	}
+	if apiKey, kerr := cfg.ResolveAPIKey(); kerr == nil && apiKey != "" {
+		baseRedactor = redact.NewFromEnv(apiKey)
+	}
 	coord, err := newCoordinator(cfg, stderr)
 	if err != nil {
 		return emitResult(cmd.JSON, ExitInfra, RunSummary{Status: "infra_error", ExitCode: ExitInfra, Message: err.Error()}, baseRedactor, stdout, stderr)
 	}
 	defer func() { _ = coord.close() }()
 
-	wallBudget := cmd.WallBudget
-	if wallBudget <= 0 {
-		wallBudget = 100 * time.Second
-	}
-	wallCtx, cancel := context.WithTimeout(sigCtx, wallBudget)
+	wallCtx, cancel := context.WithTimeout(sigCtx, cmd.WallBudget)
 	defer cancel()
 
 	code, payload := coord.resumeRun(wallCtx, sigCtx, cmd.RunID, cmd.Plan, cmd.ExtendBudget)
@@ -349,6 +398,10 @@ func runInspect(ctx context.Context, cmd InspectCmd, stdout, stderr io.Writer) i
 	}
 	redactor := redact.NewFromEnv(apiKey)
 
+	if cmd.Attempt < 0 {
+		return emitResult(cmd.JSON, ExitInvalidPlan, RunSummary{Status: "invalid_plan", ExitCode: ExitInvalidPlan, Errors: []string{"--attempt must be >= 0"}}, redactor, stdout, stderr)
+	}
+
 	dbPath, err := config.StateDBPath()
 	if err != nil {
 		return emitResult(cmd.JSON, ExitInfra, RunSummary{Status: "infra_error", ExitCode: ExitInfra, Message: err.Error()}, redactor, stdout, stderr)
@@ -361,7 +414,10 @@ func runInspect(ctx context.Context, cmd InspectCmd, stdout, stderr io.Writer) i
 
 	runRow, err := db.GetRun(ctx, cmd.RunID)
 	if err != nil {
-		return emitResult(cmd.JSON, ExitInvalidPlan, RunSummary{Status: "not_found", ExitCode: ExitInvalidPlan, Errors: []string{err.Error()}}, redactor, stdout, stderr)
+		if errors.Is(err, store.ErrNotFound) {
+			return emitResult(cmd.JSON, ExitInvalidPlan, RunSummary{Status: "not_found", ExitCode: ExitInvalidPlan, Errors: []string{err.Error()}}, redactor, stdout, stderr)
+		}
+		return emitResult(cmd.JSON, ExitInfra, RunSummary{Status: "infra_error", ExitCode: ExitInfra, Message: err.Error()}, redactor, stdout, stderr)
 	}
 	attempts, err := db.ListAttemptsForRun(ctx, cmd.RunID)
 	if err != nil {
@@ -375,29 +431,82 @@ func runInspect(ctx context.Context, cmd InspectCmd, stdout, stderr io.Writer) i
 			break
 		}
 	}
+	if cmd.Attempt > 0 && target == nil {
+		msg := fmt.Sprintf("attempt %d not found for run %s", cmd.Attempt, cmd.RunID)
+		if len(attempts) == 0 {
+			msg = fmt.Sprintf("attempt %d not found (run %s has no attempts yet)", cmd.Attempt, cmd.RunID)
+		}
+		return emitResult(cmd.JSON, ExitInvalidPlan, RunSummary{
+			RunID:    runRow.RunID,
+			Status:   "not_found",
+			ExitCode: ExitInvalidPlan,
+			Errors:   []string{msg},
+		}, redactor, stdout, stderr)
+	}
 
 	page := max(cmd.Page, 1)
 	pageSize := min(max(cmd.PageSize, 10), 400)
 	var contentLines []string
 	var totalLines int
+	var totalPages int
 	var reportExcerpt string
+	var diffErrMsg, reportErrMsg string
+	var selectedAttempt int
+	var selectedOutcome string
 	if target != nil {
-		if target.DiffPath != nil {
+		selectedAttempt = target.AttemptNum
+		selectedOutcome = target.Outcome
+		if target.DiffPath != nil && *target.DiffPath != "" {
 			if raw, rerr := os.ReadFile(*target.DiffPath); rerr == nil {
 				all := strings.Split(redactor.RedactString(string(raw)), "\n")
 				totalLines = len(all)
+				totalPages = (totalLines + pageSize - 1) / pageSize
 				start := (page - 1) * pageSize
 				if start < len(all) {
 					end := min(start+pageSize, len(all))
 					contentLines = all[start:end]
 				}
+			} else {
+				diffErrMsg = redactor.RedactString(rerr.Error())
 			}
 		}
-		if target.ReportPath != nil {
+		if target.ReportPath != nil && *target.ReportPath != "" {
 			if raw, rerr := os.ReadFile(*target.ReportPath); rerr == nil {
 				reportExcerpt = clampBytes(redactor.RedactString(string(raw)), 2048)
+			} else {
+				reportErrMsg = redactor.RedactString(rerr.Error())
 			}
 		}
+	}
+
+	diffExcerpt := strings.Join(contentLines, "\n")
+	excerptTruncated := false
+	if len(diffExcerpt) > 7000 {
+		diffExcerpt = clampBytes(diffExcerpt, 7000)
+		excerptTruncated = true
+	}
+
+	if !cmd.JSON {
+		_, _ = fmt.Fprintf(stdout, "run_id=%s status=%s branch=%s rev=%d active_step=%d attempts=%d\n",
+			redactor.RedactString(runRow.RunID), runRow.Status, redactor.RedactString(runRow.BranchName),
+			runRow.CurrentRevision, runRow.ActiveStepIndex, len(attempts))
+		if target != nil {
+			_, _ = fmt.Fprintf(stdout, "attempt=%d outcome=%s page=%d/%d page_size=%d lines=%d\n",
+				selectedAttempt, selectedOutcome, page, max(totalPages, 1), pageSize, totalLines)
+		}
+		if diffErrMsg != "" {
+			_, _ = fmt.Fprintf(stdout, "diff_error: %s\n", diffErrMsg)
+		}
+		if reportErrMsg != "" {
+			_, _ = fmt.Fprintf(stdout, "report_error: %s\n", reportErrMsg)
+		}
+		if diffExcerpt != "" {
+			_, _ = fmt.Fprintln(stdout, diffExcerpt)
+		}
+		if reportExcerpt != "" {
+			_, _ = fmt.Fprintf(stdout, "report:\n%s\n", reportExcerpt)
+		}
+		return ExitOK
 	}
 
 	payload := map[string]any{
@@ -407,15 +516,27 @@ func runInspect(ctx context.Context, cmd InspectCmd, stdout, stderr io.Writer) i
 		"revision":       runRow.CurrentRevision,
 		"active_step":    runRow.ActiveStepIndex,
 		"attempt_cnt":    len(attempts),
+		"attempt_num":    selectedAttempt,
+		"outcome":        selectedOutcome,
 		"page":           page,
 		"page_size":      pageSize,
 		"total_lines":    totalLines,
-		"diff_excerpt":   strings.Join(contentLines, "\n"),
+		"total_pages":    totalPages,
+		"diff_excerpt":   diffExcerpt,
 		"report_excerpt": reportExcerpt,
 	}
-	raw, err := marshalBoundedJSON(payload, redactor)
+	if excerptTruncated {
+		payload["truncated"] = true
+	}
+	if diffErrMsg != "" {
+		payload["diff_error"] = diffErrMsg
+	}
+	if reportErrMsg != "" {
+		payload["report_error"] = reportErrMsg
+	}
+	raw, err := marshalBoundedJSONWithExit(payload, ExitOK, redactor)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "error: %s\n", redactor.RedactString(err.Error()))
 		return ExitInfra
 	}
 	_, _ = stdout.Write(raw)
@@ -427,9 +548,9 @@ func emitResult(asJSON bool, exitCode int, payload any, redactor *redact.Redacto
 		redactor = redact.NewFromEnv()
 	}
 	if asJSON {
-		raw, err := marshalBoundedJSON(payload, redactor)
+		raw, err := marshalBoundedJSONWithExit(payload, exitCode, redactor)
 		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "error: %v\n", redactor.RedactString(err.Error()))
+			_, _ = fmt.Fprintf(stderr, "error: %s\n", redactor.RedactString(err.Error()))
 			return ExitInfra
 		}
 		_, _ = stdout.Write(raw)
@@ -447,6 +568,9 @@ func emitResult(asJSON bool, exitCode int, payload any, redactor *redact.Redacto
 		if v.CurrentCommit != "" {
 			_, _ = fmt.Fprintf(stdout, " commit=%s", v.CurrentCommit[:min(len(v.CurrentCommit), 7)])
 		}
+		if v.PauseReason != "" {
+			_, _ = fmt.Fprintf(stdout, " reason=%s", redactor.RedactString(v.PauseReason))
+		}
 		_, _ = fmt.Fprintln(stdout)
 		if v.Message != "" {
 			_, _ = fmt.Fprintln(stdout, redactor.RedactString(v.Message))
@@ -454,17 +578,29 @@ func emitResult(asJSON bool, exitCode int, payload any, redactor *redact.Redacto
 		for _, e := range v.Errors {
 			_, _ = fmt.Fprintln(stdout, "  -", redactor.RedactString(e))
 		}
+		if v.NextCmd != "" {
+			_, _ = fmt.Fprintf(stdout, "next=%s\n", redactor.RedactString(v.NextCmd))
+		}
 	case EscalationPacket:
-		_, _ = fmt.Fprintf(stdout, "status=paused run_id=%s step=%s reason=%s next=%s\n",
-			redactor.RedactString(v.RunID), redactor.RedactString(v.StepID), redactor.RedactString(v.PauseReason), redactor.RedactString(v.NextCmd))
+		_, _ = fmt.Fprintf(stdout, "status=paused run_id=%s step=%s attempt=%d effort=%s reason=%s next=%s\n",
+			redactor.RedactString(v.RunID), redactor.RedactString(v.StepID), v.AttemptNum, v.ReasoningEffort,
+			redactor.RedactString(v.PauseReason), redactor.RedactString(v.NextCmd))
+		if v.DiffStat != "" {
+			_, _ = fmt.Fprintln(stdout, redactor.RedactString(v.DiffStat))
+		}
+		if v.Blocked != nil {
+			_, _ = fmt.Fprintf(stdout, "blocked=%s: %s\n", redactor.RedactString(v.Blocked.Reason), redactor.RedactString(v.Blocked.Evidence))
+		}
 		if v.ErrorTail != "" {
 			_, _ = fmt.Fprintln(stdout, redactor.RedactString(v.ErrorTail))
 		}
 	default:
-		raw, err := marshalBoundedJSON(payload, redactor)
-		if err == nil {
-			_, _ = stdout.Write(raw)
+		raw, err := marshalBoundedJSONWithExit(payload, exitCode, redactor)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "error: %s\n", redactor.RedactString(err.Error()))
+			return ExitInfra
 		}
+		_, _ = stdout.Write(raw)
 	}
 	return exitCode
 }

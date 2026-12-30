@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -21,6 +22,29 @@ import (
 )
 
 const maxErrorBodyBytes = 16 * 1024
+
+var (
+	reURLUserinfo = regexp.MustCompile(`://[^/@\s]+@`)
+	reBearerToken = regexp.MustCompile(`(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=-]+`)
+)
+
+// redactSecret removes the configured API key (and its URL-encoded form) plus
+// bearer credentials and URL userinfo from text before it can reach errors,
+// logs, or probe messages.
+func redactSecret(s, secret string) string {
+	if s == "" {
+		return s
+	}
+	if secret != "" {
+		s = strings.ReplaceAll(s, "Bearer "+secret, "Bearer [REDACTED]")
+		s = strings.ReplaceAll(s, secret, "[REDACTED]")
+		if escaped := url.QueryEscape(secret); escaped != "" && escaped != secret {
+			s = strings.ReplaceAll(s, escaped, "[REDACTED]")
+		}
+	}
+	s = reBearerToken.ReplaceAllString(s, "Bearer [REDACTED]")
+	return reURLUserinfo.ReplaceAllString(s, "://[REDACTED]@")
+}
 
 // ClientConfig holds settings for connecting to an OpenAI-compatible endpoint.
 type ClientConfig struct {
@@ -136,35 +160,47 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	tr := &http.Transport{
 		DisableKeepAlives:     true, // ensure every request owns a dedicated socket safe to SHUT_RDWR
 		ResponseHeaderTimeout: cfg.Timeout,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			conn, err := dialer.DialContext(ctx, network, addr)
-			if err != nil {
-				return nil, err
-			}
-			if tracker, ok := ctx.Value(connTrackerKey{}).(*connTracker); ok && tracker != nil {
-				tracker.add(conn)
-			}
-			return conn, nil
-		},
-		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			raw, err := dialer.DialContext(ctx, network, addr)
-			if err != nil {
-				return nil, err
-			}
-			if tracker, ok := ctx.Value(connTrackerKey{}).(*connTracker); ok && tracker != nil {
-				tracker.add(raw)
-			}
-			host, _, err := net.SplitHostPort(addr)
-			if err != nil {
-				host = addr
-			}
-			tlsConn := tls.Client(raw, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
-			if err := tlsConn.HandshakeContext(ctx); err != nil {
-				shutdownAndClose(raw)
-				return nil, err
-			}
-			return tlsConn, nil
-		},
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+	}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if tracker, ok := ctx.Value(connTrackerKey{}).(*connTracker); ok && tracker != nil {
+			tracker.add(conn)
+		}
+		return conn, nil
+	}
+	tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		raw, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if tracker, ok := ctx.Value(connTrackerKey{}).(*connTracker); ok && tracker != nil {
+			tracker.add(raw)
+		}
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			host = addr
+		}
+		baseCfg := tr.TLSClientConfig
+		if baseCfg == nil {
+			baseCfg = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		tlsCfg := baseCfg.Clone()
+		if tlsCfg.ServerName == "" {
+			tlsCfg.ServerName = host
+		}
+		if tlsCfg.MinVersion == 0 {
+			tlsCfg.MinVersion = tls.VersionTLS12
+		}
+		tlsConn := tls.Client(raw, tlsCfg)
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			shutdownAndClose(raw)
+			return nil, err
+		}
+		return tlsConn, nil
 	}
 
 	return &Client{
@@ -282,7 +318,7 @@ func (c *Client) MarshalRequestBody(req ChatRequest) ([]byte, error) {
 	body := wireChatRequest{
 		Model:              model,
 		Messages:           msgs,
-		Tools:              req.Tools,
+		Tools:              SortTools(req.Tools),
 		Stream:             true,
 		StreamOptions:      wireStreamOptions{IncludeUsage: true},
 		MaxTokens:          maxTokens,
@@ -344,7 +380,7 @@ func (c *Client) StreamChat(ctx context.Context, req ChatRequest) (*ChatResponse
 		if reqCtx.Err() != nil {
 			return nil, fmt.Errorf("inference stream cancelled: %w", reqCtx.Err())
 		}
-		return nil, fmt.Errorf("send inference request: %w", err)
+		return nil, fmt.Errorf("send inference request: %s", redactSecret(err.Error(), c.cfg.APIKey))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -352,8 +388,8 @@ func (c *Client) StreamChat(ctx context.Context, req ChatRequest) (*ChatResponse
 		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 		return nil, &APIError{
 			StatusCode: resp.StatusCode,
-			Endpoint:   c.endpoint,
-			Body:       strings.TrimSpace(string(bodyBytes)),
+			Endpoint:   redactSecret(c.endpoint, c.cfg.APIKey),
+			Body:       strings.TrimSpace(redactSecret(string(bodyBytes), c.cfg.APIKey)),
 		}
 	}
 
@@ -362,7 +398,7 @@ func (c *Client) StreamChat(ctx context.Context, req ChatRequest) (*ChatResponse
 		if reqCtx.Err() != nil {
 			return nil, fmt.Errorf("inference stream cancelled: %w", reqCtx.Err())
 		}
-		return nil, err
+		return nil, fmt.Errorf("%s", redactSecret(err.Error(), c.cfg.APIKey))
 	}
 	out.Latency = time.Since(start)
 	return out, nil
@@ -382,7 +418,7 @@ func (c *Client) Probe(ctx context.Context) ProbeResult {
 			},
 		},
 	}
-	maxOut := 256
+	maxOut := 1024
 	resp, err := c.StreamChat(ctx, ChatRequest{
 		Messages: []Message{
 			{Role: "user", Content: "Call the ping tool with {\"ok\": true}."},
@@ -396,7 +432,7 @@ func (c *Client) Probe(ctx context.Context) ProbeResult {
 		return ProbeResult{
 			OK:      false,
 			Latency: elapsed,
-			Message: err.Error(),
+			Message: redactSecret(err.Error(), c.cfg.APIKey),
 		}
 	}
 	toolSeen := len(resp.ToolCalls) > 0
@@ -405,6 +441,7 @@ func (c *Client) Probe(ctx context.Context) ProbeResult {
 	if model == "" {
 		model = c.cfg.ModelID
 	}
+	model = redactSecret(model, c.cfg.APIKey)
 	if !toolSeen && resp.Content == "" && !reasoningSeen {
 		return ProbeResult{
 			OK:            false,

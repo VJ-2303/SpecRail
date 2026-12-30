@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 )
@@ -136,7 +137,11 @@ func DeduplicatedErrorTail(stdout, stderr string, maxBytes int) string {
 	}
 	s := out.String()
 	if len(s) > maxBytes {
-		return s[len(s)-maxBytes:]
+		start := len(s) - maxBytes
+		for start < len(s) && !utf8.RuneStart(s[start]) {
+			start++
+		}
+		return s[start:]
 	}
 	return s
 }

@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS runs (
   pause_reason         TEXT,
   pause_summary        TEXT,
   pending_commit_json  TEXT,
-  included_paths_json  TEXT,
+  included_paths_json  TEXT,           -- JSON object (map[string]bool) of exact .worktreeinclude paths excluded from staging/snapshots
   exit_code            INTEGER,
   created_at           TEXT NOT NULL,
   updated_at           TEXT NOT NULL

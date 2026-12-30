@@ -16,6 +16,7 @@ import (
 
 const (
 	maxArchiveFiles      = 200_000
+	maxArchiveHeaders    = maxArchiveFiles * 2
 	maxArchiveTotalBytes = 2 << 30 // 2 GiB
 	maxArchiveFileBytes  = 256 << 20
 	maxGitStderrBytes    = 8192
@@ -63,6 +64,14 @@ func sanitizedGitEnv() []string {
 		"GIT_COMMON_DIR":                   true,
 		"GIT_CEILING_DIRECTORIES":          true,
 		"GIT_LITERAL_PATHSPECS":            true,
+		"GIT_ICASE_PATHSPECS":              true,
+		"GIT_GLOB_PATHSPECS":               true,
+		"GIT_NOGLOB_PATHSPECS":             true,
+		"GIT_EXTERNAL_DIFF":                true,
+		"GIT_PREFIX":                       true,
+		"GIT_ATTR_SOURCE":                  true,
+		"GIT_CONFIG_COUNT":                 true,
+		"GIT_CONFIG_PARAMETERS":            true,
 		"GIT_TERMINAL_PROMPT":              true,
 	}
 	env := os.Environ()
@@ -296,9 +305,20 @@ func copyWorktreeIncludes(ctx context.Context, repoRoot, worktreePath string, re
 
 	// Intersect .worktreeinclude matches with actually gitignored files so
 	// non-ignored untracked files are never copied as worktree includes.
-	ignoredOut, _, _, err := runGit(ctx, repoRoot, nil, "ls-files", "-z", "--others", "--ignored", "--exclude-standard")
+	// Use `git check-ignore -z --stdin` so large ignored trees (e.g. node_modules)
+	// are not crawled unnecessarily.
+	var candStdin bytes.Buffer
+	for _, p := range candidates {
+		candStdin.WriteString(p)
+		candStdin.WriteByte(0)
+	}
+	ignoredOut, _, exitCode, err := runGit(ctx, repoRoot, candStdin.Bytes(), "--no-literal-pathspecs", "check-ignore", "-z", "--stdin")
 	if err != nil {
-		return fmt.Errorf("list gitignored files: %w", err)
+		if exitCode == 1 && ctx.Err() == nil {
+			// Exit code 1 means none of the candidate paths are gitignored.
+			return nil
+		}
+		return fmt.Errorf("check gitignored .worktreeinclude files: %w", err)
 	}
 	ignoredFiles := splitNul(ignoredOut)
 	if len(ignoredFiles) == 0 {
@@ -604,7 +624,7 @@ func ArchiveCheckpoint(ctx context.Context, repoOrWorktreeDir, commitSHA, dstDir
 
 func extractTarSafe(dstRoot *Root, r io.Reader) error {
 	tr := tar.NewReader(r)
-	var fileCount int
+	var headerCount, fileCount int
 	var totalBytes int64
 
 	for {
@@ -614,6 +634,11 @@ func extractTarSafe(dstRoot *Root, r io.Reader) error {
 		}
 		if err != nil {
 			return fmt.Errorf("%w: read tar header: %w", ErrInvalidArchive, err)
+		}
+
+		headerCount++
+		if headerCount > maxArchiveHeaders {
+			return fmt.Errorf("%w: archive exceeds %d headers", ErrInvalidArchive, maxArchiveHeaders)
 		}
 
 		// Git inserts a pax global header storing the commit SHA; skip metadata headers.
@@ -680,6 +705,19 @@ func ResetToCommit(ctx context.Context, worktreeDir, commitSHA string, cleanUntr
 	if len(cleanUntracked) == 0 {
 		return nil
 	}
+	// Restrict removal strictly to files that remain untracked after hard reset
+	// so passing ChangedPaths never deletes tracked files restored by reset.
+	stdout, _, _, err := runGit(ctx, worktreeDir, nil, "ls-files", "-z", "--others", "--exclude-standard")
+	if err != nil {
+		return fmt.Errorf("list untracked after reset: %w", err)
+	}
+	untrackedSet := make(map[string]bool)
+	for _, p := range splitNul(stdout) {
+		untrackedSet[p] = true
+	}
+	if len(untrackedSet) == 0 {
+		return nil
+	}
 	root, err := OpenRoot(worktreeDir)
 	if err != nil {
 		return err
@@ -687,7 +725,7 @@ func ResetToCommit(ctx context.Context, worktreeDir, commitSHA string, cleanUntr
 	defer func() { _ = root.Close() }()
 
 	for _, rel := range cleanUntracked {
-		if isGitInternalPath(rel) {
+		if isGitInternalPath(rel) || !untrackedSet[rel] {
 			continue
 		}
 		if err := root.RemoveFile(rel); err != nil && !isNotFound(err) {

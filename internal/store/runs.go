@@ -25,6 +25,8 @@ type Run struct {
 	// PauseSummary MUST be pre-redacted by the caller (docs/plan.md Section 8).
 	PauseSummary      *string
 	PendingCommitJSON *string
+	// IncludedPathsJSON is the JSON-encoded array of .worktreeinclude
+	// allowlisted paths prepared for this run; callers own redaction.
 	IncludedPathsJSON *string
 	ExitCode          *int
 	CreatedAt         string
@@ -317,6 +319,22 @@ func (s *Store) CompleteStepCommit(ctx context.Context, runID, stepPK, acceptedC
 				ErrPendingCommitMismatch, pc.ExpectedParentSHA, pc.TreeSHA, expectedParentSHA, treeSHA)
 		}
 
+		var targetStepID string
+		var targetStepIndex int
+		if err := tx.QueryRowContext(ctx,
+			"SELECT step_id, step_index FROM step_states WHERE step_pk = ? AND run_id = ?",
+			stepPK, runID,
+		).Scan(&targetStepID, &targetStepIndex); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("step %q for run %q: %w", stepPK, runID, ErrNotFound)
+			}
+			return fmt.Errorf("read step state: %w", err)
+		}
+		if pc.StepID != targetStepID || pc.StepIndex != targetStepIndex {
+			return fmt.Errorf("%w: pending step id=%q index=%d, target step id=%q index=%d",
+				ErrPendingCommitMismatch, pc.StepID, pc.StepIndex, targetStepID, targetStepIndex)
+		}
+
 		now := nowUTC()
 		res, err := tx.ExecContext(ctx,
 			`UPDATE step_states SET status = ?, accepted_commit = ?, updated_at = ?
@@ -394,7 +412,7 @@ func (s *Store) MarkInterruptedRunsPaused(ctx context.Context, repoRoot string) 
 	var affected int64
 	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `UPDATE runs
-			SET status = ?, pause_reason = ?, exit_code = 130, updated_at = ?
+			SET status = ?, pause_reason = ?, pause_summary = NULL, exit_code = 130, updated_at = ?
 			WHERE repo_root = ? AND status IN ('preparing','running')`,
 			RunStatusPaused, PauseReasonInterrupted, nowUTC(), repoRoot,
 		)

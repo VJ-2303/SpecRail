@@ -9,9 +9,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/landlock-lsm/go-landlock/landlock"
 	"golang.org/x/sys/unix"
@@ -143,7 +143,7 @@ func runLandlockChild() error {
 	if err := json.Unmarshal(rawCfg, &cfg); err != nil {
 		return fmt.Errorf("decode config: %w", err)
 	}
-	if len(cfg.Argv) == 0 || cfg.ExpectedPPID <= 0 {
+	if len(cfg.Argv) == 0 || cfg.Argv[0] == "" || cfg.SnapshotDir == "" || cfg.ExpectedPPID <= 0 {
 		return fmt.Errorf("%w: incomplete child config", ErrLandlockFailed)
 	}
 
@@ -165,7 +165,7 @@ func runLandlockChild() error {
 		return err
 	}
 
-	rules := buildLandlockRules(cfg)
+	rules := buildLandlockRules(cfg, abi)
 	if err := llCfg.Restrict(rules...); err != nil {
 		return fmt.Errorf("%w: restrict (ABI v%d): %w", ErrLandlockFailed, abi, err)
 	}
@@ -196,7 +196,7 @@ func runLandlockChild() error {
 	return nil
 }
 
-func buildLandlockRules(cfg landlockChildConfig) []landlock.Rule {
+func buildLandlockRules(cfg landlockChildConfig, abi int) []landlock.Rule {
 	roDirSet := make(map[string]bool)
 	roFileSet := make(map[string]bool)
 
@@ -254,8 +254,8 @@ func buildLandlockRules(cfg landlockChildConfig) []landlock.Rule {
 		}
 	}
 
-	roDirs := mapKeysSorted(roDirSet)
-	roFiles := mapKeysSorted(roFileSet)
+	roDirs := sortedKeys(roDirSet)
+	roFiles := sortedKeys(roFileSet)
 
 	var rules []landlock.Rule
 	if len(roDirs) > 0 {
@@ -265,17 +265,23 @@ func buildLandlockRules(cfg landlockChildConfig) []landlock.Rule {
 		rules = append(rules, landlock.ROFiles(roFiles...))
 	}
 
-	rwDirs := make([]string, 0, 2)
+	rwDirSet := make(map[string]bool, 2)
 	for _, d := range []string{cfg.TempDir, cfg.CacheDir} {
 		if d == "" {
 			continue
 		}
 		if resolved, err := filepath.EvalSymlinks(d); err == nil {
-			rwDirs = append(rwDirs, resolved)
+			rwDirSet[resolved] = true
 		}
 	}
-	if len(rwDirs) > 0 {
-		rules = append(rules, landlock.RWDirs(rwDirs...))
+	if len(rwDirSet) > 0 {
+		rwRule := landlock.RWDirs(sortedKeys(rwDirSet)...)
+		if abi >= 2 {
+			// Allow renaming files across subdirectories within writable dirs
+			// (e.g. TMPDIR <-> RAIL_CACHE) without granting refer on read-only paths.
+			rwRule = rwRule.WithRefer()
+		}
+		rules = append(rules, rwRule)
 	}
 
 	var devFiles []string
@@ -364,7 +370,7 @@ func homeSafeEntries(home string) (roDirs, roFiles []string) {
 	visited[resolvedHome] = true
 	scanDir(resolvedHome)
 
-	return mapKeysSorted(roDirSet), mapKeysSorted(roFileSet)
+	return sortedKeys(roDirSet), sortedKeys(roFileSet)
 }
 
 func lookPathInPATH(name, pathEnv string) (string, error) {
@@ -389,15 +395,6 @@ func lookPathInPATH(name, pathEnv string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("%q not found in PATH", name)
-}
-
-func mapKeysSorted(m map[string]bool) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return out
 }
 
 type landlockRunner struct {
@@ -461,10 +458,6 @@ func (r *landlockRunner) ExecIsolated(ctx context.Context, req ExecRequest) (Exe
 	if snapshotDir == "" {
 		return ExecResult{}, fmt.Errorf("%w: missing snapshot directory", ErrInvalidRequest)
 	}
-	if err := os.MkdirAll(req.CacheDir, 0o700); err != nil {
-		return ExecResult{}, fmt.Errorf("create cache dir %q: %w", req.CacheDir, err)
-	}
-
 	absSnapshot, err := filepath.Abs(snapshotDir)
 	if err != nil {
 		return ExecResult{}, fmt.Errorf("resolve snapshot dir %q: %w", snapshotDir, err)
@@ -472,6 +465,9 @@ func (r *landlockRunner) ExecIsolated(ctx context.Context, req ExecRequest) (Exe
 	absCache, err := filepath.Abs(req.CacheDir)
 	if err != nil {
 		return ExecResult{}, fmt.Errorf("resolve cache dir %q: %w", req.CacheDir, err)
+	}
+	if err := os.MkdirAll(absCache, 0o700); err != nil {
+		return ExecResult{}, fmt.Errorf("create cache dir %q: %w", absCache, err)
 	}
 
 	envMap, err := validateSandboxEnv(req.Env, absCache)
@@ -501,11 +497,17 @@ func (r *landlockRunner) ExecIsolated(ctx context.Context, req ExecRequest) (Exe
 	if err != nil {
 		return ExecResult{}, fmt.Errorf("marshal landlock config: %w", err)
 	}
+	if len(cfgBytes) > 1<<20 {
+		return ExecResult{}, fmt.Errorf("%w: landlock config exceeds 1 MiB limit", ErrInvalidRequest)
+	}
 
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return ExecResult{}, fmt.Errorf("create config pipe: %w", err)
 	}
+	var closePROnce sync.Once
+	closePR := func() { closePROnce.Do(func() { _ = pr.Close() }) }
+
 	writeDone := make(chan error, 1)
 	go func() {
 		_, wErr := pw.Write(cfgBytes)
@@ -530,41 +532,18 @@ func (r *landlockRunner) ExecIsolated(ctx context.Context, req ExecRequest) (Exe
 		maxOut = DefaultMaxOutputBytes
 	}
 
-	outcome, runErr := r.reaper.run(ctx, cmd, limits.Timeout, maxOut, func() {
-		_ = pr.Close()
-	})
+	outcome, runErr := r.reaper.run(ctx, cmd, limits.Timeout, maxOut, closePR)
+	// Ensure pr is closed before waiting so the writer goroutine can never block
+	// even if reaper.run returned early before spawning the child.
+	closePR()
 	writeErr := <-writeDone
 	if runErr != nil {
-		return ExecResult{
-			ExitCode: outcome.exitCode,
-			Stdout:   outcome.stdout,
-			Stderr:   outcome.stderr,
-			TimedOut: outcome.timedOut,
-			Backend:  BackendLandlock,
-			Duration: outcome.duration,
-		}, runErr
+		return outcomeToExecResult(outcome, BackendLandlock), runErr
 	}
 	if writeErr != nil && outcome.exitCode == 0 {
-		return ExecResult{
-			ExitCode: outcome.exitCode,
-			Stdout:   outcome.stdout,
-			Stderr:   outcome.stderr,
-			TimedOut: outcome.timedOut,
-			Backend:  BackendLandlock,
-			Duration: outcome.duration,
-		}, fmt.Errorf("write landlock config pipe: %w", writeErr)
+		return outcomeToExecResult(outcome, BackendLandlock), fmt.Errorf("write landlock config pipe: %w", writeErr)
 	}
-
-	return ExecResult{
-		ExitCode:  outcome.exitCode,
-		Stdout:    outcome.stdout,
-		Stderr:    outcome.stderr,
-		TimedOut:  outcome.timedOut,
-		OOMKilled: outcome.oomKilled,
-		Signal:    outcome.signal,
-		Backend:   BackendLandlock,
-		Duration:  outcome.duration,
-	}, nil
+	return outcomeToExecResult(outcome, BackendLandlock), nil
 }
 
 func buildSandboxEnvSlice(homeDir, tmpDir, cacheDir string, extra map[string]string) []string {
@@ -575,12 +554,7 @@ func buildSandboxEnvSlice(homeDir, tmpDir, cacheDir string, extra map[string]str
 		"XDG_CACHE_HOME=" + cacheDir,
 		"RAIL_CACHE=" + cacheDir,
 	}
-	keys := make([]string, 0, len(extra))
-	for k := range extra {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
+	for _, k := range sortedKeys(extra) {
 		out = append(out, k+"="+extra[k])
 	}
 	return out

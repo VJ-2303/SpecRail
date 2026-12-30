@@ -253,7 +253,7 @@ func resolveToolCallIndex(tc sseToolCallDelta, builders map[int]*toolCallBuilder
 		unnamedRepeat := tc.ID == "" && tc.Function.Name != "" && (cur.args.Len() > 0 || cur.name != "")
 		newID := tc.ID != "" && cur.id != "" && tc.ID != cur.id
 		newName := tc.Function.Name != "" && cur.name != "" && tc.Function.Name != cur.name
-		if unnamedRepeat || newID || newName || (cur.id != "" && tc.ID != "" && cur.args.Len() > 0) {
+		if unnamedRepeat || newID || newName {
 			idx := *nextSeqIdx
 			*nextSeqIdx++
 			*activeIdx = idx

@@ -143,14 +143,6 @@ func secretForms(secret string) []string {
 	forms := []string{secret}
 	if escaped, err := marshalJSONStringContent(secret, true); err == nil && escaped != secret {
 		forms = append(forms, escaped)
-		unescaped := strings.NewReplacer(
-			`\u003c`, `<`, `\u003C`, `<`,
-			`\u003e`, `>`, `\u003E`, `>`,
-			`\u0026`, `&`,
-		).Replace(escaped)
-		if unescaped != escaped {
-			forms = append(forms, unescaped)
-		}
 	}
 	if plain, err := marshalJSONStringContent(secret, false); err == nil && plain != secret {
 		forms = append(forms, plain)
@@ -230,18 +222,35 @@ func (r *Redactor) longestMatchAt(s string, start int) int {
 	return best
 }
 
-// RedactStringSafeForJSON redacts s using only replacements that keep JSON
-// syntax valid: Replacement contains no quotes, backslashes, or control
-// characters.
+// RedactStringSafeForJSON redacts s while preserving JSON syntax. If s is
+// valid JSON it is redacted value-by-value and re-marshaled so patterns such
+// as truncated PEM blocks cannot consume surrounding quotes or structural
+// characters. Non-JSON input falls back to RedactString.
 func (r *Redactor) RedactStringSafeForJSON(s string) string {
+	if r == nil || s == "" {
+		return s
+	}
+	raw := []byte(s)
+	if json.Valid(raw) {
+		if out, err := r.RedactJSON(raw); err == nil {
+			return string(out)
+		}
+	}
 	return r.RedactString(s)
 }
 
 // RedactBytes redacts b and returns a new slice. Empty or nil input is
-// returned unchanged.
+// returned unchanged. Valid JSON input is redacted structurally and
+// re-marshaled so the result remains valid JSON even for patterns spanning
+// JSON string boundaries.
 func (r *Redactor) RedactBytes(b []byte) []byte {
 	if len(b) == 0 {
 		return b
+	}
+	if json.Valid(b) {
+		if out, err := r.RedactJSON(b); err == nil {
+			return out
+		}
 	}
 	return []byte(r.RedactString(string(b)))
 }

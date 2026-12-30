@@ -278,6 +278,36 @@ func TestComputeCandidateHash_Deterministic(t *testing.T) {
 	if h1 != h2 {
 		t.Fatalf("expected identical candidate hash: %s != %s", h1, h2)
 	}
+	// Sorting raw keys before cleaning made "./b.go" sort before "a.go" and
+	// produced a different order than {"a.go", "b.go"}.
+	hOrder, err := ComputeCandidateHash("ah", []string{"go", "test"}, map[string]string{"a.go": "111", "./b.go": "222"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h1 != hOrder {
+		t.Fatalf("cleaned-key ordering changed candidate hash: %s != %s", h1, hOrder)
+	}
+	hDedup, err := ComputeCandidateHash("ah", []string{"go", "test"}, map[string]string{"a.go": "111", "./a.go": "111", "b.go": "222"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h1 != hDedup {
+		t.Fatalf("duplicate normalized entries changed candidate hash: %s != %s", h1, hDedup)
+	}
+	hCollide, err := ComputeCandidateHash("ah", []string{"go", "test"}, map[string]string{"a.go": "111", "./a.go": "222", "b.go": "222"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h1 == hCollide {
+		t.Fatal("conflicting normalized entries must change candidate hash")
+	}
+	hCollide2, err := ComputeCandidateHash("ah", []string{"go", "test"}, map[string]string{"a.go": "222", "b.go": "222"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hCollide == hCollide2 {
+		t.Fatal("candidate hash must retain both values for normalized-key collisions")
+	}
 	h3, err := ComputeCandidateHash("ah", []string{"go", "test"}, map[string]string{"a.go": "111", "b.go": "<deleted>"})
 	if err != nil {
 		t.Fatal(err)
@@ -473,6 +503,28 @@ func TestValidateResumePlanRejectsDroppingActiveStep(t *testing.T) {
 	if _, ve := ApplyResumePlan(existing, &updated, 1); ve == nil {
 		t.Fatal("ApplyResumePlan accepted plan that drops active step")
 	}
+
+	// Dropping the active step while also mutating a completed step must report
+	// both violations, not stop after the first one.
+	updated2 := *existing
+	updated2.Steps = append([]Step(nil), existing.Steps[:1]...)
+	updated2.Steps[0].Objective = "Changed completed step"
+	ve = ValidateResumePlan(existing, &updated2, 1)
+	if ve == nil {
+		t.Fatal("expected dropped active + modified completed step to be rejected")
+	}
+	var sawMissingActive, sawImmutable bool
+	for _, iss := range ve.Issues {
+		switch iss.Code {
+		case "missing_active_step":
+			sawMissingActive = true
+		case "immutable_step":
+			sawImmutable = true
+		}
+	}
+	if !sawMissingActive || !sawImmutable {
+		t.Errorf("missing combined resume issues: missing_active_step=%v immutable_step=%v; got %v", sawMissingActive, sawImmutable, ve)
+	}
 }
 
 func TestValidateArgvShellHardening(t *testing.T) {
@@ -482,9 +534,32 @@ func TestValidateArgvShellHardening(t *testing.T) {
 		{"bash", "-uc", "echo hi"},
 		{"zsh", "-lce", "echo hi"},
 		{"dash", "--command", "echo hi"},
+		{"bash", "--command=echo hi"},
+		{"bash", "-o", "pipefail", "-c", "echo hi"},
+		{"bash", "-O", "extglob", "-c", "echo hi"},
+		{"bash", "--rcfile", "/tmp/rc", "-c", "echo hi"},
+		{"bash", "--rcfile=/tmp/rc", "-c", "echo hi"},
+		{"ash", "-c", "echo hi"},
+		{"mksh", "-c", "echo hi"},
+		{"csh", "-c", "echo hi"},
+		{"tcsh", "-c", "echo hi"},
+		{"yash", "-c", "echo hi"},
 		{"env", "-i", "FOO=bar", "sh", "-c", "echo hi"},
 		{"/usr/bin/env", "-u", "HOME", "bash", "-c", "echo hi"},
 		{"env", "sh", "-c", "echo hi"},
+		{"env", "-S", "echo hi"},
+		{"env", "--split-string", "echo hi"},
+		{"env", "--split-string=echo hi"},
+		{"env", "--split", "echo hi"},
+		{"env", "-iS", "echo hi"},
+		{"env", "-Sfoo"},
+		{"env", "-", "sh", "-c", "echo hi"},
+		{"env", "A-B=x", "sh", "-c", "echo hi"},
+		{"env", "-a", "fake", "sh", "-c", "echo hi"},
+		{"env", "--argv0", "fake", "sh", "-c", "echo hi"},
+		{"env", "--argv0=fake", "sh", "-c", "echo hi"},
+		{"env", "-u", "HOME", "sh", "-c", "echo hi"},
+		{"env", "-C", "/tmp", "sh", "-c", "echo hi"},
 		{"busybox", "sh", "-c", "echo hi"},
 		{"/bin/busybox", "bash", "-c", "echo hi"},
 		{"env", "FOO=1", "busybox", "sh", "-c", "echo hi"},
@@ -500,7 +575,17 @@ func TestValidateArgvShellHardening(t *testing.T) {
 	allowed := [][]string{
 		{"go", "test", "-count=1", "./..."},
 		{"bash", "scripts/verify.sh"},
+		{"bash", "scripts/test.sh", "-c", "x"},
+		{"bash", "--", "-c", "x"},
+		{"bash", "-o", "pipefail", "scripts/verify.sh"},
+		{"bash", "-O", "extglob", "scripts/verify.sh"},
+		{"bash", "--rcfile=/tmp/rc", "scripts/verify.sh"},
 		{"env", "FOO=bar", "go", "test", "./..."},
+		{"env", "-u", "HOME", "go", "test", "./..."},
+		{"env", "-C", "/tmp", "go", "test", "./..."},
+		{"env", "-a", "fake", "go", "test", "./..."},
+		{"env", "--", "bash", "scripts/verify.sh"},
+		{"env", "A-B=x", "go", "test", "./..."},
 		{"busybox", "grep", "-c", "foo", "bar"},
 	}
 	for _, argv := range allowed {
@@ -510,6 +595,14 @@ func TestValidateArgvShellHardening(t *testing.T) {
 			t.Errorf("validateArgv(%q) rejected: %v", argv, ve)
 		}
 	}
+
+	for _, argv := range [][]string{{}, {"go", ""}, {"", "test"}} {
+		ve := &ValidationError{}
+		validateArgv(argv, "$.steps[0].verify_cmd", ve)
+		if ve.empty() {
+			t.Errorf("validateArgv(%q) accepted empty executable/argument", argv)
+		}
+	}
 }
 
 func TestForbiddenEnvKeysAndValidateEnvKey(t *testing.T) {
@@ -517,8 +610,9 @@ func TestForbiddenEnvKeysAndValidateEnvKey(t *testing.T) {
 		"LD_PRELOAD", "LD_LIBRARY_PATH", "LD_NEW", "RAIL_CACHE", "RAIL_LLM_API_KEY",
 		"RAIL_API_KEY", "RAIL_ANYTHING", "_RAIL_INTERNAL", "BWRAP_FOO",
 		"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
-		"XDG_CACHE_HOME", "BASH_ENV", "ENV", "GLIBC_TUNABLES", "GCONV_PATH",
+		"XDG_CACHE_HOME", "XDG_FOO", "BASH_ENV", "ENV", "GLIBC_TUNABLES", "GCONV_PATH",
 		"HOME", "PATH", "TMPDIR",
+		"ld_preload", "xdg_foo", "rail_cache", "bash_env",
 	} {
 		if !isForbiddenEnvKey(key) {
 			t.Errorf("isForbiddenEnvKey(%q) = false, want true", key)
@@ -527,7 +621,10 @@ func TestForbiddenEnvKeysAndValidateEnvKey(t *testing.T) {
 			t.Errorf("ValidateEnvKeyWithForbidden(%q) = nil, want error", key)
 		}
 	}
-	for _, key := range []string{"GOPROXY", "GOCACHE", "CGO_ENABLED", "MY_KEY"} {
+	for _, key := range []string{
+		"GOPROXY", "GOCACHE", "CGO_ENABLED", "MY_KEY",
+		"CARGO_HOME", "PYTHONPATH", "NPM_CONFIG_CACHE",
+	} {
 		if isForbiddenEnvKey(key) {
 			t.Errorf("isForbiddenEnvKey(%q) = true, want false", key)
 		}
@@ -556,22 +653,67 @@ func TestForbiddenEnvKeysAndValidateEnvKey(t *testing.T) {
 
 func TestValidateGlobPatternBroadPatterns(t *testing.T) {
 	for _, pattern := range []string{
-		"*", "**", "**/*", "**/**", "**/**/**", "*/**", "**/.*",
-		"{**/*,cmd/**}", "{*,src/**}", "{**/**,src/**}", "{a/**,**/*}",
+		"*", "**", "***", "****", "**/*", "***/*", "**/**", "**/**/**", "*/**",
+		".*", ".*/**", "**/.*", "**/.*/**",
+		"{**/*}", "{**/*,cmd/**}", "{*,src/**}", "{**/**,src/**}", "{a/**,**/*}",
+		"{**,x}/*", "{a,**/*}/**",
 	} {
 		if err := ValidateGlobPattern(pattern, true); err == nil {
 			t.Errorf("ValidateGlobPattern(%q, true) = nil, want rejection", pattern)
 		}
 	}
 	for _, pattern := range []string{
+		"**/.git/**", "foo/.git/config", "{a,.git}/**", "?git", ".git/**",
+	} {
+		err := ValidateGlobPattern(pattern, true)
+		if !errors.Is(err, ErrProtectedPath) {
+			t.Errorf("ValidateGlobPattern(%q, true) = %v, want ErrProtectedPath", pattern, err)
+		}
+	}
+	for _, pattern := range []string{
 		"internal/**", "internal/auth/*.go", "{cmd/**,docs/**}", "src/a.go",
+		"src/**/*.ts", ".github/**",
 	} {
 		if err := ValidateGlobPattern(pattern, true); err != nil {
 			t.Errorf("ValidateGlobPattern(%q, true) = %v, want nil", pattern, err)
 		}
 	}
 	// Broad patterns remain allowed for protected_globs (non-writable).
-	if err := ValidateGlobPattern("**/*", false); err != nil {
-		t.Errorf("ValidateGlobPattern(\"**/*\", false) = %v, want nil", err)
+	for _, pattern := range []string{"**/*", ".*", "**/.git/**"} {
+		if err := ValidateGlobPattern(pattern, false); err != nil {
+			t.Errorf("ValidateGlobPattern(%q, false) = %v, want nil", pattern, err)
+		}
+	}
+
+	for _, rel := range []string{"foo/.git/config", ".git", "foo/.git"} {
+		if err := ValidateConcretePath(rel); !errors.Is(err, ErrProtectedPath) {
+			t.Errorf("ValidateConcretePath(%q) = %v, want ErrProtectedPath", rel, err)
+		}
+	}
+	pe, err := NewPolicyEngine(Step{
+		ID:            "s1",
+		WritableGlobs: []string{"foo/**"},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine: %v", err)
+	}
+	if err := pe.AuthorizeWrite("foo/.git/config"); !errors.Is(err, ErrProtectedPath) {
+		t.Errorf("AuthorizeWrite(foo/.git/config) = %v, want ErrProtectedPath", err)
+	}
+}
+
+func TestParseAndValidateRejectsTrailingTokens(t *testing.T) {
+	for _, raw := range []string{
+		validPlanJSON() + " trailing",
+		validPlanJSON() + " {}",
+		validPlanJSON() + " null",
+	} {
+		if _, ve := ParseAndValidate([]byte(raw)); ve == nil {
+			t.Errorf("ParseAndValidate accepted trailing tokens after plan JSON")
+		}
+	}
+	dup := strings.Replace(validPlanJSON(), `"goal":`, `"goal": "duplicate", "goal":`, 1)
+	if _, ve := ParseAndValidate([]byte(dup)); ve == nil {
+		t.Error("ParseAndValidate accepted duplicate goal key in full plan")
 	}
 }

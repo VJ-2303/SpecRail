@@ -323,3 +323,193 @@ func TestDetectEOLAndHashes(t *testing.T) {
 		t.Fatalf("expected different hash for different assignmentHash")
 	}
 }
+
+func TestReadLinesEdgeCases(t *testing.T) {
+	root, err := OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	// Empty file.
+	if err := root.WriteFileAtomic("empty.txt", nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := root.ReadLines("empty.txt", 1, 0, 10, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Content != "" || res.TotalLines != 0 || res.EndLine != 0 || res.EOFNewline || res.LineEnding != LineEndingNone || res.Truncated {
+		t.Fatalf("empty ReadLines = %+v", res)
+	}
+
+	// Single line without trailing newline.
+	if err := root.WriteFileAtomic("single.txt", []byte("only"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err = root.ReadLines("single.txt", 1, 0, 10, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Content != "only" || res.TotalLines != 1 || res.EndLine != 1 || res.EOFNewline || res.LineEnding != LineEndingNone {
+		t.Fatalf("single ReadLines = %+v", res)
+	}
+
+	// startLine > TotalLines.
+	res, err = root.ReadLines("single.txt", 5, 0, 10, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Content != "" || res.TotalLines != 1 || res.StartLine != 5 || res.EndLine != 0 || res.Truncated {
+		t.Fatalf("past-EOF ReadLines = %+v", res)
+	}
+
+	// endLine < startLine rejected.
+	if _, err := root.ReadLines("single.txt", 3, 2, 10, 100); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("endLine < startLine err = %v, want ErrInvalidPath", err)
+	}
+
+	// maxBytes truncates at clean line boundary across multiple lines.
+	if err := root.WriteFileAtomic("multi.txt", []byte("123456\n123456\n123456\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err = root.ReadLines("multi.txt", 1, 0, 10, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Truncated || res.Content != "123456\n" || res.EndLine != 1 || res.TotalLines != 3 {
+		t.Fatalf("clean-boundary ReadLines = %+v", res)
+	}
+
+	// maxLines truncation.
+	res, err = root.ReadLines("multi.txt", 1, 0, 2, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Truncated || res.Content != "123456\n123456\n" || res.EndLine != 2 || res.TotalLines != 3 {
+		t.Fatalf("maxLines ReadLines = %+v", res)
+	}
+
+	// MIXED line endings and binary NUL byte.
+	if err := root.WriteFileAtomic("mixed.bin", []byte("a\x00b\nc\r\nd"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err = root.ReadLines("mixed.bin", 1, 0, 10, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.LineEnding != LineEndingMixed || res.EOFNewline || res.TotalLines != 3 || res.Content != "a\x00b\nc\r\nd" {
+		t.Fatalf("mixed binary ReadLines = %+v", res)
+	}
+}
+
+func TestRootSymlinkAndErrorHardening(t *testing.T) {
+	base := t.TempDir()
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "ext.txt")
+	if err := os.WriteFile(outsideFile, []byte("ext"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(base, "dirlink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(base, "filelink")); err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := OpenRoot(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	// MkdirAll refuses intermediate symlink.
+	if err := root.MkdirAll("dirlink/sub/deep", 0o755); !errors.Is(err, ErrSymlinkEncountered) {
+		t.Fatalf("MkdirAll through symlink err = %v, want ErrSymlinkEncountered", err)
+	}
+
+	// WriteFileAtomic updates file mode cleanly and leaves no temp files on failure.
+	if err := root.WriteFileAtomic("m.sh", []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFileAtomic("m.sh", []byte("b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := root.StatFile("m.sh")
+	if err != nil || fi.Mode.Perm() != 0o755 {
+		t.Fatalf("updated mode got %+v err=%v, want 0755", fi, err)
+	}
+	if err := root.MkdirAll("adir", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFileAtomic("adir", []byte("x"), 0o644); !errors.Is(err, ErrIsDir) {
+		t.Fatalf("WriteFileAtomic onto dir err = %v, want ErrIsDir", err)
+	}
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".rail-tmp-") {
+			t.Fatalf("leftover temp file %q after failed WriteFileAtomic", e.Name())
+		}
+	}
+
+	// CopyInto refuses symlink source and symlink destination parent.
+	dstRoot, err := OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dstRoot.Close() }()
+	if err := os.Symlink(outside, filepath.Join(dstRoot.Dir(), "dstlink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.CopyInto(dstRoot, "filelink"); !errors.Is(err, ErrSymlinkEncountered) {
+		t.Fatalf("CopyInto symlink source err = %v, want ErrSymlinkEncountered", err)
+	}
+	if err := root.WriteFileAtomic("okdir/f.txt", []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dstRoot.Dir(), "okdir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.CopyInto(dstRoot, "okdir/f.txt"); !errors.Is(err, ErrSymlinkEncountered) {
+		t.Fatalf("CopyInto symlink dst parent err = %v, want ErrSymlinkEncountered", err)
+	}
+
+	// HashFiles rejects symlinks and directories.
+	if _, err := HashFiles(root, []string{"filelink"}); !errors.Is(err, ErrSymlinkEncountered) {
+		t.Fatalf("HashFiles symlink err = %v, want ErrSymlinkEncountered", err)
+	}
+	if _, err := HashFiles(root, []string{"adir"}); !errors.Is(err, ErrIsDir) {
+		t.Fatalf("HashFiles dir err = %v, want ErrIsDir", err)
+	}
+
+	// DetectEOL and NormalizeLineEndings edge cases.
+	if eol, eof := DetectEOL([]byte("\r\n")); eol != LineEndingCRLF || !eof {
+		t.Fatalf("single CRLF got (%v, %v)", eol, eof)
+	}
+	if eol, eof := DetectEOL([]byte("a\rb")); eol != LineEndingNone || eof {
+		t.Fatalf("lone CR got (%v, %v)", eol, eof)
+	}
+	mixed := []byte("a\nb\r\nc")
+	if got := NormalizeLineEndings(mixed, LineEndingMixed); !bytes.Equal(got, mixed) {
+		t.Fatalf("NormalizeLineEndings mixed modified input: %q", got)
+	}
+	if got := NormalizeLineEndings([]byte("a\r\r\nb"), LineEndingCRLF); string(got) != "a\r\r\nb" {
+		t.Fatalf("NormalizeLineEndings CRLF altered CRCRLF: %q", got)
+	}
+
+	// AcquireLock refuses symlink at lockPath and empty path.
+	if _, err := AcquireLock(""); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("AcquireLock empty err = %v, want ErrInvalidPath", err)
+	}
+	lockLink := filepath.Join(t.TempDir(), "repo.lock")
+	if err := os.Symlink(outsideFile, lockLink); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := AcquireLock(lockLink); err == nil {
+		_ = l.Release()
+		t.Fatalf("expected AcquireLock to refuse symlink lockPath")
+	}
+}

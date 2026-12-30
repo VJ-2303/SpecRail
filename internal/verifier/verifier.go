@@ -85,6 +85,11 @@ func (v *Verifier) MaterializeOracleTests(ctx context.Context) (map[string]strin
 			}
 			return nil, fmt.Errorf("%w: existing untracked file %s conflicts with oracle test", workspace.ErrOracleOverwrite, clean)
 		} else if !errors.Is(err, workspace.ErrNotFound) {
+			if errors.Is(err, workspace.ErrOutputTooLarge) ||
+				errors.Is(err, workspace.ErrIsDir) ||
+				errors.Is(err, workspace.ErrSymlinkEncountered) {
+				return nil, fmt.Errorf("%w: existing oracle path %s conflicts: %v", workspace.ErrOracleOverwrite, clean, err)
+			}
 			return nil, fmt.Errorf("inspect oracle path %s: %w", clean, err)
 		}
 
@@ -103,9 +108,18 @@ func (v *Verifier) RunPreEdit(ctx context.Context) (*GateResult, error) {
 	start := time.Now()
 	protectedHashes, err := v.MaterializeOracleTests(ctx)
 	if err != nil {
+		if errors.Is(err, workspace.ErrOracleOverwrite) {
+			return &GateResult{
+				Outcome:     OutcomeFailed,
+				PauseReason: PauseOracleConflict,
+				ErrorTail:   err.Error(),
+				ErrorHash:   NormalizeErrorHash(v.cfg.Step.VerifyCmd, err.Error()),
+				Duration:    time.Since(start),
+			}, nil
+		}
 		return &GateResult{
 			Outcome:     OutcomeInfraError,
-			PauseReason: PauseOracleConflict,
+			PauseReason: PauseInfraUnavailable,
 			ErrorTail:   err.Error(),
 			Duration:    time.Since(start),
 		}, err
@@ -260,19 +274,19 @@ func (v *Verifier) RunGate(ctx context.Context, commandID string, timeoutOverrid
 		return nil, fmt.Errorf("compute candidate hash: %w", err)
 	}
 
-	if commandID == "" || commandID == "verify" {
-		if v.cfg.LookupCache != nil {
-			if cached, hit, err := v.cfg.LookupCache(ctx, v.cfg.AssignmentHash, candHash); err != nil {
-				return nil, fmt.Errorf("lookup cached attempt: %w", err)
-			} else if hit && cached != nil {
-				cp := *cached
-				cp.FromCache = true
-				cp.ChangedPaths = effectiveChanged
-				cp.CandidateHash = candHash
-				cp.RegressionRan = runRegressionAfter
-				cp.Duration = time.Since(start)
-				return &cp, nil
-			}
+	if v.cfg.LookupCache != nil {
+		if cached, hit, err := v.cfg.LookupCache(ctx, v.cfg.AssignmentHash, candHash); err != nil {
+			return nil, fmt.Errorf("lookup cached attempt: %w", err)
+		} else if hit && cached != nil {
+			cp := *cached
+			cp.FromCache = true
+			cp.ChangedPaths = effectiveChanged
+			cp.CandidateHash = candHash
+			// Only full verify runs regression after verify_cmd. Preserve the cached
+			// value for full verify instead of claiming regression ran for failures.
+			cp.RegressionRan = cp.RegressionRan && runRegressionAfter
+			cp.Duration = time.Since(start)
+			return &cp, nil
 		}
 	}
 
@@ -302,6 +316,10 @@ func (v *Verifier) RunGate(ctx context.Context, commandID string, timeoutOverrid
 
 	gateOut, err := v.runCommandWithControlProbe(ctx, snapRoot, primaryCmd, limits, effectiveChanged, candHash)
 	if err != nil {
+		if gateOut != nil {
+			gateOut.Duration = time.Since(start)
+			return gateOut, err
+		}
 		return nil, err
 	}
 	gateOut.Duration = time.Since(start)
@@ -310,6 +328,11 @@ func (v *Verifier) RunGate(ctx context.Context, commandID string, timeoutOverrid
 		gateOut.RegressionRan = true
 		regOut, err := v.runCommandWithControlProbe(ctx, snapRoot, v.cfg.Step.RegressionCmd, limits, effectiveChanged, candHash)
 		if err != nil {
+			if regOut != nil {
+				regOut.RegressionRan = true
+				regOut.Duration = time.Since(start)
+				return regOut, err
+			}
 			return nil, err
 		}
 		if regOut.Outcome != OutcomePassed {
@@ -452,8 +475,9 @@ func (v *Verifier) runCommandWithControlProbe(
 	return out, nil
 }
 
-// RunControlProbe extracts CheckpointSHA via git archive into a clean temp
-// directory and runs argv inside the sandbox.
+// RunControlProbe extracts CheckpointSHA into a clean temp directory (via a
+// temporary index with read-tree + checkout-index to bypass .gitattributes
+// export-ignore/export-subst) and runs argv inside the sandbox.
 func (v *Verifier) RunControlProbe(ctx context.Context, argv []string, limits sandbox.Limits) (sandbox.ExecResult, error) {
 	baseDir, err := os.MkdirTemp("", "rail-control-probe-*")
 	if err != nil {
@@ -489,6 +513,9 @@ func (v *Verifier) RunControlProbe(ctx context.Context, argv []string, limits sa
 }
 
 func extractCommitStrict(ctx context.Context, repoDir, commitSHA, dstDir string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Use a temporary index with read-tree + checkout-index instead of git archive
 	// so repository .gitattributes (export-ignore/export-subst) cannot hide or alter baseline files.
 	idxFile, err := os.CreateTemp("", "rail-probe-idx-*")
@@ -500,11 +527,14 @@ func extractCommitStrict(ctx context.Context, repoDir, commitSHA, dstDir string)
 	_ = os.Remove(idxPath) // git read-tree creates the index file fresh
 	defer func() { _ = os.Remove(idxPath) }()
 
-	env := append(os.Environ(), "GIT_INDEX_FILE="+idxPath, "GIT_TERMINAL_PROMPT=0")
+	env := sanitizedProbeGitEnv(idxPath)
 	rt := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "read-tree", commitSHA)
 	rt.Dir = repoDir
 	rt.Env = env
 	if out, err := rt.CombinedOutput(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("git read-tree: %w", ctxErr)
+		}
 		return fmt.Errorf("git read-tree: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 
@@ -512,9 +542,45 @@ func extractCommitStrict(ctx context.Context, repoDir, commitSHA, dstDir string)
 	co.Dir = repoDir
 	co.Env = env
 	if out, err := co.CombinedOutput(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("git checkout-index: %w", ctxErr)
+		}
 		return fmt.Errorf("git checkout-index: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+func sanitizedProbeGitEnv(indexPath string) []string {
+	blocked := map[string]bool{
+		"GIT_DIR":                          true,
+		"GIT_WORK_TREE":                    true,
+		"GIT_INDEX_FILE":                   true,
+		"GIT_OBJECT_DIRECTORY":             true,
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES": true,
+		"GIT_COMMON_DIR":                   true,
+		"GIT_CEILING_DIRECTORIES":          true,
+		"GIT_LITERAL_PATHSPECS":            true,
+		"GIT_ICASE_PATHSPECS":              true,
+		"GIT_GLOB_PATHSPECS":               true,
+		"GIT_NOGLOB_PATHSPECS":             true,
+		"GIT_EXTERNAL_DIFF":                true,
+		"GIT_PREFIX":                       true,
+		"GIT_ATTR_SOURCE":                  true,
+		"GIT_CONFIG_COUNT":                 true,
+		"GIT_CONFIG_PARAMETERS":            true,
+		"GIT_TERMINAL_PROMPT":              true,
+	}
+	env := os.Environ()
+	out := make([]string, 0, len(env)+3)
+	for _, entry := range env {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok || blocked[key] {
+			continue
+		}
+		out = append(out, entry)
+	}
+	out = append(out, "GIT_TERMINAL_PROMPT=0", "GIT_LITERAL_PATHSPECS=1", "GIT_INDEX_FILE="+indexPath)
+	return out
 }
 
 func (v *Verifier) buildTempSnapshot(ctx context.Context) (string, *workspace.Root, error) {

@@ -2,12 +2,14 @@ package verifier
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"rail/internal/plan"
 	"rail/internal/sandbox"
@@ -357,5 +359,342 @@ func TestRunGate_DeletedOracleAndRegressionCacheIsolation(t *testing.T) {
 	delRes, err := v.RunGate(context.Background(), "", 0)
 	if err != nil || delRes.PauseReason != PauseScopeViolation {
 		t.Fatalf("expected scope_violation on deleted oracle test, got %+v err=%v", delRes, err)
+	}
+}
+
+func TestDeduplicatedErrorTailUTF8Safe(t *testing.T) {
+	input := strings.Repeat("é", 200)
+	for maxBytes := 20; maxBytes <= 80; maxBytes++ {
+		got := DeduplicatedErrorTail("", input, maxBytes)
+		if len(got) > maxBytes {
+			t.Fatalf("maxBytes=%d len=%d > limit", maxBytes, len(got))
+		}
+		if !utf8.ValidString(got) {
+			t.Fatalf("maxBytes=%d produced invalid UTF-8: %q", maxBytes, got)
+		}
+	}
+}
+
+func TestMaterializeOracleTestsConflictsAndIdempotency(t *testing.T) {
+	newVerifier := func(t *testing.T, dir string, root *workspace.Root) *Verifier {
+		t.Helper()
+		step := plan.Step{
+			ID:            "s1",
+			Objective:     "o",
+			WritableGlobs: []string{"src.go"},
+			VerifyCmd:     []string{"go", "test"},
+			OracleTests:   []plan.OracleTest{{Path: "oracle_test.go", Content: "package p\n// oracle\n"}},
+		}
+		pe, err := plan.NewPolicyEngine(step)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ah, _ := plan.ComputeAssignmentHash(step)
+		v, err := New(Config{
+			WorktreeRoot:   root,
+			Policy:         pe,
+			Step:           step,
+			AssignmentHash: ah,
+			Sandbox: &fakeSandbox{fn: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+				return sandbox.ExecResult{ExitCode: 0}, nil
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+
+	t.Run("missing then idempotent", func(t *testing.T) {
+		dir, _, root := initTestRepo(t, map[string]string{"src.go": "package p\n"})
+		v := newVerifier(t, dir, root)
+		for i := 0; i < 2; i++ {
+			if _, err := v.MaterializeOracleTests(context.Background()); err != nil {
+				t.Fatalf("materialize call %d: %v", i+1, err)
+			}
+		}
+		got, err := os.ReadFile(filepath.Join(dir, "oracle_test.go"))
+		if err != nil || string(got) != "package p\n// oracle\n" {
+			t.Fatalf("oracle content=%q err=%v", got, err)
+		}
+	})
+
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, path string)
+	}{
+		{
+			name: "modified",
+			setup: func(t *testing.T, path string) {
+				if err := os.WriteFile(path, []byte("package p\n// different\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "oversized",
+			setup: func(t *testing.T, path string) {
+				if err := os.WriteFile(path, []byte(strings.Repeat("x", 4096)), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "directory",
+			setup: func(t *testing.T, path string) {
+				if err := os.Mkdir(path, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "symlink",
+			setup: func(t *testing.T, path string) {
+				target := filepath.Join(t.TempDir(), "target.go")
+				if err := os.WriteFile(target, []byte("package p\n// oracle\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, path); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, _, root := initTestRepo(t, map[string]string{"src.go": "package p\n"})
+			v := newVerifier(t, dir, root)
+			path := filepath.Join(dir, "oracle_test.go")
+			tc.setup(t, path)
+			_, err := v.MaterializeOracleTests(context.Background())
+			if !errors.Is(err, workspace.ErrOracleOverwrite) {
+				t.Fatalf("expected ErrOracleOverwrite, got %v", err)
+			}
+
+			gr, preErr := v.RunPreEdit(context.Background())
+			if preErr != nil {
+				t.Fatalf("RunPreEdit returned error on oracle conflict: %v", preErr)
+			}
+			if gr == nil || gr.Outcome != OutcomeFailed || gr.PauseReason != PauseOracleConflict {
+				t.Fatalf("expected failed oracle_conflict gate, got %+v", gr)
+			}
+		})
+	}
+}
+
+func TestPreEditAbnormalExitOutcomes(t *testing.T) {
+	dir, sha, root := initTestRepo(t, map[string]string{"src.go": "package p\n"})
+	step := plan.Step{
+		ID:            "s1",
+		Objective:     "o",
+		WritableGlobs: []string{"src.go"},
+		VerifyCmd:     []string{"go", "test"},
+		OracleTests:   []plan.OracleTest{{Path: "oracle_test.go", Content: "package p\n"}},
+	}
+	pe, err := plan.NewPolicyEngine(step)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ah, _ := plan.ComputeAssignmentHash(step)
+
+	cases := []struct {
+		name string
+		res  sandbox.ExecResult
+	}{
+		{name: "timeout", res: sandbox.ExecResult{ExitCode: -1, TimedOut: true, Stderr: "timeout"}},
+		{name: "oom", res: sandbox.ExecResult{ExitCode: -1, OOMKilled: true, Stderr: "oom"}},
+		{name: "signal", res: sandbox.ExecResult{ExitCode: -1, Signal: "SIGKILL", Stderr: "killed"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := tc.res
+			v, err := New(Config{
+				WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+				Sandbox: &fakeSandbox{fn: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+					return res, nil
+				}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gr, err := v.RunPreEdit(context.Background())
+			if err != nil {
+				t.Fatalf("RunPreEdit: %v", err)
+			}
+			if gr.Outcome != OutcomeInfraError || gr.PauseReason != PauseInfraUnavailable {
+				t.Fatalf("unexpected gate: %+v", gr)
+			}
+			if gr.ErrorTail == "" || gr.ErrorHash == "" {
+				t.Fatalf("expected error data, got %+v", gr)
+			}
+		})
+	}
+	_ = dir
+}
+
+func TestRunGate_NewUntrackedFileDrift(t *testing.T) {
+	dir, sha, root := initTestRepo(t, map[string]string{"src.go": "package p\nvar X = 1\n"})
+	step := plan.Step{
+		ID: "s1", Objective: "o", WritableGlobs: []string{"src.go"}, VerifyCmd: []string{"go", "test"},
+	}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	if err := os.WriteFile(filepath.Join(dir, "src.go"), []byte("package p\nvar X = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	v, err := New(Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			if err := os.WriteFile(filepath.Join(dir, "created_during_verify.txt"), []byte("new"), 0o644); err != nil {
+				return sandbox.ExecResult{}, err
+			}
+			return sandbox.ExecResult{ExitCode: 0}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gr, err := v.RunGate(context.Background(), "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gr.Outcome != OutcomeInfraError || gr.PauseReason != PauseMidVerificationDrift {
+		t.Fatalf("expected mid_verification_drift, got %+v", gr)
+	}
+	if len(gr.DriftedPaths) != 1 || gr.DriftedPaths[0] != "created_during_verify.txt" {
+		t.Fatalf("unexpected drifted paths: %v", gr.DriftedPaths)
+	}
+}
+
+func TestRunGate_CacheAllCommandIDsAndRegressionRan(t *testing.T) {
+	dir, sha, root := initTestRepo(t, map[string]string{"src.go": "package p\nvar X = 1\n"})
+	step := plan.Step{
+		ID: "s1", Objective: "o", WritableGlobs: []string{"src.go"},
+		VerifyCmd: []string{"go", "test"}, RegressionCmd: []string{"go", "vet"},
+	}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	if err := os.WriteFile(filepath.Join(dir, "src.go"), []byte("package p\nvar X = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		commandID string
+		cached    GateResult
+		wantReg   bool
+	}{
+		{"", GateResult{Outcome: OutcomePassed, RegressionRan: true}, true},
+		{"verify", GateResult{Outcome: OutcomePassed, RegressionRan: true}, true},
+		{"verify_only", GateResult{Outcome: OutcomePassed, RegressionRan: true}, false},
+		{"regression", GateResult{Outcome: OutcomePassed, RegressionRan: true}, false},
+		{"", GateResult{Outcome: OutcomeFailed, RegressionRan: false}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.commandID+"/"+string(tc.cached.Outcome), func(t *testing.T) {
+			cached := tc.cached
+			lookups := 0
+			calls := 0
+			v, err := New(Config{
+				WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+				Sandbox: &fakeSandbox{fn: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+					calls++
+					return sandbox.ExecResult{ExitCode: 0}, nil
+				}},
+				LookupCache: func(context.Context, string, string) (*GateResult, bool, error) {
+					lookups++
+					cp := cached
+					return &cp, true, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gr, err := v.RunGate(context.Background(), tc.commandID, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if lookups != 1 || calls != 0 {
+				t.Fatalf("expected cache hit with 0 sandbox calls, lookups=%d calls=%d", lookups, calls)
+			}
+			if !gr.FromCache || gr.CandidateHash == "" {
+				t.Fatalf("unexpected cached gate: %+v", gr)
+			}
+			if gr.RegressionRan != tc.wantReg {
+				t.Fatalf("RegressionRan=%v want %v", gr.RegressionRan, tc.wantReg)
+			}
+		})
+	}
+}
+
+func TestExtractCommitStrictSanitizesEnvAndHonorsContext(t *testing.T) {
+	dir, sha, _ := initTestRepo(t, map[string]string{"a.txt": "hello\n"})
+	dst := t.TempDir()
+	t.Setenv("GIT_DIR", filepath.Join(dir, "nonexistent-git-dir"))
+	t.Setenv("GIT_WORK_TREE", filepath.Join(dir, "nonexistent-work-tree"))
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(dir, "nonexistent-index"))
+
+	if err := extractCommitStrict(context.Background(), dir, sha, dst); err != nil {
+		t.Fatalf("extractCommitStrict with hostile env: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dst, "a.txt"))
+	if err != nil || string(got) != "hello\n" {
+		t.Fatalf("extracted content=%q err=%v", got, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := extractCommitStrict(ctx, dir, sha, t.TempDir()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestControlProbeCancellation(t *testing.T) {
+	dir, sha, root := initTestRepo(t, map[string]string{"src.go": "package p\nvar X = 1\n"})
+	step := plan.Step{
+		ID: "s1", Objective: "o", WritableGlobs: []string{"src.go"}, VerifyCmd: []string{"go", "test"},
+	}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	if err := os.WriteFile(filepath.Join(dir, "src.go"), []byte("package p\nvar X = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	calls := 0
+	v, err := New(Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			calls++
+			return sandbox.ExecResult{ExitCode: 0}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := v.RunControlProbe(canceled, step.VerifyCmd, sandbox.DefaultLimits()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled control probe error, got %v", err)
+	}
+	if calls != 0 {
+		t.Fatalf("sandbox should not run when control probe context is canceled, calls=%d", calls)
+	}
+
+	ctx, cancelRun := context.WithCancel(context.Background())
+	vCancel, err := New(Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			calls++
+			cancelRun()
+			return sandbox.ExecResult{ExitCode: -1, TimedOut: true}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gr, err := vCancel.RunGate(ctx, "", 0)
+	if !errors.Is(err, context.Canceled) || gr == nil || gr.Outcome != OutcomeInterrupted {
+		t.Fatalf("expected interrupted gate with context.Canceled, got gr=%+v err=%v", gr, err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected only initial sandbox call before cancel, calls=%d", calls)
 	}
 }

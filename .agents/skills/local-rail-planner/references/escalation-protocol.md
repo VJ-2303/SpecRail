@@ -24,6 +24,10 @@ Do **not** call `rail inspect` unless a specific snippet needed to resolve the f
 | `max_attempts_exhausted` | Diagnose the repeated `error_hash` and `attempt_ledger`. Clarify the missing invariant/interface in the active step—or finish directly in Cloud if `< 15` lines remain. |
 | `flaky_test_detected` / `infra_unavailable` / `commit_failed` | Report the blocker to the user; do not keep retrying unchanged code. |
 | `oracle_conflict` | One or more `oracle_tests` paths conflict with a tracked or existing untracked file. Choose a new unused test filename in the updated plan. |
+| `no_change_loop` | The worker repeatedly produced no authorized file changes (`no_change`). Inspect the diff and `error_tail`; clarify the required edit or `writable_globs`, then resume once. |
+| `step_budget_exceeded` | Active step budget exhausted; progress is checkpointed (exit `5`). Resume with `rail resume <run_id> --extend-budget 300 --json --wall-budget 100s`. |
+| `wall_budget_exceeded` | Wall budget exhausted; progress is checkpointed (exit `5`). Resume with `rail resume <run_id> --json --wall-budget 100s`. |
+| `max_steps_reached` | `--max-steps` limit reached; progress is checkpointed (exit `5`). Resume with `rail resume <run_id> --json --wall-budget 100s`. |
 | `reconciliation_mismatch` / `mid_verification_drift` | Stop and report immediately; do not force-reset the worktree. |
 
 ## 3. Resume At Most Once

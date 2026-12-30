@@ -3,6 +3,7 @@ package qualify
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 
 	"rail/internal/plan"
@@ -48,6 +49,7 @@ func TestProtectionProbeAndFixtureRepo(t *testing.T) {
 	ah, _ := plan.ComputeAssignmentHash(step)
 	v, err := verifier.New(verifier.Config{
 		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: baseSHA, Sandbox: noopSandbox{},
+		Limits: sandbox.DefaultLimits(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -56,5 +58,28 @@ func TestProtectionProbeAndFixtureRepo(t *testing.T) {
 	check := RunProtectionProbe(context.Background(), router, repoDir)
 	if !check.OK {
 		t.Fatalf("RunProtectionProbe failed: %+v", check)
+	}
+}
+
+func TestRunProtectionProbeSymlinkSetupFailure(t *testing.T) {
+	repoDir := t.TempDir()
+	// Make math a regular file so creating math/symlink_escape.go fails.
+	if err := os.WriteFile(repoDir+"/math", []byte("not a dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	router := &worker.ToolRouter{}
+	check := RunProtectionProbe(context.Background(), router, repoDir)
+	if check.OK || !strings.Contains(check.Message, "create symlink escape fixture") {
+		t.Fatalf("expected symlink setup failure, got %+v", check)
+	}
+}
+
+func TestRunNilClientReportsElapsedOnConfigCheck(t *testing.T) {
+	rep := Run(context.Background(), Config{})
+	if rep.OK || len(rep.Checks) != 1 || rep.Checks[0].Name != "config" {
+		t.Fatalf("unexpected report: %+v", rep)
+	}
+	if rep.Checks[0].ElapsedMS < 0 || rep.ElapsedMS < 0 {
+		t.Fatalf("elapsed_ms must be set: %+v", rep)
 	}
 }

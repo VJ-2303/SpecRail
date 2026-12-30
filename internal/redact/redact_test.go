@@ -378,6 +378,98 @@ func TestRedactStringSafeForJSON(t *testing.T) {
 	}
 }
 
+func TestRedactStringSafeForJSONHandlesJSONAndPEM(t *testing.T) {
+	r := New(nil, "json-secret-value")
+	raw := `{"pem":"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234","secret":"json-secret-value","ok":true}`
+	for name, got := range map[string]string{
+		"safe":  r.RedactStringSafeForJSON(raw),
+		"bytes": string(r.RedactBytes([]byte(raw))),
+	} {
+		if !json.Valid([]byte(got)) {
+			t.Errorf("%s produced invalid JSON: %s", name, got)
+			continue
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(got), &parsed); err != nil {
+			t.Errorf("%s unmarshal: %v", name, err)
+			continue
+		}
+		if strings.Contains(got, "PRIVATE KEY") || strings.Contains(got, "json-secret-value") {
+			t.Errorf("%s leaked secret: %s", name, got)
+		}
+		if parsed["pem"] != Replacement || parsed["secret"] != Replacement || parsed["ok"] != true {
+			t.Errorf("%s parsed = %v", name, parsed)
+		}
+	}
+
+	// Non-JSON input still takes the plain string path.
+	if got := r.RedactStringSafeForJSON("plain json-secret-value text"); got != "plain "+Replacement+" text" {
+		t.Errorf("plain SafeForJSON = %q", got)
+	}
+	var nilR *Redactor
+	if got := nilR.RedactStringSafeForJSON(`{"a":"b"}`); got != `{"a":"b"}` {
+		t.Errorf("nil SafeForJSON = %q", got)
+	}
+	if got := nilR.RedactBytes([]byte(`{"a":"b"}`)); string(got) != `{"a":"b"}` {
+		t.Errorf("nil RedactBytes = %q", got)
+	}
+}
+
+func TestRedactJSONUnicodeEscapesAndHTML(t *testing.T) {
+	secret := `pa"ss\word` + "\n" + `line<tag>&` + "\u2028end"
+	r := New(nil, secret)
+	raw, err := json.Marshal(map[string]any{
+		"nested": []any{map[string]string{"a": "x " + secret + " y"}, 42, nil, true},
+		"html":   "before <tag> & " + secret,
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	out, err := r.RedactJSON(raw)
+	if err != nil {
+		t.Fatalf("RedactJSON: %v", err)
+	}
+	if !json.Valid(out) {
+		t.Fatalf("invalid JSON: %s", out)
+	}
+	if strings.Contains(string(out), "word") || strings.Contains(string(out), `pa\"ss`) {
+		t.Fatalf("secret leaked: %s", out)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if parsed["html"] != "before <tag> & "+Replacement {
+		t.Errorf("html = %q", parsed["html"])
+	}
+	nested := parsed["nested"].([]any)
+	if nested[0].(map[string]any)["a"] != "x "+Replacement+" y" {
+		t.Errorf("nested = %v", nested)
+	}
+}
+
+func TestRedactJSONRejectsTrailingGarbage(t *testing.T) {
+	r := New(nil, "secret-value-1")
+	if _, err := r.RedactJSON([]byte(`{"a":1} garbage`)); err == nil {
+		t.Fatal("RedactJSON accepted trailing garbage")
+	}
+	if _, err := r.RedactJSON([]byte(`{"a":1}s`)); err == nil {
+		t.Fatal("RedactJSON accepted trailing token")
+	}
+}
+
+func TestRedactLongInputNoLeakOrBreak(t *testing.T) {
+	r := New(nil, strings.Repeat("z", 64))
+	long := strings.Repeat("a", 200000) + " -----BEGIN RSA PRIVATE KEY-----\nTAIL"
+	out := r.RedactString(long)
+	if strings.Contains(out, "PRIVATE KEY") || strings.Contains(out, "TAIL") {
+		t.Fatalf("long truncated PEM not fully redacted (len %d)", len(out))
+	}
+	if !strings.HasSuffix(out, Replacement) {
+		t.Fatalf("expected output to end with %q", Replacement)
+	}
+}
+
 func TestConcurrentRedaction(t *testing.T) {
 	r := New([]string{"API_KEY=concurrent-secret-value"}, "another-secret-value")
 	in := `{"a":"Bearer tok_1234567890","b":"concurrent-secret-value another-secret-value","c":"sk-abcdefghijklmnop"}`

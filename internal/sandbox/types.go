@@ -114,6 +114,19 @@ type ExecResult struct {
 	Duration  time.Duration
 }
 
+func outcomeToExecResult(outcome execOutcome, backend Backend) ExecResult {
+	return ExecResult{
+		ExitCode:  outcome.exitCode,
+		Stdout:    outcome.stdout,
+		Stderr:    outcome.stderr,
+		TimedOut:  outcome.timedOut,
+		OOMKilled: outcome.oomKilled,
+		Signal:    outcome.signal,
+		Backend:   backend,
+		Duration:  outcome.duration,
+	}
+}
+
 // ProbeStatus represents the result level of a single environment readiness probe.
 type ProbeStatus string
 

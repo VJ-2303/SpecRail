@@ -2,11 +2,13 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"rail/internal/inference"
 	"rail/internal/plan"
@@ -405,5 +407,194 @@ func TestLoop_SameTurnVerifyThenEditInvalidatesPass(t *testing.T) {
 	res := loop.RunStep(context.Background())
 	if res.Outcome != verifier.OutcomePassed || len(client.calls) != 2 {
 		t.Fatalf("expected 2 turns after [verify, edit], got outcome=%s calls=%d", res.Outcome, len(client.calls))
+	}
+}
+
+func TestTruncateUTF8Helpers(t *testing.T) {
+	input := strings.Repeat("é", 80) // 160 bytes
+	for limit := 8; limit <= 40; limit++ {
+		prefix := truncateUTF8Prefix(input, limit, "...")
+		if len(prefix) > limit || !utf8.ValidString(prefix) || !strings.HasSuffix(prefix, "...") {
+			t.Fatalf("prefix limit=%d len=%d valid=%v value=%q", limit, len(prefix), utf8.ValidString(prefix), prefix)
+		}
+		tail := truncateUTF8Tail(input, limit)
+		if len(tail) > limit || !utf8.ValidString(tail) {
+			t.Fatalf("tail limit=%d len=%d valid=%v value=%q", limit, len(tail), utf8.ValidString(tail), tail)
+		}
+	}
+	brief := BuildRalphResetBrief(
+		plan.Step{ID: "s1", Objective: "o", VerifyCmd: []string{"go", "test"}},
+		nil, nil, "", "abcdef0123456789", input, nil,
+	)
+	if !utf8.ValidString(brief) || !strings.Contains(brief, "Deduplicated Error Tail") {
+		t.Fatalf("invalid Ralph brief: %q", brief)
+	}
+}
+
+func TestToolRouter_EditRejectsOverlappingAndReplaceContent(t *testing.T) {
+	dir, sha, root := setupWorkerRepo(t, map[string]string{"src.txt": "aaa\n"})
+	step := plan.Step{ID: "s1", Objective: "o", WritableGlobs: []string{"*.txt"}, VerifyCmd: []string{"true"}}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	v, _ := verifier.New(verifier.Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			return sandbox.ExecResult{ExitCode: 0}, nil
+		}},
+	})
+	router := &ToolRouter{WorktreeRoot: root, Policy: pe, Verifier: v}
+
+	// "aa" overlaps twice in "aaa" and must not be treated as a unique match.
+	out := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "overlap", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "edit",
+			Arguments: `{"path":"src.txt","mode":"replace","edits":[{"old_text":"aa","new_text":"bb"}],"content":null}`,
+		},
+	})
+	if out.EditOK || !strings.Contains(out.Content, "matched 2 times") {
+		t.Fatalf("expected overlapping duplicate rejection, got %+v", out)
+	}
+	// Non-null content is invalid for mode=replace.
+	out = router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "repl-content", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "edit",
+			Arguments: `{"path":"src.txt","mode":"replace","edits":[{"old_text":"aaa","new_text":"bbb"}],"content":"bbb\n"}`,
+		},
+	})
+	if out.EditOK || !strings.Contains(out.Content, "requires null content") {
+		t.Fatalf("expected replace content rejection, got %+v", out)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "src.txt")); string(got) != "aaa\n" {
+		t.Fatalf("file mutated: %q", got)
+	}
+}
+
+func TestFilterExcludedDiffSectionsRobustPaths(t *testing.T) {
+	diff := strings.Join([]string{
+		"diff --git c/space secret.txt w/space secret.txt",
+		"--- c/space secret.txt\t",
+		"+++ w/space secret.txt\t",
+		"@@ -1 +1 @@",
+		"-old",
+		"+new",
+		`diff --git "c/tab\tsecret.txt" "w/tab\tsecret.txt"`,
+		`--- "c/tab\tsecret.txt"`,
+		`+++ "w/tab\tsecret.txt"`,
+		"@@ -1 +1 @@",
+		"-old",
+		"+new",
+		"diff --git 1/new secret.txt 2/new secret.txt",
+		"--- /dev/null",
+		"+++ 2/new secret.txt\t",
+		"@@ -0,0 +1 @@",
+		"+a",
+		"diff --git c/keep.txt w/keep.txt",
+		"--- c/keep.txt",
+		"+++ w/keep.txt",
+		"@@ -1 +1 @@",
+		"-keep old",
+		"+keep new",
+		"",
+	}, "\n")
+	filtered := filterExcludedDiffSections(diff, map[string]bool{
+		"space secret.txt": true,
+		"tab\tsecret.txt":  true,
+		"new secret.txt":   true,
+	})
+	if !strings.Contains(filtered, "diff --git c/keep.txt w/keep.txt") || !strings.Contains(filtered, "+keep new") {
+		t.Fatalf("non-excluded diff was lost:\n%s", filtered)
+	}
+	if !strings.Contains(filtered, "-keep old") {
+		t.Fatalf("kept hunk was altered:\n%s", filtered)
+	}
+	for _, forbidden := range []string{"space secret.txt", "tab\tsecret.txt", "new secret.txt"} {
+		if strings.Contains(filtered, forbidden) {
+			t.Fatalf("excluded content %q leaked:\n%s", forbidden, filtered)
+		}
+	}
+}
+
+type failingClient struct {
+	err error
+}
+
+func (c failingClient) StreamChat(context.Context, inference.ChatRequest) (*inference.ChatResponse, error) {
+	return nil, c.err
+}
+
+func TestLoopClientInfraErrorPauseReason(t *testing.T) {
+	_, sha, root := setupWorkerRepo(t, map[string]string{"src.go": "package p\n"})
+	step := plan.Step{ID: "s1", Objective: "o", WritableGlobs: []string{"src.go"}, VerifyCmd: []string{"true"}}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	v, _ := verifier.New(verifier.Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			return sandbox.ExecResult{ExitCode: 0}, nil
+		}},
+	})
+	loop, err := NewLoop(Config{
+		Client: failingClient{err: errors.New("endpoint unavailable")},
+		Router: &ToolRouter{WorktreeRoot: root, Policy: pe, Verifier: v},
+		Step:   step,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := loop.RunStep(context.Background())
+	if res.Outcome != verifier.OutcomeInfraError || res.PauseReason != verifier.PauseInfraUnavailable {
+		t.Fatalf("expected infra_unavailable, got outcome=%s pause=%q", res.Outcome, res.PauseReason)
+	}
+}
+
+func TestToolRouter_SearchLimitCancelAndCanceledContext(t *testing.T) {
+	_, sha, root := setupWorkerRepo(t, map[string]string{
+		"only.txt": "only one match\n",
+		"many.txt": "needle one\nneedle two\nneedle three\n",
+	})
+	step := plan.Step{ID: "s1", Objective: "o", WritableGlobs: []string{"*.txt"}, VerifyCmd: []string{"true"}}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	v, _ := verifier.New(verifier.Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			return sandbox.ExecResult{ExitCode: 0}, nil
+		}},
+	})
+	router := &ToolRouter{WorktreeRoot: root, Policy: pe, Verifier: v}
+
+	out := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "s1", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "search",
+			Arguments: `{"query":"needle","glob":"*.txt","fixed_strings":true,"case_sensitive":true,"max_results":1}`,
+		},
+	})
+	if !out.OK || !strings.Contains(out.Content, "many.txt:1:") || !strings.Contains(out.Content, "[capped at 1 matches]") {
+		t.Fatalf("expected capped search output, got %+v", out)
+	}
+	if strings.Contains(out.Content, "needle two") || strings.Contains(out.Content, "needle three") {
+		t.Fatalf("search returned more than max_results: %q", out.Content)
+	}
+
+	out = router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "s2", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "search",
+			Arguments: `{"query":"only","glob":"only.txt","fixed_strings":true,"case_sensitive":true,"max_results":1}`,
+		},
+	})
+	if !out.OK || !strings.Contains(out.Content, "only.txt:1:") || strings.Contains(out.Content, "[capped") {
+		t.Fatalf("exact limit should not claim truncation: %+v", out)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	out = router.DispatchTool(ctx, inference.ToolCall{
+		ID: "s3", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "search",
+			Arguments: `{"query":"needle","glob":"*.txt","fixed_strings":true,"case_sensitive":true,"max_results":10}`,
+		},
+	})
+	if out.OK || !strings.Contains(out.Content, "search canceled") {
+		t.Fatalf("expected canceled search error, got %+v", out)
 	}
 }

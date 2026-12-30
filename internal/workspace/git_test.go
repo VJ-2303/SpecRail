@@ -359,3 +359,172 @@ func TestExtractTarSafeRejectsTraversalAndSymlinks(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractTarSafeRejectsSizeCapAndEmptyRepoEdgeCases(t *testing.T) {
+	// Oversized header size is rejected before reading payload.
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "huge.bin",
+		Mode:     0o644,
+		Size:     maxArchiveFileBytes + 1,
+		Typeflag: tar.TypeReg,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	root, err := OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	if err := extractTarSafe(root, bytes.NewReader(buf.Bytes())); !errors.Is(err, ErrInvalidArchive) {
+		t.Fatalf("extractTarSafe oversized err = %v, want ErrInvalidArchive", err)
+	}
+
+	// Empty repo ListFilesNul and ListFilesEOL return empty results without error.
+	emptyRepo := t.TempDir()
+	initCmd := exec.Command("git", "init", "-b", "main")
+	initCmd.Dir = emptyRepo
+	if out, err := initCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	ctx := context.Background()
+	if files, err := ListFilesNul(ctx, emptyRepo); err != nil || len(files) != 0 {
+		t.Fatalf("empty ListFilesNul = (%v, %v)", files, err)
+	}
+	if eols, err := ListFilesEOL(ctx, emptyRepo); err != nil || len(eols) != 0 {
+		t.Fatalf("empty ListFilesEOL = (%v, %v)", eols, err)
+	}
+}
+
+func TestCreateWorktreeFailureRollback(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission denial rollback test requires non-root user")
+	}
+	ctx := context.Background()
+	repoDir, baseCommit := initTestRepo(t)
+	incPath := filepath.Join(repoDir, ".worktreeinclude")
+	if err := os.Chmod(incPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(incPath, 0o644) })
+
+	wtDir := filepath.Join(t.TempDir(), "wt-fail")
+	branch := "rail/rollback-test"
+	if _, err := CreateWorktree(ctx, repoDir, wtDir, branch, baseCommit); err == nil {
+		t.Fatalf("expected CreateWorktree to fail with unreadable .worktreeinclude")
+	}
+	if _, err := os.Lstat(wtDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed worktree dir %q was not cleaned up: err=%v", wtDir, err)
+	}
+	if _, err := ResolveCommit(ctx, repoDir, branch); err == nil {
+		t.Fatalf("branch %q created by failed CreateWorktree was not rolled back", branch)
+	}
+}
+
+func TestGitSpecialPathsRenamesNestedIncludeAndSanitizedEnv(t *testing.T) {
+	ctx := context.Background()
+	repoDir, baseCommit := initTestRepo(t)
+
+	// Nested gitignored directory matched by .worktreeinclude must be copied;
+	// sibling gitignored file not matched must NOT be copied.
+	writeFile(t, filepath.Join(repoDir, ".gitignore"), ".env\n.env.secret\nlink.env\nignored_dir/\n", 0o644)
+	writeFile(t, filepath.Join(repoDir, ".worktreeinclude"), ".env\nlink.env\nnotignored.txt\nignored_dir/app.env\n", 0o644)
+	writeFile(t, filepath.Join(repoDir, "ignored_dir", "app.env"), "APP=1\n", 0o600)
+	writeFile(t, filepath.Join(repoDir, "ignored_dir", "other.env"), "OTHER=1\n", 0o600)
+
+	wtDir := filepath.Join(t.TempDir(), "wt-special")
+	wt, err := CreateWorktree(ctx, repoDir, wtDir, "rail/special", baseCommit)
+	if err != nil {
+		t.Fatalf("CreateWorktree: %v", err)
+	}
+	defer func() { _ = RemoveWorktree(ctx, repoDir, wtDir) }()
+
+	if !wt.IncludedPaths["ignored_dir/app.env"] {
+		t.Fatalf("expected ignored_dir/app.env copied, got %+v", wt.IncludedPaths)
+	}
+	if wt.IncludedPaths["ignored_dir/other.env"] {
+		t.Fatalf("ignored_dir/other.env must NOT be copied, got %+v", wt.IncludedPaths)
+	}
+
+	// Rename README.md -> renamed.txt must appear as delete + add.
+	if err := os.Rename(filepath.Join(wtDir, "README.md"), filepath.Join(wtDir, "renamed.txt")); err != nil {
+		t.Fatal(err)
+	}
+	specialFiles := map[string]string{
+		"space name.txt":  "space\n",
+		"café.txt":        "unicode\n",
+		"\"quoted\".txt":  "quoted\n",
+		":colon-spec.txt": "colon\n",
+	}
+	for name, content := range specialFiles {
+		writeFile(t, filepath.Join(wtDir, name), content, 0o644)
+	}
+
+	changed, err := ChangedPaths(ctx, wtDir, wt.IncludedPaths)
+	if err != nil {
+		t.Fatalf("ChangedPaths: %v", err)
+	}
+	for _, want := range []string{"README.md", "renamed.txt", "space name.txt", "café.txt", "\"quoted\".txt", ":colon-spec.txt"} {
+		if !slices.Contains(changed, want) {
+			t.Errorf("ChangedPaths missing %q: %v", want, changed)
+		}
+	}
+	for name, content := range specialFiles {
+		diffText, err := DiffVsHead(ctx, wtDir, name, false, true)
+		if err != nil {
+			t.Fatalf("DiffVsHead(%q): %v", name, err)
+		}
+		if !strings.Contains(diffText, "+"+strings.TrimSpace(content)) {
+			t.Errorf("DiffVsHead(%q) missing content:\n%s", name, diffText)
+		}
+	}
+
+	// Empty stagePaths in WriteTree2PC clears stale staged entries and returns HEAD^{tree}.
+	initTriplet, err := InspectHeadTriplet(ctx, wtDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stageCmd := exec.Command("git", "add", "renamed.txt")
+	stageCmd.Dir = wtDir
+	if out, err := stageCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git add renamed.txt: %v %s", err, out)
+	}
+	treeSHA, err := WriteTree2PC(ctx, wtDir, nil)
+	if err != nil {
+		t.Fatalf("WriteTree2PC(nil): %v", err)
+	}
+	if treeSHA != initTriplet.Tree {
+		t.Fatalf("WriteTree2PC(nil) = %s, want HEAD tree %s", treeSHA, initTriplet.Tree)
+	}
+
+	// sanitizedGitEnv strips dangerous Git override variables and forces safe flags.
+	for _, k := range []string{
+		"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+		"GIT_ICASE_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS",
+		"GIT_EXTERNAL_DIFF", "GIT_PREFIX", "GIT_ATTR_SOURCE",
+		"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+	} {
+		t.Setenv(k, "poison")
+	}
+	envMap := make(map[string]string)
+	for _, entry := range sanitizedGitEnv() {
+		k, v, ok := strings.Cut(entry, "=")
+		if ok {
+			envMap[k] = v
+		}
+	}
+	for _, k := range []string{
+		"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+		"GIT_ICASE_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS",
+		"GIT_EXTERNAL_DIFF", "GIT_PREFIX", "GIT_ATTR_SOURCE",
+		"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+	} {
+		if _, exists := envMap[k]; exists {
+			t.Errorf("sanitizedGitEnv leaked %s=%q", k, envMap[k])
+		}
+	}
+	if envMap["GIT_TERMINAL_PROMPT"] != "0" || envMap["GIT_LITERAL_PATHSPECS"] != "1" {
+		t.Errorf("sanitizedGitEnv missing safe flags: prompt=%q literal=%q", envMap["GIT_TERMINAL_PROMPT"], envMap["GIT_LITERAL_PATHSPECS"])
+	}
+}
