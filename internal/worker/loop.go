@@ -32,7 +32,6 @@ type AttemptRecord struct {
 	Hypothesis  string
 	ErrorHash   string
 	ErrorTail   string
-	DiffStat    string
 	TurnsUsed   int
 	Blocked     *BlockedSignal
 	GateResult  *verifier.GateResult
@@ -53,29 +52,29 @@ type StepResult struct {
 
 // Config configures one worker Loop execution for a single active step.
 type Config struct {
-	Client             Client
-	Router             *ToolRouter
-	Step               plan.Step
-	ContextItems       []plan.ContextItem
-	FileList           []string
-	Attempt1Effort     inference.ReasoningEffort
-	RetryEffort        inference.ReasoningEffort
-	MaxFailedAttempt   int
-	StartingFailed     int
-	StartingAttemptNum int
-	StartingIdleResets int
-	MaxIdleTurns       int
-	MaxTurnsPerAtt     int
-	ContextWindow      int
-	MaxOutputTokens    int
-	PreserveThinking   bool
-	InitialErrorTail   string
-	InitialDiff        string
-	Redact             func(string) string
-	OnAttemptStart     func(attemptNum int, effort inference.ReasoningEffort)
-	OnUsage            func(attemptNum, turnNum int, usage inference.Usage, latency time.Duration)
-	OnAttemptFinish    func(rec AttemptRecord)
-	OnTurn             func(attemptNum, turnNum int, toolNames []string)
+	Client                 Client
+	Router                 *ToolRouter
+	Step                   plan.Step
+	ContextItems           []plan.ContextItem
+	FileList               []string
+	Attempt1Effort         inference.ReasoningEffort
+	RetryEffort            inference.ReasoningEffort
+	MaxFailedAttempt       int
+	StartingFailed         int
+	StartingAttemptNum     int
+	StartingIdleResets     int
+	StartingNoChangeResets int
+	MaxIdleTurns           int
+	MaxTurnsPerAtt         int
+	ContextWindow          int
+	MaxOutputTokens        int
+	PreserveThinking       bool
+	InitialErrorTail       string
+	InitialDiff            string
+	Redact                 func(string) string
+	OnAttemptStart         func(attemptNum int, effort inference.ReasoningEffort)
+	OnUsage                func(attemptNum, turnNum int, usage inference.Usage, latency time.Duration)
+	OnAttemptFinish        func(rec AttemptRecord)
 }
 
 // Loop drives the local 30B-35B coding worker across attempts with effort
@@ -120,13 +119,21 @@ func NewLoop(cfg Config) (*Loop, error) {
 	}, nil
 }
 
+// IsChargeableFailure reports whether a failed outcome counts against max_failed_attempts.
+func IsChargeableFailure(outcome verifier.Outcome, gate *verifier.GateResult) bool {
+	if outcome != verifier.OutcomeFailed {
+		return false
+	}
+	return gate == nil || (gate.PauseReason != verifier.PauseScopeViolation && gate.PauseReason != verifier.PausePreEditAlreadyPassed)
+}
+
 // RunStep executes attempts until verify passes, a pause/block/budget condition
 // triggers, or ctx is cancelled.
 func (l *Loop) RunStep(ctx context.Context) StepResult {
 	var (
 		result           StepResult
 		failedCount      = l.cfg.StartingFailed
-		noChangeResets   int
+		noChangeResets   = l.cfg.StartingNoChangeResets
 		lastErrHash      string
 		errRepeatCount   int
 		failedHypotheses []string
@@ -138,7 +145,7 @@ func (l *Loop) RunStep(ctx context.Context) StepResult {
 	attemptNum := max(failedCount, l.cfg.StartingAttemptNum)
 	idleResets := l.cfg.StartingIdleResets
 	if l.cfg.InitialErrorTail != "" && attemptNum > 0 {
-		lastErrTail = verifier.TruncateHeadTailUTF8(l.cfg.InitialErrorTail, verifier.RalphErrorTailBytes)
+		lastErrTail = l.cfg.InitialErrorTail
 	}
 	useInitialDiff := attemptNum > 0 && l.cfg.InitialDiff != ""
 
@@ -151,19 +158,13 @@ func (l *Loop) RunStep(ctx context.Context) StepResult {
 
 		attemptNum++
 		effort := l.cfg.Attempt1Effort
-		if attemptNum > 1 || resetNext {
+		if attemptNum > 1 {
 			effort = l.cfg.RetryEffort
 		}
 
 		var brief string
 		if !resetNext && attemptNum == 1 && lastErrTail == "" {
-			initDiff := l.cfg.InitialDiff
-			if len(l.cfg.Router.ExcludePaths) > 0 {
-				initDiff = filterExcludedDiffSections(initDiff, l.cfg.Router.ExcludePaths)
-			}
-			if l.cfg.Redact != nil {
-				initDiff = l.cfg.Redact(initDiff)
-			}
+			initDiff := l.sanitizeDiff(l.cfg.InitialDiff)
 			brief = BuildStepBriefWithContext(l.cfg.Step, l.cfg.FileList, l.cfg.ContextItems, 200, l.cfg.InitialErrorTail, initDiff)
 		} else {
 			dir := l.cfg.Router.WorktreeRoot.Dir()
@@ -175,13 +176,7 @@ func (l *Loop) RunStep(ctx context.Context) StepResult {
 			} else {
 				currentDiff, _ = workspace.DiffVsHead(ctx, dir, "", false, true)
 			}
-			if len(l.cfg.Router.ExcludePaths) > 0 {
-				currentDiff = filterExcludedDiffSections(currentDiff, l.cfg.Router.ExcludePaths)
-			}
-			if l.cfg.Redact != nil {
-				currentDiff = l.cfg.Redact(currentDiff)
-			}
-			currentDiff = truncateUTF8Prefix(strings.TrimSpace(currentDiff), maxBriefDiffBytes, "\n... [diff truncated]")
+			currentDiff = l.sanitizeDiff(currentDiff)
 			repeatedHash := ""
 			if errRepeatCount >= 2 {
 				repeatedHash = lastErrHash
@@ -269,7 +264,7 @@ func (l *Loop) RunStep(ctx context.Context) StepResult {
 			continue
 
 		case verifier.OutcomeFailed:
-			if rec.GateResult != nil && (rec.GateResult.PauseReason == verifier.PauseScopeViolation || rec.GateResult.PauseReason == verifier.PausePreEditAlreadyPassed) {
+			if !IsChargeableFailure(rec.Outcome, rec.GateResult) {
 				result.Outcome = verifier.OutcomeFailed
 				result.PauseReason = rec.GateResult.PauseReason
 				return result
@@ -285,7 +280,7 @@ func (l *Loop) RunStep(ctx context.Context) StepResult {
 				errRepeatCount = 1
 			}
 			if rec.ErrorTail != "" {
-				lastErrTail = verifier.TruncateHeadTailUTF8(rec.ErrorTail, verifier.RalphErrorTailBytes)
+				lastErrTail = rec.ErrorTail
 			}
 			// Ralph Loop: fresh-context reset when identical error_hash repeats twice.
 			if errRepeatCount >= 2 {
@@ -297,6 +292,16 @@ func (l *Loop) RunStep(ctx context.Context) StepResult {
 	result.Outcome = verifier.OutcomeFailed
 	result.PauseReason = "max_attempts_exhausted"
 	return result
+}
+
+func (l *Loop) sanitizeDiff(diff string) string {
+	if len(l.cfg.Router.ExcludePaths) > 0 {
+		diff = workspace.StripExcludedDiffs(diff, l.cfg.Router.ExcludePaths)
+	}
+	if l.cfg.Redact != nil {
+		diff = l.cfg.Redact(diff)
+	}
+	return diff
 }
 
 func (l *Loop) runAttempt(
@@ -313,20 +318,14 @@ func (l *Loop) runAttempt(
 	}
 	defer func() {
 		rec.FinishedAt = time.Now().UTC()
-		if ds, err := workspace.DiffStatVsHead(ctx, l.cfg.Router.WorktreeRoot.Dir()); err == nil {
-			rec.DiffStat = strings.TrimSpace(ds)
-		}
 	}()
 
 	var (
-		proseNudges    int
-		idleTurns      int
-		unverifiedEdit bool
-		lastHypothesis string
-		lastFailedEdit struct {
-			name string
-			args string
-		}
+		proseNudges        int
+		idleTurns          int
+		unverifiedEdit     bool
+		lastHypothesis     string
+		lastFailedEditArgs string
 	)
 
 	preserve := l.cfg.PreserveThinking
@@ -336,7 +335,6 @@ func (l *Loop) runAttempt(
 			return rec
 		}
 
-		// Batch observation masking before invoking inference.
 		masked, _ := MaskOldObservations(*msgs, l.tools, softBudget, defaultKeepTools)
 		*msgs = masked
 
@@ -363,7 +361,7 @@ func (l *Loop) runAttempt(
 		}
 
 		if t := strings.TrimSpace(resp.Content); t != "" {
-			lastHypothesis = truncateUTF8Prefix(t, 160, "...")
+			lastHypothesis = verifier.TruncateUTF8Prefix(t, 160, "...")
 		}
 
 		assistantMsg := inference.Message{
@@ -423,10 +421,8 @@ func (l *Loop) runAttempt(
 			}
 		}
 
-		// Prose turn guard.
 		if len(resp.ToolCalls) == 0 {
 			if unverifiedEdit {
-				// Auto-dispatch verify when prose follows edits.
 				gr, err := l.cfg.Router.Verifier.RunGate(ctx, "", 0)
 				if err != nil {
 					if ctx.Err() != nil {
@@ -460,15 +456,11 @@ func (l *Loop) runAttempt(
 		}
 
 		proseNudges = 0
-		toolNames := make([]string, 0, len(resp.ToolCalls))
 		editFailedInTurn := false
 		didProgress := false
 		var lastGate *verifier.GateResult
 
 		for _, tc := range resp.ToolCalls {
-			toolNames = append(toolNames, tc.Function.Name)
-
-			// Same-turn verify guard: short-circuit verify if an edit failed earlier in the same turn.
 			if tc.Function.Name == "verify" && editFailedInTurn {
 				*msgs = append(*msgs, inference.Message{
 					Role:       "tool",
@@ -483,19 +475,17 @@ func (l *Loop) runAttempt(
 			content := out.Content
 			if tc.Function.Name == "edit" {
 				if out.EditOK {
-					lastFailedEdit.name = ""
-					lastFailedEdit.args = ""
+					lastFailedEditArgs = ""
 					unverifiedEdit = true
 					didProgress = true
 					// Any edit after a verify in the same turn invalidates the prior gate pass.
 					lastGate = nil
 				} else {
 					editFailedInTurn = true
-					if lastFailedEdit.name == tc.Function.Name && lastFailedEdit.args == tc.Function.Arguments {
+					if lastFailedEditArgs == tc.Function.Arguments {
 						content += "\n[hint: identical edit failed again — inspect the error or target line range before retrying]"
 					}
-					lastFailedEdit.name = tc.Function.Name
-					lastFailedEdit.args = tc.Function.Arguments
+					lastFailedEditArgs = tc.Function.Arguments
 				}
 			}
 			*msgs = append(*msgs, inference.Message{
@@ -516,10 +506,6 @@ func (l *Loop) runAttempt(
 				unverifiedEdit = false
 				didProgress = true
 			}
-		}
-
-		if l.cfg.OnTurn != nil {
-			l.cfg.OnTurn(attemptNum, turn, toolNames)
 		}
 
 		if lastGate != nil {
@@ -546,6 +532,7 @@ func (l *Loop) runAttempt(
 			}
 			if lastGate.Outcome == verifier.OutcomeInfraError || lastGate.Outcome == verifier.OutcomeFlaky {
 				rec.Outcome = lastGate.Outcome
+				rec.PauseReason = lastGate.PauseReason
 				return rec
 			}
 			if lastGate.Outcome == verifier.OutcomeFailed {

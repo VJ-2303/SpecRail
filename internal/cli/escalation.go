@@ -7,12 +7,12 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 
 	"rail/internal/plan"
 	"rail/internal/redact"
+	"rail/internal/verifier"
 	"rail/internal/worker"
 )
 
@@ -210,12 +210,9 @@ func redactClampedList(items []string, budget int, redactor *redact.Redactor) []
 	return out
 }
 
-func redactBytesJSON(raw []byte, redactor *redact.Redactor) []byte {
+func redactJSONBytes(raw []byte, redactor *redact.Redactor) []byte {
 	if redactor == nil {
 		return raw
-	}
-	if safe, err := redactor.RedactJSON(raw); err == nil {
-		return safe
 	}
 	return redactor.RedactBytes(raw)
 }
@@ -229,10 +226,6 @@ func stripThinkTags(s string) string {
 	return strings.TrimSpace(thinkBlockRe.ReplaceAllString(s, ""))
 }
 
-func marshalBoundedJSON(v any, redactor *redact.Redactor) ([]byte, error) {
-	return marshalBoundedJSONWithExit(v, ExitPaused, redactor)
-}
-
 func marshalBoundedJSONWithExit(v any, fallbackExit int, redactor *redact.Redactor) ([]byte, error) {
 	if redactor == nil {
 		redactor = redact.NewFromEnv()
@@ -241,7 +234,7 @@ func marshalBoundedJSONWithExit(v any, fallbackExit int, redactor *redact.Redact
 	if err != nil {
 		return nil, err
 	}
-	raw = redactBytesJSON(raw, redactor)
+	raw = redactJSONBytes(raw, redactor)
 	if len(raw)+1 <= maxStdoutBytes {
 		return append(raw, '\n'), nil
 	}
@@ -258,7 +251,7 @@ func marshalBoundedJSONWithExit(v any, fallbackExit int, redactor *redact.Redact
 			if err != nil {
 				return nil, err
 			}
-			b = redactBytesJSON(b, redactor)
+			b = redactJSONBytes(b, redactor)
 			if len(b)+1 <= maxStdoutBytes {
 				return append(b, '\n'), nil
 			}
@@ -293,7 +286,7 @@ func marshalBoundedJSONWithExit(v any, fallbackExit int, redactor *redact.Redact
 		if err != nil {
 			return nil, err
 		}
-		b = redactBytesJSON(b, redactor)
+		b = redactJSONBytes(b, redactor)
 		if len(b)+1 <= maxStdoutBytes {
 			return append(b, '\n'), nil
 		}
@@ -302,13 +295,15 @@ func marshalBoundedJSONWithExit(v any, fallbackExit int, redactor *redact.Redact
 		fallbackExit = s.ExitCode
 	}
 
-	compact, err := jsonv2.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	compact = redactBytesJSON(compact, redactor)
-	if len(compact)+1 <= maxStdoutBytes {
-		return append(compact, '\n'), nil
+	if _, isPkt := v.(EscalationPacket); !isPkt {
+		compact, err := jsonv2.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		compact = redactJSONBytes(compact, redactor)
+		if len(compact)+1 <= maxStdoutBytes {
+			return append(compact, '\n'), nil
+		}
 	}
 	fallback, _ := jsonv2.Marshal(RunSummary{
 		RunID:    fallbackRunID,
@@ -316,43 +311,15 @@ func marshalBoundedJSONWithExit(v any, fallbackExit int, redactor *redact.Redact
 		ExitCode: fallbackExit,
 		Message:  "output exceeded 12KB stdout ceiling; use rail inspect",
 	})
-	return append(redactBytesJSON(fallback, redactor), '\n'), nil
+	return append(redactJSONBytes(fallback, redactor), '\n'), nil
 }
 
 // clampBytes truncates s to at most maxBytes without splitting a multi-byte UTF-8 rune.
 func clampBytes(s string, maxBytes int) string {
-	if maxBytes <= 0 || len(s) <= maxBytes {
-		return s
-	}
-	const marker = "\n... [truncated]"
-	if maxBytes <= len(marker)+1 {
-		return truncateUTF8(s, maxBytes)
-	}
-	return truncateUTF8(s, maxBytes-len(marker)) + marker
+	return verifier.TruncateUTF8Prefix(s, maxBytes, "\n... [truncated]")
 }
 
 func truncateSingleLine(s string, maxBytes int) string {
 	s = strings.Join(strings.Fields(s), " ")
-	if maxBytes <= 0 || len(s) <= maxBytes {
-		return s
-	}
-	const ellipsis = "..."
-	if maxBytes <= len(ellipsis) {
-		return truncateUTF8(s, maxBytes)
-	}
-	return truncateUTF8(s, maxBytes-len(ellipsis)) + ellipsis
-}
-
-func truncateUTF8(s string, maxBytes int) string {
-	if maxBytes <= 0 {
-		return ""
-	}
-	if len(s) <= maxBytes {
-		return s
-	}
-	cut := maxBytes
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut]
+	return verifier.TruncateUTF8Prefix(s, maxBytes, "...")
 }

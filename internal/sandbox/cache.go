@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,17 +13,16 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"rail/internal/workspace"
 )
 
-const (
-	minWarnAvailableBytes int64 = 1 << 30 // 1 GiB
-	cacheLockFileName           = ".rail-cache.lock"
-)
+const cacheLockFileName = ".rail-cache.lock"
 
 // RepoCacheDir returns the deterministic writable scratch cache directory for repoRoot,
 // resolving symlinks before hashing.
 func RepoCacheDir(baseCacheDir, repoRoot string) string {
-	sum := sha256.Sum256([]byte(canonicalPath(repoRoot)))
+	sum := sha256.Sum256([]byte(workspace.CanonicalPath(repoRoot)))
 	return filepath.Join(baseCacheDir, "scratch", hex.EncodeToString(sum[:8]))
 }
 
@@ -47,7 +45,7 @@ func AcquireCacheDir(baseCacheDir, repoRoot string, maxBytes int64) (cacheDir st
 		if err != nil {
 			return "", nil, fmt.Errorf("open cache lock %q: %w", lockPath, err)
 		}
-		if err := flockRetryEINTR(fd, unix.LOCK_SH); err != nil {
+		if err := workspace.FlockRetryEINTR(fd, unix.LOCK_SH); err != nil {
 			_ = unix.Close(fd)
 			return "", nil, fmt.Errorf("acquire shared cache lock %q: %w", lockPath, err)
 		}
@@ -91,19 +89,6 @@ func AcquireCacheDir(baseCacheDir, repoRoot string, maxBytes int64) (cacheDir st
 		}
 	}
 	return dir, release, nil
-}
-
-// EnsureCacheDir creates the per-repo scratch cache directory under baseCacheDir and
-// triggers LRU eviction if total scratch cache size exceeds maxBytes.
-func EnsureCacheDir(baseCacheDir, repoRoot string, maxBytes int64) (string, error) {
-	dir, release, err := AcquireCacheDir(baseCacheDir, repoRoot, maxBytes)
-	if err != nil {
-		return "", err
-	}
-	if err := release(); err != nil {
-		return "", err
-	}
-	return dir, nil
 }
 
 type cacheEntry struct {
@@ -198,15 +183,6 @@ func dirUsageAndLastAccess(dir string) (size int64, lastUsed time.Time) {
 	return size, lastUsed
 }
 
-func flockRetryEINTR(fd, how int) error {
-	for {
-		err := unix.Flock(fd, how)
-		if !errors.Is(err, unix.EINTR) {
-			return err
-		}
-	}
-}
-
 // evictCacheDirIfUnlocked holds LOCK_EX|LOCK_NB on <dir>/.rail-cache.lock across
 // os.RemoveAll(dir) so no concurrent AcquireCacheDir can start writing mid-eviction.
 func evictCacheDirIfUnlocked(dir string) (bool, error) {
@@ -214,100 +190,26 @@ func evictCacheDirIfUnlocked(dir string) (bool, error) {
 	fd, err := unix.Open(lockPath, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) {
-			if rmErr := os.RemoveAll(dir); rmErr != nil {
-				return false, fmt.Errorf("evict cache dir %q: %w", dir, rmErr)
-			}
-			return true, nil
+			return removeCacheDir(dir)
 		}
-		return false, nil
+		return false, fmt.Errorf("open cache lock %q: %w", lockPath, err)
 	}
 	defer func() { _ = unix.Close(fd) }()
 
-	if err := flockRetryEINTR(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+	if err := workspace.FlockRetryEINTR(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
 			return false, nil
 		}
-		return false, nil
+		return false, fmt.Errorf("flock cache lock %q: %w", lockPath, err)
 	}
 	defer func() { _ = unix.Flock(fd, unix.LOCK_UN) }()
 
+	return removeCacheDir(dir)
+}
+
+func removeCacheDir(dir string) (bool, error) {
 	if rmErr := os.RemoveAll(dir); rmErr != nil {
 		return false, fmt.Errorf("evict cache dir %q: %w", dir, rmErr)
 	}
 	return true, nil
-}
-
-// CheckCacheHeadroom verifies cacheDir is writable and reports available filesystem space.
-func CheckCacheHeadroom(cacheDir string, maxBytes int64) ProbeCheck {
-	if cacheDir == "" {
-		return ProbeCheck{
-			Name:    "cache_headroom",
-			Status:  StatusFail,
-			Message: "cache directory path is empty",
-		}
-	}
-	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
-		return ProbeCheck{
-			Name:    "cache_headroom",
-			Status:  StatusFail,
-			Message: "cannot create cache directory",
-			Detail:  err.Error(),
-		}
-	}
-	probe, err := os.CreateTemp(cacheDir, ".rail-probe-*")
-	if err != nil {
-		return ProbeCheck{
-			Name:    "cache_headroom",
-			Status:  StatusFail,
-			Message: "cache directory is not writable",
-			Detail:  err.Error(),
-		}
-	}
-	probePath := probe.Name()
-	_, wErr := probe.WriteString("ok")
-	cErr := probe.Close()
-	_ = os.Remove(probePath)
-	if wErr != nil || cErr != nil {
-		return ProbeCheck{
-			Name:    "cache_headroom",
-			Status:  StatusFail,
-			Message: "cache directory write probe failed",
-			Detail:  fmt.Sprintf("write=%v close=%v", wErr, cErr),
-		}
-	}
-
-	var st unix.Statfs_t
-	if err := unix.Statfs(cacheDir, &st); err != nil {
-		return ProbeCheck{
-			Name:    "cache_headroom",
-			Status:  StatusWarn,
-			Message: "cache writable, but statfs failed",
-			Detail:  err.Error(),
-		}
-	}
-	var avail int64
-	if st.Bsize > 0 {
-		bsize := uint64(st.Bsize)
-		if st.Bavail > math.MaxInt64/bsize {
-			avail = math.MaxInt64
-		} else {
-			avail = int64(st.Bavail * bsize)
-		}
-	}
-	threshold := maxBytes
-	if threshold <= 0 {
-		threshold = minWarnAvailableBytes
-	}
-	if avail < threshold {
-		return ProbeCheck{
-			Name:    "cache_headroom",
-			Status:  StatusWarn,
-			Message: fmt.Sprintf("cache writable, low free space (%d MiB available, cap %d MiB)", avail>>20, threshold>>20),
-		}
-	}
-	return ProbeCheck{
-		Name:    "cache_headroom",
-		Status:  StatusPass,
-		Message: fmt.Sprintf("cache writable (%d MiB available)", avail>>20),
-	}
 }

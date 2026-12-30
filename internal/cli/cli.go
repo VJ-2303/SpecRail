@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
 	"strings"
@@ -87,7 +88,7 @@ func ExecuteIO(args []string, stdout, stderr io.Writer) int {
 		kong.Writers(stdout, stderr),
 		kong.Exit(func(code int) {
 			parseExit = code
-			panic(exitError{code: code})
+			panic(exitError{})
 		}),
 	)
 	if err != nil {
@@ -175,14 +176,7 @@ func runCheckEnv(ctx context.Context, cmd CheckEnvCmd, stdout, stderr io.Writer)
 					Message: keyErr.Error(),
 				}
 			}
-		} else if client, err := inference.NewClient(inference.ClientConfig{
-			BaseURL:        cfg.Inference.BaseURL,
-			APIKey:         apiKey,
-			ModelID:        cfg.Inference.ModelID,
-			Timeout:        time.Duration(cfg.Inference.TimeoutS) * time.Second,
-			Attempt1Effort: inference.ReasoningEffort(cfg.Inference.Attempt1ReasoningEffort),
-			RetryEffort:    inference.ReasoningEffort(cfg.Inference.RetryReasoningEffort),
-		}); err != nil {
+		} else if client, err := newInferenceClient(cfg, apiKey); err != nil {
 			infProbe = func(_ context.Context) sandbox.ProbeCheck {
 				return sandbox.ProbeCheck{
 					Name:    "inference_probe",
@@ -191,19 +185,7 @@ func runCheckEnv(ctx context.Context, cmd CheckEnvCmd, stdout, stderr io.Writer)
 				}
 			}
 		} else {
-			infProbe = func(pctx context.Context) sandbox.ProbeCheck {
-				pr := client.Probe(pctx)
-				st := sandbox.StatusFail
-				if pr.OK {
-					st = sandbox.StatusPass
-				}
-				return sandbox.ProbeCheck{
-					Name:    "inference_probe",
-					Status:  st,
-					Message: pr.Message,
-					Detail:  fmt.Sprintf("model=%s tool_call=%t reasoning=%t latency=%s", pr.Model, pr.ToolCallSeen, pr.ReasoningSeen, pr.Latency.Round(time.Millisecond)),
-				}
-			}
+			infProbe = qualify.NewInferenceProbe(client)
 		}
 	} else {
 		infProbe = func(_ context.Context) sandbox.ProbeCheck {
@@ -263,21 +245,7 @@ func runQualify(ctx context.Context, cmd QualifyCmd, stdout, stderr io.Writer) i
 		return emitResult(cmd.JSON, ExitInfra, RunSummary{Status: "infra_error", ExitCode: ExitInfra, Message: err.Error()}, baseRedactor, stdout, stderr)
 	}
 	redactor := redact.NewFromEnv(apiKey)
-	client, err := inference.NewClient(inference.ClientConfig{
-		BaseURL:                          cfg.Inference.BaseURL,
-		APIKey:                           apiKey,
-		ModelID:                          cfg.Inference.ModelID,
-		Timeout:                          time.Duration(cfg.Inference.TimeoutS) * time.Second,
-		Attempt1Effort:                   inference.ReasoningEffort(cfg.Inference.Attempt1ReasoningEffort),
-		RetryEffort:                      inference.ReasoningEffort(cfg.Inference.RetryReasoningEffort),
-		MirrorEffortInChatTemplateKwargs: cfg.Inference.MirrorEffortInChatTemplateKwargs,
-		PreserveThinking:                 cfg.Inference.PreserveThinking,
-		CachePrompt:                      true,
-		Temperature:                      cfg.Inference.Sampling.Temperature,
-		TopP:                             cfg.Inference.Sampling.TopP,
-		TopK:                             cfg.Inference.Sampling.TopK,
-		MaxOutputTokens:                  cfg.Inference.MaxOutputTokens,
-	})
+	client, err := newInferenceClient(cfg, apiKey)
 	if err != nil {
 		return emitResult(cmd.JSON, ExitInfra, RunSummary{Status: "infra_error", ExitCode: ExitInfra, Message: err.Error()}, redactor, stdout, stderr)
 	}
@@ -321,6 +289,32 @@ func runQualify(ctx context.Context, cmd QualifyCmd, stdout, stderr io.Writer) i
 	return exitCode
 }
 
+func openCoordinatorForCWD(sigCtx context.Context, stderr io.Writer) (*coordinator, string, error) {
+	cwd, _ := os.Getwd()
+	repoRoot, rerr := workspace.RepoRoot(sigCtx, cwd)
+	if rerr != nil {
+		repoRoot = cwd
+	}
+	cfg, err := loadConfigForRepo(repoRoot)
+	if err != nil {
+		return nil, "", err
+	}
+	apiKey, err := cfg.ResolveAPIKey()
+	if err != nil {
+		return nil, "", err
+	}
+	red := redact.NewFromEnv(apiKey)
+	coord, err := newCoordinator(cfg, apiKey, red, stderr)
+	if err != nil {
+		return nil, "", err
+	}
+	resolvedRepo := ""
+	if rerr == nil {
+		resolvedRepo = repoRoot
+	}
+	return coord, resolvedRepo, nil
+}
+
 func runPlanCmd(sigCtx context.Context, cmd RunCmd, stdout, stderr io.Writer) int {
 	baseRedactor := redact.NewFromEnv()
 	if cmd.WallBudget <= 0 {
@@ -329,19 +323,7 @@ func runPlanCmd(sigCtx context.Context, cmd RunCmd, stdout, stderr io.Writer) in
 	if cmd.MaxSteps < 0 {
 		return emitResult(cmd.JSON, ExitInvalidPlan, RunSummary{Status: "invalid_plan", ExitCode: ExitInvalidPlan, Errors: []string{"--max-steps must be >= 0"}}, baseRedactor, stdout, stderr)
 	}
-	cwd, _ := os.Getwd()
-	repoRoot, rerr := workspace.RepoRoot(sigCtx, cwd)
-	if rerr != nil {
-		repoRoot = cwd
-	}
-	cfg, err := loadConfigForRepo(repoRoot)
-	if err != nil {
-		return emitResult(cmd.JSON, ExitInfra, RunSummary{Status: "infra_error", ExitCode: ExitInfra, Message: err.Error()}, baseRedactor, stdout, stderr)
-	}
-	if apiKey, kerr := cfg.ResolveAPIKey(); kerr == nil && apiKey != "" {
-		baseRedactor = redact.NewFromEnv(apiKey)
-	}
-	coord, err := newCoordinator(cfg, stderr)
+	coord, resolvedRepo, err := openCoordinatorForCWD(sigCtx, stderr)
 	if err != nil {
 		return emitResult(cmd.JSON, ExitInfra, RunSummary{Status: "infra_error", ExitCode: ExitInfra, Message: err.Error()}, baseRedactor, stdout, stderr)
 	}
@@ -350,10 +332,6 @@ func runPlanCmd(sigCtx context.Context, cmd RunCmd, stdout, stderr io.Writer) in
 	wallCtx, cancel := context.WithTimeout(sigCtx, cmd.WallBudget)
 	defer cancel()
 
-	resolvedRepo := ""
-	if rerr == nil {
-		resolvedRepo = repoRoot
-	}
 	code, payload := coord.runNew(wallCtx, sigCtx, resolvedRepo, cmd.Plan, cmd.MaxSteps)
 	return emitResult(cmd.JSON, code, payload, coord.redactor, stdout, stderr)
 }
@@ -363,22 +341,10 @@ func runResumeCmd(sigCtx context.Context, cmd ResumeCmd, stdout, stderr io.Write
 	if cmd.WallBudget <= 0 {
 		return emitResult(cmd.JSON, ExitInvalidPlan, RunSummary{Status: "invalid_plan", ExitCode: ExitInvalidPlan, Errors: []string{"--wall-budget must be > 0"}}, baseRedactor, stdout, stderr)
 	}
-	if cmd.ExtendBudget < 0 {
-		return emitResult(cmd.JSON, ExitInvalidPlan, RunSummary{Status: "invalid_plan", ExitCode: ExitInvalidPlan, Errors: []string{"--extend-budget must be >= 0"}}, baseRedactor, stdout, stderr)
+	if cmd.ExtendBudget < 0 || math.IsNaN(cmd.ExtendBudget) || math.IsInf(cmd.ExtendBudget, 0) {
+		return emitResult(cmd.JSON, ExitInvalidPlan, RunSummary{Status: "invalid_plan", ExitCode: ExitInvalidPlan, Errors: []string{"--extend-budget must be a finite number >= 0"}}, baseRedactor, stdout, stderr)
 	}
-	cwd, _ := os.Getwd()
-	repoRoot, rerr := workspace.RepoRoot(sigCtx, cwd)
-	if rerr != nil {
-		repoRoot = cwd
-	}
-	cfg, err := loadConfigForRepo(repoRoot)
-	if err != nil {
-		return emitResult(cmd.JSON, ExitInfra, RunSummary{Status: "infra_error", ExitCode: ExitInfra, Message: err.Error()}, baseRedactor, stdout, stderr)
-	}
-	if apiKey, kerr := cfg.ResolveAPIKey(); kerr == nil && apiKey != "" {
-		baseRedactor = redact.NewFromEnv(apiKey)
-	}
-	coord, err := newCoordinator(cfg, stderr)
+	coord, _, err := openCoordinatorForCWD(sigCtx, stderr)
 	if err != nil {
 		return emitResult(cmd.JSON, ExitInfra, RunSummary{Status: "infra_error", ExitCode: ExitInfra, Message: err.Error()}, baseRedactor, stdout, stderr)
 	}

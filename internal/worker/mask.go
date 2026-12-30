@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"rail/internal/inference"
+	"rail/internal/verifier"
 )
 
 // MaskOldObservations replaces bulky tool results older than the newest
@@ -86,7 +87,7 @@ func formatMaskedLabel(name, rawArgs, content string) string {
 	switch name {
 	case "verify":
 		firstLine, _, _ := strings.Cut(strings.TrimSpace(content), "\n")
-		firstLine = truncateUTF8Prefix(strings.TrimSpace(firstLine), 160, "...")
+		firstLine = verifier.TruncateUTF8Prefix(strings.TrimSpace(firstLine), 160, "...")
 		if firstLine != "" {
 			return "verify " + firstLine
 		}
@@ -114,7 +115,7 @@ func formatMaskedLabel(name, rawArgs, content string) string {
 	case "search":
 		var args searchArgs
 		if err := jsonv2.Unmarshal([]byte(rawArgs), &args); err == nil && args.Query != "" {
-			q := truncateUTF8Prefix(args.Query, 60, "...")
+			q := verifier.TruncateUTF8Prefix(args.Query, 60, "...")
 			return fmt.Sprintf("search %q", q)
 		}
 		return "search"

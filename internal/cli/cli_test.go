@@ -7,8 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"rail/internal/inference"
 	"rail/internal/plan"
@@ -59,9 +61,9 @@ func TestEscalationPacketBoundedAndRedacted(t *testing.T) {
 		red,
 	)
 
-	raw, err := marshalBoundedJSON(pkt, red)
+	raw, err := marshalBoundedJSONWithExit(pkt, ExitPaused, red)
 	if err != nil {
-		t.Fatalf("marshalBoundedJSON: %v", err)
+		t.Fatalf("marshalBoundedJSONWithExit: %v", err)
 	}
 	if len(raw) > maxStdoutBytes {
 		t.Fatalf("escalation packet exceeded 12KB limit: %d", len(raw))
@@ -206,8 +208,8 @@ func TestClampBytesUTF8SafeAndRedactedFallback(t *testing.T) {
 	// Multi-byte UTF-8 rune ("é" = 2 bytes) must not be split mid-rune.
 	s := strings.Repeat("é", 40)
 	clamped := clampBytes(s, 31)
-	if len(clamped) > 31 {
-		t.Fatalf("clamped exceeded maxBytes: %d", len(clamped))
+	if len(clamped) > 31 || !utf8.ValidString(clamped) {
+		t.Fatalf("clamped invalid UTF-8 or exceeded maxBytes: len=%d valid=%v value=%q", len(clamped), utf8.ValidString(clamped), clamped)
 	}
 	if !strings.HasSuffix(clamped, "[truncated]") {
 		t.Fatalf("expected truncation marker: %q", clamped)
@@ -220,7 +222,7 @@ func TestClampBytesUTF8SafeAndRedactedFallback(t *testing.T) {
 		Diff:      strings.Repeat("x topsecretvalue99 ", 500),
 		ErrorTail: strings.Repeat("y topsecretvalue99 ", 500),
 	}
-	raw, err := marshalBoundedJSON(pkt, red)
+	raw, err := marshalBoundedJSONWithExit(pkt, ExitPaused, red)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,63 +288,6 @@ func TestSeedStepStates_CarriesForwardBudgetsOnSameHash(t *testing.T) {
 	}
 }
 
-func TestStripExcludedDiffs_EdgeCases(t *testing.T) {
-	excluded := map[string]bool{
-		".env":                      true,
-		"dir with spaces/.env":      true,
-		"weird\"name.env":           true,
-		"nested/secret dir/a b.txt": true,
-	}
-
-	diff := strings.Join([]string{
-		"diff --git a/src/keep.go b/src/keep.go",
-		"--- a/src/keep.go",
-		"+++ b/src/keep.go",
-		"@@ -1 +1 @@",
-		"-old",
-		"+new",
-		"diff --git a/dev/null b/.env",
-		"--- /dev/null",
-		"+++ b/.env",
-		"@@ -0,0 +1 @@",
-		"+SECRET=1",
-		"diff --git a/dir with spaces/.env b/dir with spaces/.env",
-		"--- a/dir with spaces/.env",
-		"+++ b/dir with spaces/.env",
-		"@@ -1 +0,0 @@",
-		"-SECRET=2",
-		`diff --git "a/weird\"name.env" "b/weird\"name.env"`,
-		`--- "a/weird\"name.env"`,
-		`+++ "b/weird\"name.env"`,
-		"@@ -1 +1 @@",
-		"-a",
-		"+b",
-		"diff --git a/dev/null b/nested/secret dir/a b.txt",
-		"--- /dev/null",
-		"+++ b/nested/secret dir/a b.txt",
-		"@@ -0,0 +1 @@",
-		"+hidden",
-		"diff --git a/src/keep two.go b/src/keep two.go",
-		"--- a/src/keep two.go",
-		"+++ b/src/keep two.go",
-		"@@ -1 +1 @@",
-		"-x",
-		"+y",
-	}, "\n")
-
-	got := stripExcludedDiffs(diff, excluded)
-	for _, forbidden := range []string{"SECRET=1", "SECRET=2", "weird", "hidden"} {
-		if strings.Contains(got, forbidden) {
-			t.Fatalf("excluded content %q leaked in:\n%s", forbidden, got)
-		}
-	}
-	for _, kept := range []string{"src/keep.go", "+new", "src/keep two.go", "+y"} {
-		if !strings.Contains(got, kept) {
-			t.Fatalf("expected kept content %q missing in:\n%s", kept, got)
-		}
-	}
-}
-
 func TestFlagValidationExitCode3(t *testing.T) {
 	cases := [][]string{
 		{"run", "plan.json", "--wall-budget", "0s", "--json"},
@@ -398,7 +343,7 @@ func TestEscalationPacketStripsThinkTags(t *testing.T) {
 		},
 		red,
 	)
-	raw, err := marshalBoundedJSON(pkt, red)
+	raw, err := marshalBoundedJSONWithExit(pkt, ExitPaused, red)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -548,8 +493,8 @@ func TestRecoverStartup_RootCommitCorruptMissingAndMismatch(t *testing.T) {
 		t.Fatalf("recoverStartup(corrupt): %v", err)
 	}
 	gotCorrupt, _ := db.GetRun(ctx, "run_corrupt")
-	if gotCorrupt.Status != store.RunStatusPaused || gotCorrupt.PauseReason == nil || *gotCorrupt.PauseReason != "reconciliation_mismatch" {
-		t.Fatalf("expected reconciliation_mismatch for corrupt pending_commit_json, got %+v", gotCorrupt)
+	if gotCorrupt.Status != store.RunStatusPaused || gotCorrupt.PauseReason == nil || *gotCorrupt.PauseReason != pauseReasonReconciliationMismatch {
+		t.Fatalf("expected %s for corrupt pending_commit_json, got %+v", pauseReasonReconciliationMismatch, gotCorrupt)
 	}
 
 	// 3. Missing worktree -> paused/reconciliation_mismatch.
@@ -569,8 +514,8 @@ func TestRecoverStartup_RootCommitCorruptMissingAndMismatch(t *testing.T) {
 		t.Fatalf("recoverStartup(missing wt): %v", err)
 	}
 	gotMissing, _ := db.GetRun(ctx, "run_missing_wt")
-	if gotMissing.Status != store.RunStatusPaused || gotMissing.PauseReason == nil || *gotMissing.PauseReason != "reconciliation_mismatch" {
-		t.Fatalf("expected reconciliation_mismatch for missing worktree, got %+v", gotMissing)
+	if gotMissing.Status != store.RunStatusPaused || gotMissing.PauseReason == nil || *gotMissing.PauseReason != pauseReasonReconciliationMismatch {
+		t.Fatalf("expected %s for missing worktree, got %+v", pauseReasonReconciliationMismatch, gotMissing)
 	}
 }
 
@@ -640,6 +585,5 @@ func TestBuildEscalationPacketLedgerSingleLineAndNewest(t *testing.T) {
 }
 
 func itoa64(v int64) string {
-	b, _ := jsonv2.Marshal(v)
-	return string(b)
+	return strconv.FormatInt(v, 10)
 }

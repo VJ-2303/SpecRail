@@ -73,16 +73,6 @@ func OpenRoot(dir string) (*Root, error) {
 	}, nil
 }
 
-// ProbeOpenat2 checks whether openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS) works on dir.
-// Fails closed with ErrOpenat2Unsupported on ENOSYS.
-func ProbeOpenat2(dir string) error {
-	r, err := OpenRoot(dir)
-	if err != nil {
-		return err
-	}
-	return r.Close()
-}
-
 func probeOpenat2FD(dirfd int) error {
 	how := &unix.OpenHow{
 		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
@@ -355,7 +345,6 @@ func (r *Root) ReadLines(rel string, startLine, endLine, maxLines int, maxBytes 
 					truncated = true
 				} else if selectedBytes+int64(len(line)) > maxBytes {
 					if selectedBytes == 0 {
-						// Return a UTF-8-safe bounded prefix of the single oversized line.
 						take := min(int64(len(line)), maxBytes)
 						if take < int64(len(line)) {
 							for take > 0 && !utf8.RuneStart(line[take]) {
@@ -385,15 +374,7 @@ func (r *Root) ReadLines(rel string, startLine, endLine, maxLines int, maxBytes 
 		}
 	}
 
-	eol := LineEndingNone
-	switch {
-	case hasLF && hasCRLF:
-		eol = LineEndingMixed
-	case hasCRLF:
-		eol = LineEndingCRLF
-	case hasLF:
-		eol = LineEndingLF
-	}
+	eol := classifyEOL(hasLF, hasCRLF)
 
 	if totalLines == 0 || startLine > totalLines {
 		actualEnd = 0
@@ -548,7 +529,7 @@ func (r *Root) WriteFileAtomic(rel string, data []byte, perm os.FileMode) error 
 	if err := writeAllFD(tmpFD, data); err != nil {
 		return fmt.Errorf("write temp file for %q: %w", rel, err)
 	}
-	closeErr := finalizeTempFile(parentFD, tmpFD, tmpName, baseName, rel, perm)
+	closeErr := finalizeTempFile(parentFD, tmpFD, func() error { return unix.Close(tmpFD) }, tmpName, baseName, rel, perm)
 	tmpFD = -1
 	if closeErr != nil {
 		return closeErr
@@ -574,18 +555,18 @@ func openTempFile(parentFD int, perm os.FileMode) (string, int, error) {
 	return tmpName, tmpFD, nil
 }
 
-// finalizeTempFile always closes tmpFD before returning.
-func finalizeTempFile(parentFD, tmpFD int, tmpName, baseName, rel string, perm os.FileMode) error {
+// finalizeTempFile always invokes closeFn before returning.
+func finalizeTempFile(parentFD, tmpFD int, closeFn func() error, tmpName, baseName, rel string, perm os.FileMode) error {
 	if err := unix.Fchmod(tmpFD, uint32(perm.Perm())); err != nil {
-		_ = unix.Close(tmpFD)
+		_ = closeFn()
 		return fmt.Errorf("fchmod temp file for %q: %w", rel, mapErrno(err))
 	}
 	if err := unix.Fsync(tmpFD); err != nil {
-		_ = unix.Close(tmpFD)
+		_ = closeFn()
 		return fmt.Errorf("fsync temp file for %q: %w", rel, mapErrno(err))
 	}
-	if err := unix.Close(tmpFD); err != nil {
-		return fmt.Errorf("close temp file for %q: %w", rel, mapErrno(err))
+	if err := closeFn(); err != nil {
+		return fmt.Errorf("close temp file for %q: %w", rel, err)
 	}
 	if err := unix.Renameat(parentFD, tmpName, parentFD, baseName); err != nil {
 		return fmt.Errorf("rename temp file to %q: %w", rel, mapErrno(err))
@@ -714,25 +695,12 @@ func (r *Root) CopyInto(dstRoot *Root, rel string) error {
 	if _, err := io.Copy(tmpFile, srcFile); err != nil {
 		return fmt.Errorf("copy %q: %w", rel, err)
 	}
-	if err := unix.Fchmod(int(tmpFile.Fd()), uint32(perm.Perm())); err != nil {
-		return fmt.Errorf("fchmod dst %q: %w", rel, mapErrno(err))
-	}
-	if err := unix.Fsync(int(tmpFile.Fd())); err != nil {
-		return fmt.Errorf("fsync dst %q: %w", rel, mapErrno(err))
-	}
-	closeErr := tmpFile.Close()
+	closeErr := finalizeTempFile(parentFD, int(tmpFile.Fd()), tmpFile.Close, tmpName, baseName, rel, perm)
 	tmpFile = nil
 	if closeErr != nil {
-		return fmt.Errorf("close dst %q: %w", rel, closeErr)
-	}
-	if err := unix.Renameat(parentFD, tmpName, parentFD, baseName); err != nil {
-		return fmt.Errorf("rename dst %q: %w", rel, mapErrno(err))
+		return closeErr
 	}
 	renamed = true
-
-	if err := fsyncDirFD(parentFD); err != nil {
-		return fmt.Errorf("fsync dst parent directory for %q: %w", rel, err)
-	}
 	return nil
 }
 
@@ -748,26 +716,11 @@ func (r *Root) ReadlinkRel(rel string) (string, error) {
 	}
 	defer r.releaseFD()
 
-	clean := path.Clean(rel)
-	parentRel := path.Dir(clean)
-	baseName := path.Base(clean)
-	parentFD := dirfd
-	closeParent := false
-	if parentRel != "." {
-		how := &unix.OpenHow{
-			Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
-			Resolve: resolveStrict,
-		}
-		pfd, err := unix.Openat2(dirfd, parentRel, how)
-		if err != nil {
-			return "", fmt.Errorf("openat2 parent %q: %w", parentRel, mapErrno(err))
-		}
-		parentFD = pfd
-		closeParent = true
+	parentFD, baseName, err := r.openExistingParentFD(dirfd, rel)
+	if err != nil {
+		return "", fmt.Errorf("open parent for symlink %q: %w", rel, err)
 	}
-	if closeParent {
-		defer func() { _ = unix.Close(parentFD) }()
-	}
+	defer func() { _ = unix.Close(parentFD) }()
 
 	size := 256
 	for size <= 4096 {
@@ -791,7 +744,7 @@ func (r *Root) CreateSymlinkRel(rel, target string) error {
 	if err := ValidateRelPath(rel); err != nil {
 		return err
 	}
-	if !isSafeRelativeSymlinkTarget(rel, target) {
+	if !IsSafeRelativeSymlinkTarget(rel, target) {
 		return fmt.Errorf("%w: unsafe symlink target %q at %q", ErrPathEscape, target, rel)
 	}
 	dirfd, err := r.acquireFD()
@@ -818,7 +771,9 @@ func (r *Root) CreateSymlinkRel(rel, target string) error {
 	return nil
 }
 
-func isSafeRelativeSymlinkTarget(rel, target string) bool {
+// IsSafeRelativeSymlinkTarget reports whether target is a relative symlink at rel
+// that never escapes root (even transiently via "..") and never enters any .git segment.
+func IsSafeRelativeSymlinkTarget(rel, target string) bool {
 	if target == "" || strings.ContainsRune(target, 0) || strings.HasPrefix(target, "/") || strings.ContainsRune(target, '\\') {
 		return false
 	}
@@ -909,8 +864,4 @@ func mapErrno(err error) error {
 	default:
 		return err
 	}
-}
-
-func isNotFound(err error) bool {
-	return errors.Is(err, ErrNotFound)
 }

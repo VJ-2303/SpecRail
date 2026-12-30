@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -258,7 +259,11 @@ func mustLoadCoord(t *testing.T, repoRoot string, stderr *bytes.Buffer) *coordin
 	if err != nil {
 		t.Fatal(err)
 	}
-	coord, err := newCoordinator(cfg, stderr)
+	apiKey, err := cfg.ResolveAPIKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord, err := newCoordinator(cfg, apiKey, nil, stderr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +371,7 @@ func TestIntegration_FullTwoStepWithOracleAndWorktreeInclude(t *testing.T) {
 		t.Fatalf("expected .env copied into worktree, err=%v", err)
 	}
 	committedFiles := runGitTest(t, repoDir, "ls-tree", "-r", "--name-only", summary.Branch)
-	if strings.Contains(committedFiles, ".env") {
+	if slices.Contains(strings.Split(strings.TrimSpace(committedFiles), "\n"), ".env") {
 		t.Fatalf(".env must NOT be committed on branch:\n%s", committedFiles)
 	}
 	for _, want := range []string{"src/one.txt", "src/two.txt", "oracle/one.txt", "oracle/two.txt"} {
@@ -681,8 +686,8 @@ func TestIntegration_CrashMid2PCRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	r3, _ := db.GetRun(ctx, "run_2pc_mismatch")
-	if r3.Status != store.RunStatusPaused || r3.PauseReason == nil || *r3.PauseReason != "reconciliation_mismatch" {
-		t.Fatalf("expected reconciliation_mismatch pause, got %+v", r3)
+	if r3.Status != store.RunStatusPaused || r3.PauseReason == nil || *r3.PauseReason != pauseReasonReconciliationMismatch {
+		t.Fatalf("expected %s pause, got %+v", pauseReasonReconciliationMismatch, r3)
 	}
 	wt3 := filepath.Join(stateDir, "worktrees", "run_2pc_mismatch")
 	if got := runGitTest(t, wt3, "rev-parse", "HEAD"); got != head3 {

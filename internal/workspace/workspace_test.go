@@ -9,13 +9,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/google/go-cmp/cmp"
 )
 
 func TestAcquireLockMutualExclusionAndRelease(t *testing.T) {
 	stateDir := t.TempDir()
-	lockPath := LockPathForRepo(stateDir, "/tmp/example-repo")
+	lockPath := filepath.Join(stateDir, "locks", "example.lock")
 
 	lock1, err := AcquireLock(lockPath)
 	if err != nil {
@@ -50,14 +48,14 @@ func TestAcquireLockMutualExclusionAndRelease(t *testing.T) {
 		t.Fatalf("second AcquireLock err = %v, want ErrLockHeld", err)
 	}
 
-	// Symlinked repo paths resolve to the same lock path.
+	// Symlinked repo paths resolve to the same canonical path.
 	realRepo := t.TempDir()
 	linkRepo := filepath.Join(t.TempDir(), "repo-link")
 	if err := os.Symlink(realRepo, linkRepo); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := LockPathForRepo(stateDir, linkRepo), LockPathForRepo(stateDir, realRepo); got != want {
-		t.Fatalf("LockPathForRepo symlink mismatch: got %q, want %q", got, want)
+	if got, want := CanonicalPath(linkRepo), CanonicalPath(realRepo); got != want {
+		t.Fatalf("CanonicalPath symlink mismatch: got %q, want %q", got, want)
 	}
 
 	// Release must be idempotent.
@@ -124,10 +122,6 @@ func TestOpenat2SecurityAndIO(t *testing.T) {
 	secretPath := filepath.Join(outside, "secret.txt")
 	if err := os.WriteFile(secretPath, []byte("topsecret"), 0o600); err != nil {
 		t.Fatal(err)
-	}
-
-	if err := ProbeOpenat2(base); err != nil {
-		t.Fatalf("ProbeOpenat2(%q) failed: %v", base, err)
 	}
 
 	root, err := OpenRoot(base)
@@ -313,16 +307,6 @@ func TestDetectEOLAndHashes(t *testing.T) {
 	}
 	if len(hashes["a.txt"]) != 64 {
 		t.Fatalf("expected 64-char sha256 digest, got %q", hashes["a.txt"])
-	}
-
-	h1 := ComputeCandidateHash("assign1", []string{"go", "test"}, map[string]string{"a.txt": "1", "b.txt": "2"})
-	h2 := ComputeCandidateHash("assign1", []string{"go", "test"}, map[string]string{"b.txt": "2", "./a.txt": "1"})
-	h3 := ComputeCandidateHash("assign2", []string{"go", "test"}, map[string]string{"a.txt": "1", "b.txt": "2"})
-	if diff := cmp.Diff(h1, h2); diff != "" {
-		t.Fatalf("candidate hash not order-independent:\n%s", diff)
-	}
-	if h1 == h3 {
-		t.Fatalf("expected different hash for different assignmentHash")
 	}
 }
 
@@ -523,7 +507,7 @@ func TestSymlinkAndHashMonitoredFiles(t *testing.T) {
 		t.Helper()
 		cmd := exec.Command("git", args...)
 		cmd.Dir = repoDir
-		cmd.Env = append(os.Environ(),
+		cmd.Env = SanitizedGitEnv(
 			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t",
 			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t",
 		)

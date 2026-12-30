@@ -51,7 +51,6 @@ func (s *thinkTagSplitter) Feed(chunk string) (content, reasoning string) {
 	return cBuf.String(), rBuf.String()
 }
 
-// Flush emits any remaining buffered tail when the stream ends.
 func (s *thinkTagSplitter) Flush() (content, reasoning string) {
 	rem := s.pending
 	s.pending = ""

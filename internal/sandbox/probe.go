@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"regexp"
@@ -15,6 +16,8 @@ import (
 
 	"rail/internal/workspace"
 )
+
+const minWarnAvailableBytes int64 = 1 << 30
 
 var kernelVersionRe = regexp.MustCompile(`^(\d+)\.(\d+)`)
 
@@ -29,12 +32,12 @@ func ProbeEnv(ctx context.Context, cacheDir string, cacheMaxBytes int64, inferen
 	report.Checks = append(report.Checks, kCheck)
 
 	// 2. bwrap_version_flags
-	bwrapVerCheck, bwrapVerStr, bwrapVerOK := probeBwrapVersionFlags(ctx)
+	bwrapVerCheck, bwrapVerStr, bwrapPath, bwrapVerOK := probeBwrapVersionFlags(ctx)
 	report.BwrapVersion = bwrapVerStr
 	report.Checks = append(report.Checks, bwrapVerCheck)
 
 	// 3. bwrap_live_probe
-	bwrapLiveCheck, bwrapLiveOK, appArmorBlocked := probeBwrapLive(ctx, bwrapVerOK)
+	bwrapLiveCheck, bwrapLiveOK, appArmorBlocked := probeBwrapLive(ctx, bwrapPath, bwrapVerOK)
 	report.Checks = append(report.Checks, bwrapLiveCheck)
 
 	// 4. landlock_abi_seccomp
@@ -87,7 +90,7 @@ func NewRunner(report ProbeReport) (Runner, error) {
 	case BackendBwrap:
 		return NewBwrapRunner(report.HasCgroupV2)
 	case BackendLandlock:
-		return NewLandlockRunner("")
+		return NewLandlockRunner()
 	default:
 		return nil, ErrSandboxUnavailable
 	}
@@ -147,15 +150,16 @@ func parseKernelMajorMinor(release string) (int, int, bool) {
 	return maj, minV, true
 }
 
-func probeBwrapVersionFlags(ctx context.Context) (check ProbeCheck, ver string, ok bool) {
-	bwrapPath, err := exec.LookPath("bwrap")
+func probeBwrapVersionFlags(ctx context.Context) (check ProbeCheck, ver string, bwrapPath string, ok bool) {
+	var err error
+	bwrapPath, err = exec.LookPath("bwrap")
 	if err != nil {
 		return ProbeCheck{
 			Name:    "bwrap_version_flags",
 			Status:  StatusWarn,
 			Message: "bubblewrap not installed (Landlock fallback required)",
 			Detail:  err.Error(),
-		}, "", false
+		}, "", "", false
 	}
 	verOut, err := exec.CommandContext(ctx, bwrapPath, "--version").CombinedOutput()
 	if err != nil {
@@ -164,7 +168,7 @@ func probeBwrapVersionFlags(ctx context.Context) (check ProbeCheck, ver string, 
 			Status:  StatusWarn,
 			Message: "failed to query bwrap --version",
 			Detail:  strings.TrimSpace(string(verOut)),
-		}, "", false
+		}, "", "", false
 	}
 	ver = strings.TrimSpace(string(verOut))
 	maj, minV, pat, parsed := ParseBwrapVersion(ver)
@@ -173,14 +177,14 @@ func probeBwrapVersionFlags(ctx context.Context) (check ProbeCheck, ver string, 
 			Name:    "bwrap_version_flags",
 			Status:  StatusWarn,
 			Message: fmt.Sprintf("could not parse bwrap version %q", ver),
-		}, ver, false
+		}, ver, bwrapPath, false
 	}
 	if !versionAtLeast(maj, minV, pat, 0, 12, 0) {
 		return ProbeCheck{
 			Name:    "bwrap_version_flags",
 			Status:  StatusWarn,
 			Message: fmt.Sprintf("bwrap %d.%d.%d below 0.12.0 floor (Landlock fallback required)", maj, minV, pat),
-		}, ver, false
+		}, ver, bwrapPath, false
 	}
 
 	helpOut, err := exec.CommandContext(ctx, bwrapPath, "--help").CombinedOutput()
@@ -190,7 +194,7 @@ func probeBwrapVersionFlags(ctx context.Context) (check ProbeCheck, ver string, 
 			Status:  StatusWarn,
 			Message: "failed to query bwrap --help flags",
 			Detail:  strings.TrimSpace(string(helpOut)),
-		}, ver, false
+		}, ver, bwrapPath, false
 	}
 	help := string(helpOut)
 	var missing []string
@@ -204,7 +208,7 @@ func probeBwrapVersionFlags(ctx context.Context) (check ProbeCheck, ver string, 
 			Name:    "bwrap_version_flags",
 			Status:  StatusWarn,
 			Message: fmt.Sprintf("bwrap %d.%d.%d missing required flags: %s", maj, minV, pat, strings.Join(missing, ", ")),
-		}, ver, false
+		}, ver, bwrapPath, false
 	}
 
 	if !versionAtLeast(maj, minV, pat, 0, 13, 1) {
@@ -212,16 +216,16 @@ func probeBwrapVersionFlags(ctx context.Context) (check ProbeCheck, ver string, 
 			Name:    "bwrap_version_flags",
 			Status:  StatusWarn,
 			Message: fmt.Sprintf("bwrap %d.%d.%d meets 0.12.0 floor (>= 0.13.1 recommended)", maj, minV, pat),
-		}, ver, true
+		}, ver, bwrapPath, true
 	}
 	return ProbeCheck{
 		Name:    "bwrap_version_flags",
 		Status:  StatusPass,
 		Message: fmt.Sprintf("bwrap %d.%d.%d with required security flags", maj, minV, pat),
-	}, ver, true
+	}, ver, bwrapPath, true
 }
 
-func probeBwrapLive(ctx context.Context, versionOK bool) (check ProbeCheck, ok bool, appArmorBlocked bool) {
+func probeBwrapLive(ctx context.Context, bwrapPath string, versionOK bool) (check ProbeCheck, ok bool, appArmorBlocked bool) {
 	if !versionOK {
 		return ProbeCheck{
 			Name:    "bwrap_live_probe",
@@ -257,41 +261,25 @@ func probeBwrapLive(ctx context.Context, versionOK bool) (check ProbeCheck, ok b
 	probeFile := os.NewFile(uintptr(probeFD), "rail-bwrap-probe")
 	defer func() { _ = probeFile.Close() }()
 
-	seccompFilter, err := BuildSeccompFilter(false)
+	seccompFile, err := newSeccompMemFD()
 	if err != nil {
 		return ProbeCheck{
 			Name:    "bwrap_live_probe",
 			Status:  StatusWarn,
-			Message: "failed to build seccomp filter for bwrap --add-seccomp-fd probe",
-			Detail:  err.Error(),
-		}, false, false
-	}
-	seccompFile, err := ExportSeccompMemFD(seccompFilter)
-	seccompFilter.Release()
-	if err != nil {
-		return ProbeCheck{
-			Name:    "bwrap_live_probe",
-			Status:  StatusWarn,
-			Message: "failed to export seccomp memfd for bwrap --add-seccomp-fd probe",
+			Message: "failed to prepare seccomp memfd for bwrap --add-seccomp-fd probe",
 			Detail:  err.Error(),
 		}, false, false
 	}
 	defer func() { _ = seccompFile.Close() }()
 
-	args := []string{
-		"--unshare-user",
-		"--unshare-net",
-		"--disable-userns",
-		"--cap-drop", "ALL",
-	}
-	args = appendSysMountArgs(args)
+	args := appendSysMountArgs(bwrapNamespaceFlags())
 	args = append(args,
 		"--ro-bind-fd", "3", "/workspace",
 		"--add-seccomp-fd", "4",
 		trueBin,
 	)
 
-	cmd := exec.CommandContext(ctx, "bwrap", args...)
+	cmd := exec.CommandContext(ctx, bwrapPath, args...)
 	cmd.ExtraFiles = []*os.File{probeFile, seccompFile}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -373,7 +361,8 @@ func probeOpenat2(cacheDir string) (ProbeCheck, bool) {
 	} else {
 		dir = os.TempDir()
 	}
-	if err := workspace.ProbeOpenat2(dir); err != nil {
+	r, err := workspace.OpenRoot(dir)
+	if err != nil {
 		return ProbeCheck{
 			Name:    "openat2_probe",
 			Status:  StatusFail,
@@ -381,6 +370,7 @@ func probeOpenat2(cacheDir string) (ProbeCheck, bool) {
 			Detail:  err.Error(),
 		}, false
 	}
+	_ = r.Close()
 	return ProbeCheck{
 		Name:    "openat2_probe",
 		Status:  StatusPass,
@@ -437,15 +427,8 @@ func probeCgroupV2(ctx context.Context) (ProbeCheck, bool) {
 			Message: "systemd-run not found; cgroup v2 scope limits unavailable",
 		}, false
 	}
-	out, err := exec.CommandContext(
-		ctx,
-		systemdRun,
-		"--user", "--scope", "-q",
-		"-p", "CPUQuota=100%",
-		"-p", "MemoryMax=256M",
-		"-p", "TasksMax=64",
-		"--", "true",
-	).CombinedOutput()
+	args := systemdScopeArgs([]string{"CPUQuota=100%", "MemoryMax=256M", "TasksMax=64"}, "true")
+	out, err := exec.CommandContext(ctx, systemdRun, args...).CombinedOutput()
 	if err != nil {
 		return ProbeCheck{
 			Name:    "cgroup_v2_delegation",
@@ -459,4 +442,79 @@ func probeCgroupV2(ctx context.Context) (ProbeCheck, bool) {
 		Status:  StatusPass,
 		Message: "cgroup v2 unified hierarchy + delegated cpu/memory/pids + systemd-run limits available",
 	}, true
+}
+
+// CheckCacheHeadroom verifies cacheDir is writable and reports available filesystem space.
+func CheckCacheHeadroom(cacheDir string, maxBytes int64) ProbeCheck {
+	if cacheDir == "" {
+		return ProbeCheck{
+			Name:    "cache_headroom",
+			Status:  StatusFail,
+			Message: "cache directory path is empty",
+		}
+	}
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		return ProbeCheck{
+			Name:    "cache_headroom",
+			Status:  StatusFail,
+			Message: "cannot create cache directory",
+			Detail:  err.Error(),
+		}
+	}
+	probe, err := os.CreateTemp(cacheDir, ".rail-probe-*")
+	if err != nil {
+		return ProbeCheck{
+			Name:    "cache_headroom",
+			Status:  StatusFail,
+			Message: "cache directory is not writable",
+			Detail:  err.Error(),
+		}
+	}
+	probePath := probe.Name()
+	_, wErr := probe.WriteString("ok")
+	cErr := probe.Close()
+	_ = os.Remove(probePath)
+	if wErr != nil || cErr != nil {
+		return ProbeCheck{
+			Name:    "cache_headroom",
+			Status:  StatusFail,
+			Message: "cache directory write probe failed",
+			Detail:  fmt.Sprintf("write=%v close=%v", wErr, cErr),
+		}
+	}
+
+	var st unix.Statfs_t
+	if err := unix.Statfs(cacheDir, &st); err != nil {
+		return ProbeCheck{
+			Name:    "cache_headroom",
+			Status:  StatusWarn,
+			Message: "cache writable, but statfs failed",
+			Detail:  err.Error(),
+		}
+	}
+	var avail int64
+	if st.Bsize > 0 {
+		bsize := uint64(st.Bsize)
+		if st.Bavail > math.MaxInt64/bsize {
+			avail = math.MaxInt64
+		} else {
+			avail = int64(st.Bavail * bsize)
+		}
+	}
+	threshold := maxBytes
+	if threshold <= 0 {
+		threshold = minWarnAvailableBytes
+	}
+	if avail < threshold {
+		return ProbeCheck{
+			Name:    "cache_headroom",
+			Status:  StatusWarn,
+			Message: fmt.Sprintf("cache writable, low free space (%d MiB available, cap %d MiB)", avail>>20, threshold>>20),
+		}
+	}
+	return ProbeCheck{
+		Name:    "cache_headroom",
+		Status:  StatusPass,
+		Message: fmt.Sprintf("cache writable (%d MiB available)", avail>>20),
+	}
 }

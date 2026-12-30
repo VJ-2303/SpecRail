@@ -1,12 +1,10 @@
 package workspace
 
 import (
-	"archive/tar"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,20 +12,7 @@ import (
 	"strings"
 )
 
-const (
-	maxArchiveFiles      = 200_000
-	maxArchiveHeaders    = maxArchiveFiles * 2
-	maxArchiveTotalBytes = 2 << 30 // 2 GiB
-	maxArchiveFileBytes  = 256 << 20
-	maxGitStderrBytes    = 8192
-)
-
-// EOLInfo holds Git's per-file line-ending metadata from `git ls-files --eol -z`.
-type EOLInfo struct {
-	Index    string
-	Worktree string
-	Attr     string
-}
+const maxGitStderrBytes = 8192
 
 // HeadTriplet records the commit, tree, and parent SHAs of HEAD for 2PC verification.
 type HeadTriplet struct {
@@ -44,17 +29,9 @@ type WorktreeInfo struct {
 	IncludedPaths map[string]bool
 }
 
-// GitRepo provides Git CLI operations rooted at a repository or worktree directory.
-type GitRepo struct {
-	Dir string
-}
-
-// NewGitRepo returns a GitRepo helper for dir.
-func NewGitRepo(dir string) *GitRepo {
-	return &GitRepo{Dir: dir}
-}
-
-func sanitizedGitEnv() []string {
+// SanitizedGitEnv returns os.Environ() with hostile GIT_* overrides stripped,
+// GIT_TERMINAL_PROMPT=0 and GIT_LITERAL_PATHSPECS=1 forced, plus any extra entries.
+func SanitizedGitEnv(extra ...string) []string {
 	blocked := map[string]bool{
 		"GIT_DIR":                          true,
 		"GIT_WORK_TREE":                    true,
@@ -75,7 +52,7 @@ func sanitizedGitEnv() []string {
 		"GIT_TERMINAL_PROMPT":              true,
 	}
 	env := os.Environ()
-	out := make([]string, 0, len(env)+2)
+	out := make([]string, 0, len(env)+2+len(extra))
 	for _, entry := range env {
 		key, _, ok := strings.Cut(entry, "=")
 		if !ok || blocked[key] {
@@ -84,10 +61,15 @@ func sanitizedGitEnv() []string {
 		out = append(out, entry)
 	}
 	out = append(out, "GIT_TERMINAL_PROMPT=0", "GIT_LITERAL_PATHSPECS=1")
+	out = append(out, extra...)
 	return out
 }
 
 func runGit(ctx context.Context, dir string, stdin []byte, args ...string) (stdout, stderr []byte, exitCode int, err error) {
+	return runGitWithEnv(ctx, dir, stdin, nil, args...)
+}
+
+func runGitWithEnv(ctx context.Context, dir string, stdin []byte, extraEnv []string, args ...string) (stdout, stderr []byte, exitCode int, err error) {
 	fullArgs := make([]string, 0, len(args)+4)
 	fullArgs = append(fullArgs, "-c", "core.quotepath=false", "-c", "core.fsmonitor=false")
 	fullArgs = append(fullArgs, args...)
@@ -96,7 +78,7 @@ func runGit(ctx context.Context, dir string, stdin []byte, args ...string) (stdo
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.Env = sanitizedGitEnv()
+	cmd.Env = SanitizedGitEnv(extraEnv...)
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
@@ -163,11 +145,16 @@ func isHexSHA(s string) bool {
 	return true
 }
 
-func isGitInternalPath(rel string) bool {
-	return rel == ".git" || strings.HasPrefix(rel, ".git/")
+// IsGitInternalPath reports whether any path segment of rel is ".git".
+func IsGitInternalPath(rel string) bool {
+	for seg := range strings.SplitSeq(rel, "/") {
+		if seg == ".git" {
+			return true
+		}
+	}
+	return false
 }
 
-// RepoRoot returns the top-level Git working tree root for dir.
 func RepoRoot(ctx context.Context, dir string) (string, error) {
 	out, _, _, err := runGit(ctx, dir, nil, "rev-parse", "--show-toplevel")
 	if err != nil {
@@ -208,34 +195,6 @@ func ListFilesNul(ctx context.Context, dir string) ([]string, error) {
 		return nil, err
 	}
 	return splitNul(out), nil
-}
-
-// ListFilesEOL returns Git's line-ending metadata keyed by repository-relative path.
-func ListFilesEOL(ctx context.Context, dir string) (map[string]EOLInfo, error) {
-	out, _, _, err := runGit(ctx, dir, nil, "ls-files", "--eol", "-z")
-	if err != nil {
-		return nil, err
-	}
-	result := make(map[string]EOLInfo)
-	for _, entry := range splitNul(out) {
-		meta, rel, ok := strings.Cut(entry, "\t")
-		if !ok {
-			continue
-		}
-		var info EOLInfo
-		for _, tok := range strings.Fields(meta) {
-			switch {
-			case strings.HasPrefix(tok, "i/"):
-				info.Index = strings.TrimPrefix(tok, "i/")
-			case strings.HasPrefix(tok, "w/"):
-				info.Worktree = strings.TrimPrefix(tok, "w/")
-			case strings.HasPrefix(tok, "attr/"):
-				info.Attr = strings.TrimPrefix(tok, "attr/")
-			}
-		}
-		result[rel] = info
-	}
-	return result, nil
 }
 
 // CreateWorktree creates branchName at baseCommit, checks it out into worktreePath,
@@ -285,7 +244,7 @@ func copyWorktreeIncludes(ctx context.Context, repoRoot, worktreePath string, re
 
 	incInfo, err := srcRoot.StatFile(".worktreeinclude")
 	if err != nil {
-		if isNotFound(err) || errors.Is(err, ErrSymlinkEncountered) {
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrSymlinkEncountered) {
 			return nil
 		}
 		return fmt.Errorf("stat .worktreeinclude: %w", err)
@@ -346,7 +305,7 @@ func copyWorktreeIncludes(ctx context.Context, repoRoot, worktreePath string, re
 	defer func() { _ = dstRoot.Close() }()
 
 	for _, rel := range matches {
-		if isGitInternalPath(rel) {
+		if IsGitInternalPath(rel) {
 			continue
 		}
 		if err := ValidateRelPath(rel); err != nil {
@@ -396,7 +355,7 @@ func ChangedPaths(ctx context.Context, worktreeDir string, excludePaths map[stri
 			continue
 		}
 		rel := entry[3:]
-		if excludePaths[rel] || isGitInternalPath(rel) {
+		if excludePaths[rel] || IsGitInternalPath(rel) {
 			continue
 		}
 		seen[rel] = true
@@ -494,7 +453,7 @@ func WriteTree2PC(ctx context.Context, worktreeDir string, stagePaths []string) 
 	unique := make([]string, 0, len(stagePaths))
 	seen := make(map[string]bool, len(stagePaths))
 	for _, p := range stagePaths {
-		if isGitInternalPath(p) {
+		if IsGitInternalPath(p) {
 			return "", fmt.Errorf("%w: refusing to stage .git path %q", ErrInvalidPath, p)
 		}
 		if err := ValidateRelPath(p); err != nil {
@@ -578,118 +537,30 @@ func InspectHeadTriplet(ctx context.Context, worktreeDir string) (HeadTriplet, e
 	return triplet, nil
 }
 
-// ArchiveCheckpoint streams `git archive --format=tar <commitSHA>` and safely extracts
-// regular files and directories into dstDir strictly through openat2. Symlinks, hardlinks,
-// special files, and traversal paths are rejected with ErrInvalidArchive.
-func ArchiveCheckpoint(ctx context.Context, repoOrWorktreeDir, commitSHA, dstDir string) error {
-	sha, err := ResolveCommit(ctx, repoOrWorktreeDir, commitSHA)
+// ExtractCommit materializes commitSHA into dstDir using a temporary index with
+// read-tree + checkout-index (core.symlinks=false) so repository .gitattributes
+// (export-ignore/export-subst) cannot hide or alter baseline files.
+func ExtractCommit(ctx context.Context, repoDir, commitSHA, dstDir string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	idxFile, err := os.CreateTemp("", "rail-extract-idx-*")
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dstDir, 0o700); err != nil {
-		return fmt.Errorf("create archive directory %q: %w", dstDir, err)
-	}
-	dstRoot, err := OpenRoot(dstDir)
-	if err != nil {
+	idxPath := idxFile.Name()
+	_ = idxFile.Close()
+	_ = os.Remove(idxPath) // git read-tree creates the index file fresh
+	defer func() { _ = os.Remove(idxPath) }()
+
+	extraEnv := []string{"GIT_INDEX_FILE=" + idxPath}
+	if _, _, _, err := runGitWithEnv(ctx, repoDir, nil, extraEnv, "read-tree", commitSHA); err != nil {
 		return err
 	}
-	defer func() { _ = dstRoot.Close() }()
-
-	cmd := exec.CommandContext(ctx, "git", "-c", "core.quotepath=false", "-c", "core.fsmonitor=false", "archive", "--format=tar", sha)
-	cmd.Dir = repoOrWorktreeDir
-	cmd.Env = sanitizedGitEnv()
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return fmt.Errorf("git archive stdout pipe: %w", err)
-	}
-	var errBuf bytes.Buffer
-	cmd.Stderr = &errBuf
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("%w: start git archive: %w", ErrGitCommand, err)
-	}
-
-	extractErr := extractTarSafe(dstRoot, stdout)
-	if extractErr != nil {
-		_ = stdout.Close()
-		_ = cmd.Wait()
-		return extractErr
-	}
-	waitErr := cmd.Wait()
-	if waitErr != nil {
-		errText := strings.TrimSpace(truncateString(errBuf.String(), maxGitStderrBytes))
-		return fmt.Errorf("%w: git archive: %s: %w", ErrGitCommand, errText, waitErr)
+	if _, _, _, err := runGitWithEnv(ctx, repoDir, nil, extraEnv, "-c", "core.symlinks=false", "--work-tree="+dstDir, "checkout-index", "-a", "-f"); err != nil {
+		return err
 	}
 	return nil
-}
-
-func extractTarSafe(dstRoot *Root, r io.Reader) error {
-	tr := tar.NewReader(r)
-	var headerCount, fileCount int
-	var totalBytes int64
-
-	for {
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("%w: read tar header: %w", ErrInvalidArchive, err)
-		}
-
-		headerCount++
-		if headerCount > maxArchiveHeaders {
-			return fmt.Errorf("%w: archive exceeds %d headers", ErrInvalidArchive, maxArchiveHeaders)
-		}
-
-		// Git inserts a pax global header storing the commit SHA; skip metadata headers.
-		if hdr.Typeflag == tar.TypeXGlobalHeader || hdr.Typeflag == tar.TypeXHeader {
-			continue
-		}
-
-		fileCount++
-		if fileCount > maxArchiveFiles {
-			return fmt.Errorf("%w: archive exceeds %d entries", ErrInvalidArchive, maxArchiveFiles)
-		}
-
-		name := strings.TrimSuffix(hdr.Name, "/")
-		if isGitInternalPath(name) {
-			return fmt.Errorf("%w: forbidden .git entry %q", ErrInvalidArchive, hdr.Name)
-		}
-		if err := ValidateRelPath(name); err != nil {
-			return fmt.Errorf("%w: %w", ErrInvalidArchive, err)
-		}
-
-		switch hdr.Typeflag {
-		case tar.TypeDir:
-			if err := dstRoot.MkdirAll(name, 0o755); err != nil {
-				return fmt.Errorf("archive mkdir %q: %w", name, err)
-			}
-		case tar.TypeReg:
-			if hdr.Size < 0 || hdr.Size > maxArchiveFileBytes {
-				return fmt.Errorf("%w: file %q invalid size %d", ErrInvalidArchive, name, hdr.Size)
-			}
-			totalBytes += hdr.Size
-			if totalBytes > maxArchiveTotalBytes {
-				return fmt.Errorf("%w: archive exceeds %d bytes", ErrInvalidArchive, maxArchiveTotalBytes)
-			}
-			data, err := io.ReadAll(io.LimitReader(tr, hdr.Size+1))
-			if err != nil {
-				return fmt.Errorf("%w: read entry %q: %w", ErrInvalidArchive, name, err)
-			}
-			if int64(len(data)) != hdr.Size {
-				return fmt.Errorf("%w: size mismatch for %q", ErrInvalidArchive, name)
-			}
-			perm := os.FileMode(0o644)
-			if hdr.Mode&0o111 != 0 {
-				perm = 0o755
-			}
-			if err := dstRoot.WriteFileAtomic(name, data, perm); err != nil {
-				return fmt.Errorf("archive write %q: %w", name, err)
-			}
-		default:
-			return fmt.Errorf("%w: forbidden entry type %q for %q", ErrInvalidArchive, string(hdr.Typeflag), hdr.Name)
-		}
-	}
 }
 
 // ResetToCommit hard-resets worktreeDir to commitSHA and safely removes cleanUntracked paths
@@ -725,10 +596,10 @@ func ResetToCommit(ctx context.Context, worktreeDir, commitSHA string, cleanUntr
 	defer func() { _ = root.Close() }()
 
 	for _, rel := range cleanUntracked {
-		if isGitInternalPath(rel) || !untrackedSet[rel] {
+		if IsGitInternalPath(rel) || !untrackedSet[rel] {
 			continue
 		}
-		if err := root.RemoveFile(rel); err != nil && !isNotFound(err) {
+		if err := root.RemoveFile(rel); err != nil && !errors.Is(err, ErrNotFound) {
 			return fmt.Errorf("clean untracked %q: %w", rel, err)
 		}
 	}
@@ -736,8 +607,8 @@ func ResetToCommit(ctx context.Context, worktreeDir, commitSHA string, cleanUntr
 }
 
 // BuildSnapshot copies tracked and non-ignored untracked files from worktreeRoot into a clean
-// snapshot directory dstDir using openat2 on both sides, skipping .git/** and excludePaths.
-// Symlinks encountered in the snapshot file set return ErrSymlinkEncountered.
+// snapshot directory dstDir using openat2 on both sides, skipping .git/**, excludePaths,
+// submodule directories, and escaping/absolute symlinks while preserving safe relative symlinks.
 func BuildSnapshot(ctx context.Context, worktreeRoot *Root, dstDir string, excludePaths map[string]bool) (*Root, error) {
 	if worktreeRoot == nil {
 		return nil, fmt.Errorf("%w: nil worktree root", ErrInvalidPath)
@@ -760,24 +631,30 @@ func BuildSnapshot(ctx context.Context, worktreeRoot *Root, dstDir string, exclu
 			_ = dstRoot.Close()
 			return nil, ctxErr
 		}
-		if isGitInternalPath(rel) || excludePaths[rel] {
+		if IsGitInternalPath(rel) || excludePaths[rel] {
 			continue
 		}
 		if err := worktreeRoot.CopyInto(dstRoot, rel); err != nil {
-			if isNotFound(err) || errors.Is(err, ErrIsDir) {
+			if errors.Is(err, ErrNotFound) || errors.Is(err, ErrIsDir) {
 				// File deleted in working tree or git submodule directory.
 				continue
 			}
 			if errors.Is(err, ErrSymlinkEncountered) {
-				if target, lerr := worktreeRoot.ReadlinkRel(rel); lerr == nil {
-					if serr := dstRoot.CreateSymlinkRel(rel, target); serr != nil &&
-						!errors.Is(serr, ErrPathEscape) &&
-						!errors.Is(serr, ErrSymlinkEncountered) &&
-						!errors.Is(serr, ErrIsDir) &&
-						!errors.Is(serr, ErrInvalidPath) {
-						_ = dstRoot.Close()
-						return nil, fmt.Errorf("snapshot symlink %q: %w", rel, serr)
+				target, lerr := worktreeRoot.ReadlinkRel(rel)
+				if lerr != nil {
+					if errors.Is(lerr, ErrNotFound) || errors.Is(lerr, ErrInvalidPath) {
+						continue
 					}
+					_ = dstRoot.Close()
+					return nil, fmt.Errorf("snapshot readlink %q: %w", rel, lerr)
+				}
+				if serr := dstRoot.CreateSymlinkRel(rel, target); serr != nil &&
+					!errors.Is(serr, ErrPathEscape) &&
+					!errors.Is(serr, ErrSymlinkEncountered) &&
+					!errors.Is(serr, ErrIsDir) &&
+					!errors.Is(serr, ErrInvalidPath) {
+					_ = dstRoot.Close()
+					return nil, fmt.Errorf("snapshot symlink %q: %w", rel, serr)
 				}
 				continue
 			}
@@ -794,7 +671,7 @@ func CheckOraclePathSafety(ctx context.Context, worktreeDir string, relPaths []s
 		return nil
 	}
 	for _, rel := range relPaths {
-		if isGitInternalPath(rel) {
+		if IsGitInternalPath(rel) {
 			return fmt.Errorf("%w: %s", ErrOracleOverwrite, rel)
 		}
 		if err := ValidateRelPath(rel); err != nil {

@@ -5,6 +5,7 @@ import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"fmt"
+	"maps"
 	"path"
 	"regexp"
 	"slices"
@@ -18,23 +19,14 @@ var (
 	envKeyRe    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
 
-// forbiddenEnvKeys lists exact environment variable names plans may never override.
 var forbiddenEnvKeys = map[string]struct{}{
-	"RAIL_CACHE":       {},
-	"RAIL_LLM_API_KEY": {},
-	"RAIL_API_KEY":     {},
-	"HOME":             {},
-	"TMPDIR":           {},
-	"XDG_CACHE_HOME":   {},
-	"XDG_CONFIG_HOME":  {},
-	"XDG_DATA_HOME":    {},
-	"XDG_STATE_HOME":   {},
-	"XDG_RUNTIME_DIR":  {},
-	"BASH_ENV":         {},
-	"ENV":              {},
-	"GLIBC_TUNABLES":   {},
-	"GCONV_PATH":       {},
-	"PATH":             {},
+	"HOME":           {},
+	"TMPDIR":         {},
+	"BASH_ENV":       {},
+	"ENV":            {},
+	"GLIBC_TUNABLES": {},
+	"GCONV_PATH":     {},
+	"PATH":           {},
 }
 
 // forbiddenEnvPrefixes lists environment variable prefixes plans may never
@@ -510,11 +502,11 @@ func validatePlanSemantics(p *Plan, ve *ValidationError, checkRequired bool) {
 		if step.RegressionCmd != nil {
 			validateArgv(step.RegressionCmd, sp+".regression_cmd", ve)
 		}
-		for _, k := range slices.Sorted(mapsKeys(step.Env)) {
+		for _, k := range slices.Sorted(maps.Keys(step.Env)) {
 			ep := sp + ".env." + k
 			if !envKeyRe.MatchString(k) {
 				ve.add(ep, "invalid_env_key", fmt.Sprintf("invalid env key %q", k))
-			} else if isForbiddenEnvKey(k) {
+			} else if IsForbiddenEnvKey(k) {
 				ve.add(ep, "forbidden_env_key", fmt.Sprintf("env key %q is forbidden", k))
 			}
 			if strings.ContainsRune(step.Env[k], 0) {
@@ -602,7 +594,7 @@ func shellHasCommandString(rest []string) bool {
 			}
 			name, _, hasValue := strings.Cut(arg[2:], "=")
 			if !hasValue && (name == "rcfile" || name == "init-file") {
-				i++ // option consumes the next argv element
+				i++
 			}
 			continue
 		}
@@ -613,7 +605,7 @@ func shellHasCommandString(rest []string) bool {
 				return true
 			case 'o', 'O':
 				if j == len(cluster)-1 {
-					i++ // option name is supplied as the next argv element
+					i++
 				}
 				j = len(cluster)
 			}
@@ -622,16 +614,9 @@ func shellHasCommandString(rest []string) bool {
 	return false
 }
 
-// isShellCommandFlag reports whether arg asks a shell to execute a command
-// string, including combined short flags such as -xc, -lce, or --command.
+// isShellCommandFlag reports whether arg is --command or --command=....
 func isShellCommandFlag(arg string) bool {
-	if arg == "--command" || strings.HasPrefix(arg, "--command=") {
-		return true
-	}
-	if len(arg) < 2 || arg[0] != '-' || arg[1] == '-' {
-		return false
-	}
-	return strings.ContainsRune(arg[1:], 'c')
+	return arg == "--command" || strings.HasPrefix(arg, "--command=")
 }
 
 // resolveInvokedBinary unwraps env (with its options and KEY=VALUE
@@ -689,13 +674,13 @@ func resolveInvokedBinary(argv []string) (string, []string, bool) {
 func envOption(arg string) (takesArg, splitString bool) {
 	if strings.HasPrefix(arg, "--") {
 		name, _, hasValue := strings.Cut(arg[2:], "=")
-		if name != "" && longOptionMatches(name, "split-string") {
+		if name != "" && strings.HasPrefix("split-string", name) {
 			return false, true
 		}
-		if name != "" && (longOptionMatches(name, "argv0") ||
-			longOptionMatches(name, "env0-from") ||
-			longOptionMatches(name, "unset") ||
-			longOptionMatches(name, "chdir")) {
+		if name != "" && (strings.HasPrefix("argv0", name) ||
+			strings.HasPrefix("env0-from", name) ||
+			strings.HasPrefix("unset", name) ||
+			strings.HasPrefix("chdir", name)) {
 			return !hasValue, false
 		}
 		return false, false
@@ -714,11 +699,9 @@ func envOption(arg string) (takesArg, splitString bool) {
 	return false, false
 }
 
-func longOptionMatches(abbrev, full string) bool {
-	return strings.HasPrefix(full, abbrev)
-}
-
-func isForbiddenEnvKey(k string) bool {
+// IsForbiddenEnvKey reports whether k is disallowed in plan or sandbox env maps
+// (loader injection, Rail internals, sandbox internals, or core POSIX paths).
+func IsForbiddenEnvKey(k string) bool {
 	upper := strings.ToUpper(k)
 	if _, bad := forbiddenEnvKeys[upper]; bad {
 		return true
@@ -731,14 +714,11 @@ func isForbiddenEnvKey(k string) bool {
 	return false
 }
 
-// ValidateEnvKeyWithForbidden validates that key is a well-formed environment
-// variable name that is not forbidden by plan policy or extraForbidden (for
-// example the user's configured inference API key variable).
 func ValidateEnvKeyWithForbidden(key string, extraForbidden ...string) error {
 	if !envKeyRe.MatchString(key) {
 		return fmt.Errorf("%w: invalid env key %q", ErrInvalidPlan, key)
 	}
-	if isForbiddenEnvKey(key) {
+	if IsForbiddenEnvKey(key) {
 		return fmt.Errorf("%w: env key %q is forbidden", ErrInvalidPlan, key)
 	}
 	for _, extra := range extraForbidden {
@@ -812,7 +792,7 @@ func ApplyResumePlan(existing, updated *Plan, activeStepIndex int) (*Plan, *Vali
 }
 
 func checkUnknownKeys(obj map[string]jsontext.Value, objPath string, allowed map[string]struct{}, ve *ValidationError) {
-	for _, k := range slices.Sorted(mapsKeys(obj)) {
+	for _, k := range slices.Sorted(maps.Keys(obj)) {
 		if _, ok := allowed[k]; !ok {
 			ve.add(objPath+"."+k, "unknown_field", fmt.Sprintf("unexpected property %q", k))
 		}
@@ -889,14 +869,4 @@ func decodeStringSlice(raw jsontext.Value, fieldPath string, ve *ValidationError
 		}
 	}
 	return out
-}
-
-func mapsKeys[V any](m map[string]V) func(func(string) bool) {
-	return func(yield func(string) bool) {
-		for k := range m {
-			if !yield(k) {
-				return
-			}
-		}
-	}
 }

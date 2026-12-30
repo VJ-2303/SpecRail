@@ -3,21 +3,16 @@ package workspace
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json/jsontext"
-	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
-	"path"
-	"slices"
 	"strings"
 )
 
-// DeletedDigest is the sentinel digest recorded for files that do not exist.
-const DeletedDigest = "<deleted>"
-
-// DirDigest is the sentinel digest recorded for directory entries (e.g., git submodules).
-const DirDigest = "<dir>"
+const (
+	DeletedDigest = "<deleted>"
+	DirDigest     = "<dir>"
+)
 
 // LineEnding describes a file's detected line-ending style.
 type LineEnding string
@@ -47,15 +42,19 @@ func DetectEOL(data []byte) (LineEnding, bool) {
 		}
 	}
 	eofNewline := len(data) > 0 && data[len(data)-1] == '\n'
+	return classifyEOL(hasLF, hasCRLF), eofNewline
+}
+
+func classifyEOL(hasLF, hasCRLF bool) LineEnding {
 	switch {
 	case hasLF && hasCRLF:
-		return LineEndingMixed, eofNewline
+		return LineEndingMixed
 	case hasCRLF:
-		return LineEndingCRLF, eofNewline
+		return LineEndingCRLF
 	case hasLF:
-		return LineEndingLF, eofNewline
+		return LineEndingLF
 	default:
-		return LineEndingNone, eofNewline
+		return LineEndingNone
 	}
 }
 
@@ -89,7 +88,7 @@ func HashFiles(root *Root, relPaths []string) (map[string]string, error) {
 		}
 		data, err := root.ReadFile(rel, maxHashFileBytes)
 		if err != nil {
-			if isNotFound(err) {
+			if errors.Is(err, ErrNotFound) {
 				hashes[rel] = DeletedDigest
 				continue
 			}
@@ -119,7 +118,7 @@ func HashMonitoredFiles(root *Root, relPaths []string) (map[string]string, error
 		f, err := root.OpenRead(rel)
 		if err != nil {
 			switch {
-			case isNotFound(err):
+			case errors.Is(err, ErrNotFound):
 				hashes[rel] = DeletedDigest
 				continue
 			case errors.Is(err, ErrSymlinkEncountered):
@@ -151,57 +150,4 @@ func HashMonitoredFiles(root *Root, relPaths []string) (map[string]string, error
 	return hashes, nil
 }
 
-const maxHashFileBytes = 64 << 20 // 64 MiB safety cap per hashed file
-
-type candidateDigestEntry struct {
-	Path   string `json:"path"`
-	Digest string `json:"digest"`
-}
-
-type canonicalCandidate struct {
-	AssignmentHash string                 `json:"assignment_hash"`
-	VerifyCmd      []string               `json:"verify_cmd"`
-	Files          []candidateDigestEntry `json:"files"`
-}
-
-// ComputeCandidateHash returns the deterministic SHA-256 hex digest over
-// assignmentHash, verifyCmd, and cleaned sorted (relPath, digest) pairs using
-// RFC 8785 canonical JSON matching plan.ComputeCandidateHash.
-func ComputeCandidateHash(assignmentHash string, verifyCmd []string, hashes map[string]string) string {
-	cleaned := make(map[string]string, len(hashes))
-	for p, d := range hashes {
-		cleaned[path.Clean(p)] = d
-	}
-	paths := make([]string, 0, len(cleaned))
-	for p := range cleaned {
-		paths = append(paths, p)
-	}
-	slices.Sort(paths)
-
-	files := make([]candidateDigestEntry, len(paths))
-	for i, p := range paths {
-		files[i] = candidateDigestEntry{
-			Path:   p,
-			Digest: cleaned[p],
-		}
-	}
-
-	cmdCopy := make([]string, len(verifyCmd))
-	copy(cmdCopy, verifyCmd)
-
-	payload, err := jsonv2.Marshal(canonicalCandidate{
-		AssignmentHash: assignmentHash,
-		VerifyCmd:      cmdCopy,
-		Files:          files,
-	})
-	if err != nil {
-		// Marshaling only strings and structs of strings cannot fail.
-		panic(fmt.Sprintf("marshal canonical candidate: %v", err))
-	}
-	jv := jsontext.Value(payload)
-	if err := jv.Canonicalize(); err != nil {
-		panic(fmt.Sprintf("canonicalize candidate JSON: %v", err))
-	}
-	sum := sha256.Sum256(jv)
-	return hex.EncodeToString(sum[:])
-}
+const maxHashFileBytes = 64 << 20

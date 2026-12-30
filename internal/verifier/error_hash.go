@@ -190,3 +190,26 @@ func TruncateHeadTailUTF8(s string, maxBytes int) string {
 	}
 	return s[start:]
 }
+
+// TruncateUTF8Prefix caps s at maxBytes without splitting a multi-byte UTF-8 rune,
+// appending suffix when truncation occurs.
+func TruncateUTF8Prefix(s string, maxBytes int, suffix string) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	if len(suffix) > maxBytes {
+		suffix = suffix[:maxBytes]
+	}
+	budget := maxBytes - len(suffix)
+	if budget <= 0 {
+		return suffix
+	}
+	cut := min(budget, len(s))
+	for cut > 0 && cut < len(s) && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + suffix
+}

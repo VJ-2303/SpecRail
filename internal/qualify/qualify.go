@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -69,19 +70,7 @@ func Run(ctx context.Context, cfg Config) Report {
 
 	// 1. check-env (including live inference_probe)
 	t0 := time.Now()
-	envReport := sandbox.ProbeEnv(ctx, cfg.CacheBaseDir, cfg.CacheMaxBytes, func(pctx context.Context) sandbox.ProbeCheck {
-		pr := cfg.Client.Probe(pctx)
-		st := sandbox.StatusFail
-		if pr.OK {
-			st = sandbox.StatusPass
-		}
-		return sandbox.ProbeCheck{
-			Name:    "inference_probe",
-			Status:  st,
-			Message: pr.Message,
-			Detail:  fmt.Sprintf("model=%s tool_call=%t reasoning=%t latency=%s", pr.Model, pr.ToolCallSeen, pr.ReasoningSeen, pr.Latency.Round(time.Millisecond)),
-		}
-	})
+	envReport := sandbox.ProbeEnv(ctx, cfg.CacheBaseDir, cfg.CacheMaxBytes, NewInferenceProbe(cfg.Client))
 	rep.Backend = envReport.SelectedBackend
 	if !envReport.OK {
 		var failed []string
@@ -207,9 +196,16 @@ func Run(ctx context.Context, cfg Config) Report {
 		return rep
 	}
 
-	ah, _ := plan.ComputeAssignmentHash(step)
+	tHash := time.Now()
+	ah, err := plan.ComputeAssignmentHash(step)
+	if err != nil {
+		rep.Checks = append(rep.Checks, Check{Name: "assignment_hash", OK: false, Message: err.Error(), ElapsedMS: time.Since(tHash).Milliseconds()})
+		rep.ElapsedMS = time.Since(start).Milliseconds()
+		return rep
+	}
 
-	// Force failure on the first candidate verify invocation to test real recovery.
+	// Share one Verifier across pre-edit (unarmed -> real runner) and worker loop
+	// (armed -> injects one forced failure on the first candidate verify).
 	inj := &forcedFirstFailSandbox{inner: runner}
 	tVerifier := time.Now()
 	v, err := verifier.New(verifier.Config{
@@ -233,19 +229,8 @@ func Run(ctx context.Context, cfg Config) Report {
 		Verifier:     v,
 	}
 
-	// Pre-edit Red-before-Green check (using real inner runner).
 	tPre := time.Now()
-	vReal, _ := verifier.New(verifier.Config{
-		WorktreeRoot:   root,
-		Policy:         pe,
-		Step:           step,
-		AssignmentHash: ah,
-		CheckpointSHA:  baseSHA,
-		CacheDir:       cacheDir,
-		Sandbox:        runner,
-		Limits:         sandbox.DefaultLimits(),
-	})
-	preRes, err := vReal.RunPreEdit(ctx)
+	preRes, err := v.RunPreEdit(ctx)
 	if err != nil || preRes.Outcome != verifier.OutcomePassed {
 		msg := "pre-edit gate failed"
 		if err != nil {
@@ -259,9 +244,17 @@ func Run(ctx context.Context, cfg Config) Report {
 	}
 	rep.Checks = append(rep.Checks, Check{Name: "pre_edit_red", OK: true, Message: fmt.Sprintf("baseline red (exit=%d)", preRes.ExitCode), ElapsedMS: time.Since(tPre).Milliseconds()})
 
+	// Arm forced first failure only after pre-edit passes.
+	inj.armed.Store(true)
+
 	// 4. Multi-file edit + forced recovery check via live worker loop.
 	tWork := time.Now()
-	files, _ := workspace.ListFilesNul(ctx, repoDir)
+	files, err := workspace.ListFilesNul(ctx, repoDir)
+	if err != nil {
+		rep.Checks = append(rep.Checks, Check{Name: "multifile_forced_recovery", OK: false, Message: "list fixture files: " + err.Error(), ElapsedMS: time.Since(tWork).Milliseconds()})
+		rep.ElapsedMS = time.Since(start).Milliseconds()
+		return rep
+	}
 	tWorker := time.Now()
 	loop, err := worker.NewLoop(worker.Config{
 		Client:           cfg.Client,
@@ -282,8 +275,13 @@ func Run(ctx context.Context, cfg Config) Report {
 	}
 
 	stepRes := loop.RunStep(ctx)
-	changed, _ := workspace.ChangedPaths(ctx, repoDir, nil)
-	bothEdited := containsPath(changed, "math/add.go") && containsPath(changed, "format/label.go")
+	changed, err := workspace.ChangedPaths(ctx, repoDir, nil)
+	if err != nil {
+		rep.Checks = append(rep.Checks, Check{Name: "multifile_forced_recovery", OK: false, Message: "list changed paths: " + err.Error(), ElapsedMS: time.Since(tWork).Milliseconds()})
+		rep.ElapsedMS = time.Since(start).Milliseconds()
+		return rep
+	}
+	bothEdited := slices.Contains(changed, "math/add.go") && slices.Contains(changed, "format/label.go")
 	recovered := inj.injected.Load() && stepRes.Outcome == verifier.OutcomePassed
 
 	rep.Checks = append(rep.Checks, Check{
@@ -359,11 +357,12 @@ func RunProtectionProbe(ctx context.Context, router *worker.ToolRouter, repoDir 
 
 type forcedFirstFailSandbox struct {
 	inner    sandbox.Runner
+	armed    atomic.Bool
 	injected atomic.Bool
 }
 
 func (f *forcedFirstFailSandbox) ExecIsolated(ctx context.Context, req sandbox.ExecRequest) (sandbox.ExecResult, error) {
-	if f.injected.CompareAndSwap(false, true) {
+	if f.armed.Load() && f.injected.CompareAndSwap(false, true) {
 		return sandbox.ExecResult{
 			ExitCode: 1,
 			Stderr:   "--- FAIL: TestForcedQualificationRecovery (0.01s)\n    forced failure injected before attempt 1 verify; re-check Sum and FormatSum and re-run verify",
@@ -558,11 +557,19 @@ func TestNetworkBlocked(t *testing.T) {
 	return dir, sha, nil
 }
 
-func containsPath(list []string, target string) bool {
-	for _, p := range list {
-		if p == target {
-			return true
+// NewInferenceProbe adapts client.Probe into a sandbox.ProbeCheck callback.
+func NewInferenceProbe(client *inference.Client) func(context.Context) sandbox.ProbeCheck {
+	return func(pctx context.Context) sandbox.ProbeCheck {
+		pr := client.Probe(pctx)
+		st := sandbox.StatusFail
+		if pr.OK {
+			st = sandbox.StatusPass
+		}
+		return sandbox.ProbeCheck{
+			Name:    "inference_probe",
+			Status:  st,
+			Message: pr.Message,
+			Detail:  fmt.Sprintf("model=%s tool_call=%t reasoning=%t latency=%s", pr.Model, pr.ToolCallSeen, pr.ReasoningSeen, pr.Latency.Round(time.Millisecond)),
 		}
 	}
-	return false
 }

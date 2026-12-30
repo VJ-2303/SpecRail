@@ -81,25 +81,14 @@ func (s *Store) RecordAttempt(ctx context.Context, a Attempt) error {
 // the caller's sink policy.
 func (s *Store) FinishAttempt(ctx context.Context, attemptID, outcome, candidateHash string, errorHash, diffPath, reportPath *string, turnsUsed int) error {
 	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
-		var res sql.Result
-		var err error
-		if candidateHash != "" {
-			res, err = tx.ExecContext(ctx, `UPDATE attempts
-				SET outcome = ?, candidate_hash = ?, error_hash = ?, diff_path = ?, report_path = ?,
-				    turns_used = ?, finished_at = ?
-				WHERE attempt_id = ?`,
-				outcome, candidateHash, stringPtrNull(errorHash), stringPtrNull(diffPath),
-				stringPtrNull(reportPath), turnsUsed, nowUTC(), attemptID,
-			)
-		} else {
-			res, err = tx.ExecContext(ctx, `UPDATE attempts
-				SET outcome = ?, error_hash = ?, diff_path = ?, report_path = ?,
-				    turns_used = ?, finished_at = ?
-				WHERE attempt_id = ?`,
-				outcome, stringPtrNull(errorHash), stringPtrNull(diffPath),
-				stringPtrNull(reportPath), turnsUsed, nowUTC(), attemptID,
-			)
-		}
+		res, err := tx.ExecContext(ctx, `UPDATE attempts
+			SET outcome = ?, candidate_hash = COALESCE(NULLIF(?, ''), candidate_hash),
+			    error_hash = ?, diff_path = ?, report_path = ?,
+			    turns_used = ?, finished_at = ?
+			WHERE attempt_id = ?`,
+			outcome, candidateHash, stringPtrNull(errorHash), stringPtrNull(diffPath),
+			stringPtrNull(reportPath), turnsUsed, nowUTC(), attemptID,
+		)
 		if err != nil {
 			return fmt.Errorf("update: %w", err)
 		}

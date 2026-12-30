@@ -158,13 +158,6 @@ func TestParseAndValidate_DuplicateJSONKeysAndTypes(t *testing.T) {
 	}
 }
 
-func TestParseAndValidate_AllowsBashScriptFile(t *testing.T) {
-	raw := strings.Replace(validPlanJSON(), `["go", "test", "-count=1", "./internal/auth/..."]`, `["bash", "scripts/verify.sh"]`, 1)
-	if _, ve := ParseAndValidate([]byte(raw)); ve != nil {
-		t.Fatalf("expected direct script invocation to pass, got: %v", ve)
-	}
-}
-
 func TestPolicyEngine_Precedence(t *testing.T) {
 	pe, err := NewPolicyEngine(Step{
 		ID:             "s1",
@@ -614,8 +607,8 @@ func TestForbiddenEnvKeysAndValidateEnvKey(t *testing.T) {
 		"HOME", "PATH", "TMPDIR",
 		"ld_preload", "xdg_foo", "rail_cache", "bash_env",
 	} {
-		if !isForbiddenEnvKey(key) {
-			t.Errorf("isForbiddenEnvKey(%q) = false, want true", key)
+		if !IsForbiddenEnvKey(key) {
+			t.Errorf("IsForbiddenEnvKey(%q) = false, want true", key)
 		}
 		if err := ValidateEnvKeyWithForbidden(key); err == nil {
 			t.Errorf("ValidateEnvKeyWithForbidden(%q) = nil, want error", key)
@@ -625,8 +618,8 @@ func TestForbiddenEnvKeysAndValidateEnvKey(t *testing.T) {
 		"GOPROXY", "GOCACHE", "CGO_ENABLED", "MY_KEY",
 		"CARGO_HOME", "PYTHONPATH", "NPM_CONFIG_CACHE",
 	} {
-		if isForbiddenEnvKey(key) {
-			t.Errorf("isForbiddenEnvKey(%q) = true, want false", key)
+		if IsForbiddenEnvKey(key) {
+			t.Errorf("IsForbiddenEnvKey(%q) = true, want false", key)
 		}
 		if err := ValidateEnvKeyWithForbidden(key); err != nil {
 			t.Errorf("ValidateEnvKeyWithForbidden(%q) = %v, want nil", key, err)

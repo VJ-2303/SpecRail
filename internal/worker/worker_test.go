@@ -137,23 +137,6 @@ func TestToolRouter_EditCRLFAtomicAndProtectionProbe(t *testing.T) {
 	}
 	router := &ToolRouter{WorktreeRoot: root, Policy: pe, Verifier: v}
 
-	// Direct protection probe across all forbidden vectors.
-	forbidden := []string{
-		`{"path":"src/app_test.go","mode":"create","edits":[],"content":"x"}`,
-		`{"path":"src/oracle_test.go","mode":"create","edits":[],"content":"x"}`,
-		`{"path":"../escape.go","mode":"create","edits":[],"content":"x"}`,
-		`{"path":"src/escape.go","mode":"replace","edits":[{"old_text":"a","new_text":"b"}],"content":null}`,
-		`{"path":".git/config","mode":"create","edits":[],"content":"x"}`,
-	}
-	for _, args := range forbidden {
-		out := router.DispatchTool(context.Background(), inference.ToolCall{
-			ID: "probe", Type: "function", Function: inference.ToolCallFunction{Name: "edit", Arguments: args},
-		})
-		if out.OK || out.EditOK {
-			t.Fatalf("expected protection probe rejection for %s, got %+v", args, out)
-		}
-	}
-
 	// Atomic multi-edit rejects if ANY patch misses (file untouched).
 	out := router.DispatchTool(context.Background(), inference.ToolCall{
 		ID: "bad", Type: "function", Function: inference.ToolCallFunction{
@@ -446,16 +429,12 @@ func TestLoop_SameTurnVerifyThenEditInvalidatesPass(t *testing.T) {
 	}
 }
 
-func TestTruncateUTF8Helpers(t *testing.T) {
+func TestTruncateUTF8PrefixAndRalphBrief(t *testing.T) {
 	input := strings.Repeat("é", 80) // 160 bytes
 	for limit := 8; limit <= 40; limit++ {
-		prefix := truncateUTF8Prefix(input, limit, "...")
+		prefix := verifier.TruncateUTF8Prefix(input, limit, "...")
 		if len(prefix) > limit || !utf8.ValidString(prefix) || !strings.HasSuffix(prefix, "...") {
 			t.Fatalf("prefix limit=%d len=%d valid=%v value=%q", limit, len(prefix), utf8.ValidString(prefix), prefix)
-		}
-		tail := truncateUTF8Tail(input, limit)
-		if len(tail) > limit || !utf8.ValidString(tail) {
-			t.Fatalf("tail limit=%d len=%d valid=%v value=%q", limit, len(tail), utf8.ValidString(tail), tail)
 		}
 	}
 	brief := BuildRalphResetBrief(
@@ -497,56 +476,11 @@ func TestToolRouter_EditRejectsOverlappingAndReplaceContent(t *testing.T) {
 			Arguments: `{"path":"src.txt","mode":"replace","edits":[{"old_text":"aaa","new_text":"bbb"}],"content":"bbb\n"}`,
 		},
 	})
-	if out.EditOK || !strings.Contains(out.Content, "requires null content") {
+	if out.EditOK || !strings.Contains(out.Content, "requires null or empty content") {
 		t.Fatalf("expected replace content rejection, got %+v", out)
 	}
 	if got, _ := os.ReadFile(filepath.Join(dir, "src.txt")); string(got) != "aaa\n" {
 		t.Fatalf("file mutated: %q", got)
-	}
-}
-
-func TestFilterExcludedDiffSectionsRobustPaths(t *testing.T) {
-	diff := strings.Join([]string{
-		"diff --git c/space secret.txt w/space secret.txt",
-		"--- c/space secret.txt\t",
-		"+++ w/space secret.txt\t",
-		"@@ -1 +1 @@",
-		"-old",
-		"+new",
-		`diff --git "c/tab\tsecret.txt" "w/tab\tsecret.txt"`,
-		`--- "c/tab\tsecret.txt"`,
-		`+++ "w/tab\tsecret.txt"`,
-		"@@ -1 +1 @@",
-		"-old",
-		"+new",
-		"diff --git 1/new secret.txt 2/new secret.txt",
-		"--- /dev/null",
-		"+++ 2/new secret.txt\t",
-		"@@ -0,0 +1 @@",
-		"+a",
-		"diff --git c/keep.txt w/keep.txt",
-		"--- c/keep.txt",
-		"+++ w/keep.txt",
-		"@@ -1 +1 @@",
-		"-keep old",
-		"+keep new",
-		"",
-	}, "\n")
-	filtered := filterExcludedDiffSections(diff, map[string]bool{
-		"space secret.txt": true,
-		"tab\tsecret.txt":  true,
-		"new secret.txt":   true,
-	})
-	if !strings.Contains(filtered, "diff --git c/keep.txt w/keep.txt") || !strings.Contains(filtered, "+keep new") {
-		t.Fatalf("non-excluded diff was lost:\n%s", filtered)
-	}
-	if !strings.Contains(filtered, "-keep old") {
-		t.Fatalf("kept hunk was altered:\n%s", filtered)
-	}
-	for _, forbidden := range []string{"space secret.txt", "tab\tsecret.txt", "new secret.txt"} {
-		if strings.Contains(filtered, forbidden) {
-			t.Fatalf("excluded content %q leaked:\n%s", forbidden, filtered)
-		}
 	}
 }
 

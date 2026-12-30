@@ -45,11 +45,7 @@ func (w *artifactWriter) appendEvent(event map[string]any) error {
 	if err != nil {
 		return err
 	}
-	safe, err := w.redactor.RedactJSON(raw)
-	if err != nil {
-		safe = []byte(w.redactor.RedactStringSafeForJSON(string(raw)))
-	}
-	safe = append(safe, '\n')
+	safe := append(redactJSONBytes(raw, w.redactor), '\n')
 
 	p := filepath.Join(w.runDir, "events.jsonl")
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
@@ -80,10 +76,7 @@ func (w *artifactWriter) writeAttemptFiles(stepIdx, revNum, attemptNum int, diff
 	if err != nil {
 		return diffPath, "", err
 	}
-	safeReport, err := w.redactor.RedactJSON(rawReport)
-	if err != nil {
-		safeReport = w.redactor.RedactBytes(rawReport)
-	}
+	safeReport := redactJSONBytes(rawReport, w.redactor)
 	if err := os.WriteFile(reportPath, append(safeReport, '\n'), 0o600); err != nil {
 		return diffPath, "", err
 	}
@@ -98,10 +91,7 @@ func (w *artifactWriter) writeConversation(messages any) error {
 	if err != nil {
 		return err
 	}
-	safe, err := w.redactor.RedactJSON(raw)
-	if err != nil {
-		safe = w.redactor.RedactBytes(raw)
-	}
+	safe := redactJSONBytes(raw, w.redactor)
 	p := filepath.Join(w.runDir, "conversation.json")
 	return os.WriteFile(p, append(safe, '\n'), 0o600)
 }

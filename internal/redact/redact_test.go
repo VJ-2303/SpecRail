@@ -2,7 +2,6 @@ package redact
 
 import (
 	"encoding/json"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -362,54 +361,28 @@ func TestNewFromEnv(t *testing.T) {
 	}
 }
 
-func TestRedactStringSafeForJSON(t *testing.T) {
-	r := New(nil, "secret\"quote\\back\nnewline")
-	in := "pre secret\"quote\\back\nnewline post"
-	got := r.RedactStringSafeForJSON(in)
-	if got != "pre "+Replacement+" post" {
-		t.Fatalf("got %q", got)
-	}
-	encoded, err := json.Marshal(got)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	if !json.Valid(encoded) {
-		t.Fatalf("invalid JSON: %s", encoded)
-	}
-}
-
-func TestRedactStringSafeForJSONHandlesJSONAndPEM(t *testing.T) {
+func TestRedactBytesHandlesJSONAndPEM(t *testing.T) {
 	r := New(nil, "json-secret-value")
 	raw := `{"pem":"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234","secret":"json-secret-value","ok":true}`
-	for name, got := range map[string]string{
-		"safe":  r.RedactStringSafeForJSON(raw),
-		"bytes": string(r.RedactBytes([]byte(raw))),
-	} {
-		if !json.Valid([]byte(got)) {
-			t.Errorf("%s produced invalid JSON: %s", name, got)
-			continue
-		}
-		var parsed map[string]any
-		if err := json.Unmarshal([]byte(got), &parsed); err != nil {
-			t.Errorf("%s unmarshal: %v", name, err)
-			continue
-		}
-		if strings.Contains(got, "PRIVATE KEY") || strings.Contains(got, "json-secret-value") {
-			t.Errorf("%s leaked secret: %s", name, got)
-		}
-		if parsed["pem"] != Replacement || parsed["secret"] != Replacement || parsed["ok"] != true {
-			t.Errorf("%s parsed = %v", name, parsed)
-		}
+	got := string(r.RedactBytes([]byte(raw)))
+	if !json.Valid([]byte(got)) {
+		t.Fatalf("produced invalid JSON: %s", got)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(got), &parsed); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if strings.Contains(got, "PRIVATE KEY") || strings.Contains(got, "json-secret-value") {
+		t.Fatalf("leaked secret: %s", got)
+	}
+	if parsed["pem"] != Replacement || parsed["secret"] != Replacement || parsed["ok"] != true {
+		t.Fatalf("parsed = %v", parsed)
 	}
 
-	// Non-JSON input still takes the plain string path.
-	if got := r.RedactStringSafeForJSON("plain json-secret-value text"); got != "plain "+Replacement+" text" {
-		t.Errorf("plain SafeForJSON = %q", got)
+	if got := string(r.RedactBytes([]byte("plain json-secret-value text"))); got != "plain "+Replacement+" text" {
+		t.Errorf("plain RedactBytes = %q", got)
 	}
 	var nilR *Redactor
-	if got := nilR.RedactStringSafeForJSON(`{"a":"b"}`); got != `{"a":"b"}` {
-		t.Errorf("nil SafeForJSON = %q", got)
-	}
 	if got := nilR.RedactBytes([]byte(`{"a":"b"}`)); string(got) != `{"a":"b"}` {
 		t.Errorf("nil RedactBytes = %q", got)
 	}
@@ -502,7 +475,4 @@ func TestConcurrentRedaction(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if os.Getenv("RAIL_TEST_TOKEN") == "should-not-happen" {
-		t.Fatal("unreachable")
-	}
 }

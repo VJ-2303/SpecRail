@@ -13,7 +13,7 @@ const (
 	maxBriefDiffBytes      = 2560
 )
 
-// SystemPrompt returns the 100% immutable static system prompt used across all
+// SystemPrompt is the 100% immutable static system prompt used across all
 // turns and attempts so the KV-cache prefix stays byte-stable.
 const SystemPrompt = `You are a focused local software-engineering worker running inside rail.
 You have exactly six tools: blocked, diff, edit, read, search, verify.
@@ -28,12 +28,6 @@ Rules:
 8. Never claim success without verify returning outcome=passed.
 9. Call blocked immediately if missing dependencies, contradictory specs, or scope conflicts make the step impossible.
 Keep responses concise and prefer tool calls over prose.`
-
-// BuildStepBrief formats the opening user message for a step without mutating
-// the byte-stable system prompt.
-func BuildStepBrief(step plan.Step, fileList []string, contextItems []plan.ContextItem, maxFiles int) string {
-	return BuildStepBriefWithContext(step, fileList, contextItems, maxFiles, "", "")
-}
 
 // BuildStepBriefWithContext formats the opening user message for a step and
 // optionally appends bounded pre-edit failure output and worktree diff without
@@ -102,7 +96,7 @@ func BuildStepBriefWithContext(
 		fmt.Fprintf(&b, "\n## Failing Pre-Edit Output\n%s\n", verifier.TruncateHeadTailUTF8(tail, maxBriefErrorTailBytes))
 	}
 	if diff := strings.TrimSpace(initialDiff); diff != "" {
-		fmt.Fprintf(&b, "\n## Current Worktree Diff\n%s\n", truncateUTF8Prefix(diff, maxBriefDiffBytes, "\n... [diff truncated]"))
+		fmt.Fprintf(&b, "\n## Current Worktree Diff\n%s\n", verifier.TruncateUTF8Prefix(diff, maxBriefDiffBytes, "\n... [diff truncated]"))
 	}
 	return b.String()
 }
@@ -122,7 +116,7 @@ func BuildRalphResetBrief(
 	failedHypotheses []string,
 ) string {
 	var b strings.Builder
-	b.WriteString(BuildStepBrief(step, fileList, contextItems, 120))
+	b.WriteString(BuildStepBriefWithContext(step, fileList, contextItems, 120, "", ""))
 	if repeatedErrorHash != "" {
 		b.WriteString("\n## Fresh-Context Reset (Repeated Failure)\n")
 		fmt.Fprintf(&b, "The same normalized error_hash (%s) repeated twice. Change strategy. If the failure is an unfixable environment/permission/scope blocker outside writable_globs, call blocked instead of re-running verify.\n", repeatedErrorHash[:min(len(repeatedErrorHash), 12)])
@@ -130,11 +124,11 @@ func BuildRalphResetBrief(
 		b.WriteString("\n## Fresh-Context Reset\n")
 	}
 	if diffStat = strings.TrimSpace(diffStat); diffStat != "" {
-		diffStat = truncateUTF8Prefix(diffStat, 1024, "\n... [diff stat truncated]")
+		diffStat = verifier.TruncateUTF8Prefix(diffStat, 1024, "\n... [diff stat truncated]")
 		fmt.Fprintf(&b, "\n### Current Diff Stat\n%s\n", diffStat)
 	}
 	if currentDiff = strings.TrimSpace(currentDiff); currentDiff != "" {
-		fmt.Fprintf(&b, "\n### Current Diff (<= 2.5 KB)\n%s\n", truncateUTF8Prefix(currentDiff, maxBriefDiffBytes, "\n... [diff truncated]"))
+		fmt.Fprintf(&b, "\n### Current Diff (<= 2.5 KB)\n%s\n", verifier.TruncateUTF8Prefix(currentDiff, maxBriefDiffBytes, "\n... [diff truncated]"))
 	}
 	if errorTail = strings.TrimSpace(errorTail); errorTail != "" {
 		errorTail = verifier.TruncateHeadTailUTF8(errorTail, verifier.RalphErrorTailBytes)

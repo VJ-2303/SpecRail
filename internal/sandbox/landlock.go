@@ -6,16 +6,20 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/landlock-lsm/go-landlock/landlock"
 	"golang.org/x/sys/unix"
+
+	"rail/internal/workspace"
 )
 
 const (
@@ -23,40 +27,6 @@ const (
 	landlockCfgFDEnvKey   = "_RAIL_LANDLOCK_CFG_FD"
 	landlockCreateVersion = 1 // LANDLOCK_CREATE_RULESET_VERSION
 )
-
-// Credential directories and dotfiles masked from both bwrap and Landlock sandboxes.
-var maskedHomeDirs = []string{
-	".ssh",
-	".aws",
-	".gnupg",
-	".kube",
-	".docker",
-	".azure",
-}
-
-var maskedHomeFiles = []string{
-	".netrc",
-	".npmrc",
-	".pypirc",
-	".git-credentials",
-	".pgpass",
-	".my.cnf",
-	".vault-token",
-	".boto",
-}
-
-var maskedConfigDirs = []string{
-	"rail",
-	"gcloud",
-	"gh",
-	"op",
-	"1Password",
-	"configstore",
-	"helm",
-	"rclone",
-	"hub",
-	"sops",
-}
 
 type landlockChildConfig struct {
 	ExpectedPPID     int      `json:"expected_ppid"`
@@ -258,8 +228,8 @@ func buildLandlockRules(cfg landlockChildConfig, abi int) []landlock.Rule {
 		}
 	}
 
-	roDirs := sortedKeys(roDirSet)
-	roFiles := sortedKeys(roFileSet)
+	roDirs := slices.Sorted(maps.Keys(roDirSet))
+	roFiles := slices.Sorted(maps.Keys(roFileSet))
 
 	var rules []landlock.Rule
 	if len(roDirs) > 0 {
@@ -283,7 +253,7 @@ func buildLandlockRules(cfg landlockChildConfig, abi int) []landlock.Rule {
 		}
 	}
 	if len(rwDirSet) > 0 {
-		rwRule := landlock.RWDirs(sortedKeys(rwDirSet)...)
+		rwRule := landlock.RWDirs(slices.Sorted(maps.Keys(rwDirSet))...)
 		if abi >= 2 {
 			// Allow renaming files across subdirectories within writable dirs
 			// (e.g. TMPDIR <-> RAIL_CACHE) without granting refer on read-only paths.
@@ -313,7 +283,7 @@ func homeSafeEntries(home string) (roDirs, roFiles []string) {
 	if home == "" {
 		return nil, nil
 	}
-	resolvedHome := canonicalPath(home)
+	resolvedHome := workspace.CanonicalPath(home)
 	maskedPaths := sensitiveHostPaths(home)
 	sep := string(filepath.Separator)
 
@@ -378,31 +348,7 @@ func homeSafeEntries(home string) (roDirs, roFiles []string) {
 	visited[resolvedHome] = true
 	scanDir(resolvedHome)
 
-	return sortedKeys(roDirSet), sortedKeys(roFileSet)
-}
-
-func lookPathInPATH(name, pathEnv string) (string, error) {
-	if strings.ContainsRune(name, '/') {
-		fi, err := os.Stat(name)
-		if err != nil {
-			return "", err
-		}
-		if fi.IsDir() || fi.Mode().Perm()&0o111 == 0 {
-			return "", fmt.Errorf("%q is not executable", name)
-		}
-		return filepath.Abs(name)
-	}
-	for _, dir := range filepath.SplitList(pathEnv) {
-		if dir == "" {
-			continue
-		}
-		candidate := filepath.Join(dir, name)
-		fi, err := os.Stat(candidate)
-		if err == nil && !fi.IsDir() && fi.Mode().Perm()&0o111 != 0 {
-			return candidate, nil
-		}
-	}
-	return "", fmt.Errorf("%q not found in PATH", name)
+	return slices.Sorted(maps.Keys(roDirSet)), slices.Sorted(maps.Keys(roFileSet))
 }
 
 type landlockRunner struct {
@@ -411,8 +357,8 @@ type landlockRunner struct {
 }
 
 // NewLandlockRunner constructs a Runner that enforces Landlock + seccomp-bpf via
-// self-reexec. If selfExe is empty, os.Executable() is used.
-func NewLandlockRunner(selfExe string) (Runner, error) {
+// self-reexec of os.Executable().
+func NewLandlockRunner() (Runner, error) {
 	abi, err := ProbeLandlockABI()
 	if err != nil {
 		return nil, err
@@ -427,12 +373,9 @@ func NewLandlockRunner(selfExe string) (Runner, error) {
 	}
 	f.Release()
 
-	if selfExe == "" {
-		exe, err := os.Executable()
-		if err != nil {
-			return nil, fmt.Errorf("%w: locate executable: %w", ErrLandlockFailed, err)
-		}
-		selfExe = exe
+	selfExe, err := os.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("%w: locate executable: %w", ErrLandlockFailed, err)
 	}
 	return &landlockRunner{
 		selfExe: selfExe,
@@ -565,25 +508,17 @@ func (r *landlockRunner) ExecIsolated(ctx context.Context, req ExecRequest) (Exe
 	if runErr != nil {
 		return outcomeToExecResult(outcome, BackendLandlock), runErr
 	}
-	if writeErr != nil && outcome.exitCode == 0 {
-		return outcomeToExecResult(outcome, BackendLandlock), fmt.Errorf("write landlock config pipe: %w", writeErr)
+	if writeErr != nil && (outcome.exitCode == 0 || outcome.exitCode == 125) {
+		return outcomeToExecResult(outcome, BackendLandlock), fmt.Errorf("write landlock config pipe (exit %d): %w", outcome.exitCode, writeErr)
 	}
 	return outcomeToExecResult(outcome, BackendLandlock), nil
 }
 
 func buildSandboxEnvSlice(homeDir, tmpDir, cacheDir, safePATH string, extra map[string]string) []string {
-	if safePATH == "" {
-		safePATH = DefaultSafePATH
-	}
-	out := []string{
-		"PATH=" + safePATH,
-		"HOME=" + homeDir,
-		"TMPDIR=" + tmpDir,
-		"XDG_CACHE_HOME=" + cacheDir,
-		"RAIL_CACHE=" + cacheDir,
-	}
-	for _, k := range sortedKeys(extra) {
-		out = append(out, k+"="+extra[k])
+	pairs := buildStandardEnvPairs(homeDir, tmpDir, cacheDir, safePATH, extra)
+	out := make([]string, len(pairs))
+	for i, kv := range pairs {
+		out[i] = kv[0] + "=" + kv[1]
 	}
 	return out
 }
@@ -593,7 +528,6 @@ func buildSandboxEnvSlice(homeDir, tmpDir, cacheDir, safePATH string, extra map[
 // touching the caller's snapshot or live worktree. Escaping/absolute symlinks and
 // special files are skipped safely.
 func copyDirTreeSafe(src, dst string) error {
-	resolvedSrc := canonicalPath(src)
 	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -617,12 +551,7 @@ func copyDirTreeSafe(src, dst string) error {
 		}
 		if typ&os.ModeSymlink != 0 {
 			linkTarget, lerr := os.Readlink(p)
-			if lerr != nil || linkTarget == "" || filepath.IsAbs(linkTarget) || strings.ContainsRune(linkTarget, 0) {
-				return nil
-			}
-			// Only copy symlinks whose resolved destination remains inside resolvedSrc.
-			destCheck := filepath.Clean(filepath.Join(canonicalPath(filepath.Dir(p)), linkTarget))
-			if !isPathWithin(resolvedSrc, destCheck) {
+			if lerr != nil || !workspace.IsSafeRelativeSymlinkTarget(filepath.ToSlash(rel), linkTarget) {
 				return nil
 			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {

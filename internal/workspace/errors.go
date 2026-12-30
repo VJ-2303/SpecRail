@@ -23,8 +23,6 @@ var (
 	ErrIsDir = errors.New("path is a directory")
 	// ErrOutputTooLarge indicates a read exceeded its configured byte bound.
 	ErrOutputTooLarge = errors.New("file exceeds maximum byte limit")
-	// ErrInvalidArchive indicates a git archive tar stream contained a forbidden entry or exceeded limits.
-	ErrInvalidArchive = errors.New("invalid git archive entry")
 	// ErrGitCommand indicates a git subprocess invocation failed.
 	ErrGitCommand = errors.New("git command failed")
 )

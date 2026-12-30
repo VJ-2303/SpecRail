@@ -337,7 +337,7 @@ func TestLandlockRunnerEndToEnd(t *testing.T) {
 	}
 	t.Logf("testing Landlock ABI v%d", abi)
 
-	runner, err := NewLandlockRunner("")
+	runner, err := NewLandlockRunner()
 	if err != nil {
 		t.Fatalf("NewLandlockRunner: %v", err)
 	}
@@ -485,10 +485,17 @@ func TestReaperKillsGrandchildProcessGroup(t *testing.T) {
 		t.Fatalf("parse grandchild pid %q: %v", rawPID, err)
 	}
 	// Grandchild must be dead (ESRCH) once process group teardown completes.
-	time.Sleep(100 * time.Millisecond)
-	if err := unix.Kill(gpid, 0); !errors.Is(err, syscall.ESRCH) {
-		_ = unix.Kill(gpid, unix.SIGKILL)
-		t.Fatalf("grandchild pid %d still alive after timeout teardown (err=%v)", gpid, err)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		err := unix.Kill(gpid, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = unix.Kill(gpid, unix.SIGKILL)
+			t.Fatalf("grandchild pid %d still alive after timeout: err=%v", gpid, err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -575,30 +582,33 @@ func TestHomeSafeEntriesSymlinkedConfigAndXDG(t *testing.T) {
 	roDirs, roFiles := homeSafeEntries(home)
 	allExposed := append(append([]string{}, roDirs...), roFiles...)
 
-	mustNotExpose := []string{
+	mustNotExposeExact := []string{
 		filepath.Join(home, "dotfiles"),
 		filepath.Join(home, "dotfiles", ".config"),
-		filepath.Join(home, "dotfiles", ".config", "rail"),
-		filepath.Join(home, "dotfiles", ".config", "gh"),
 		filepath.Join(home, ".config"),
 		filepath.Join(home, ".local"),
 		filepath.Join(home, ".local", "state"),
-		filepath.Join(home, ".local", "state", "rail"),
 		filepath.Join(home, ".local", "share"),
-		filepath.Join(home, ".local", "share", "keyrings"),
 		filepath.Join(home, "alt-state"),
-		filepath.Join(home, "alt-state", "rail"),
 		filepath.Join(home, "alt-cfg"),
+	}
+	mustNotExposeSubtree := []string{
+		filepath.Join(home, "dotfiles", ".config", "rail"),
+		filepath.Join(home, "dotfiles", ".config", "gh"),
+		filepath.Join(home, ".local", "state", "rail"),
+		filepath.Join(home, ".local", "share", "keyrings"),
+		filepath.Join(home, "alt-state", "rail"),
 		filepath.Join(home, "alt-cfg", "rail"),
 	}
 	for _, exposed := range allExposed {
-		for _, forbidden := range mustNotExpose {
-			if exposed == forbidden || strings.HasPrefix(exposed, forbidden+string(filepath.Separator)) &&
-				!strings.HasSuffix(exposed, "nvim") && !strings.HasSuffix(exposed, "safeapp") &&
-				!strings.HasSuffix(exposed, "tool") && !strings.HasSuffix(exposed, "bashrc") {
-				if exposed == forbidden {
-					t.Errorf("homeSafeEntries exposed forbidden path %q", exposed)
-				}
+		for _, forbidden := range mustNotExposeExact {
+			if exposed == forbidden {
+				t.Errorf("homeSafeEntries exposed forbidden ancestor dir %q", exposed)
+			}
+		}
+		for _, forbidden := range mustNotExposeSubtree {
+			if exposed == forbidden || strings.HasPrefix(exposed, forbidden+string(filepath.Separator)) {
+				t.Errorf("homeSafeEntries exposed forbidden path %q (under %q)", exposed, forbidden)
 			}
 		}
 		if strings.Contains(exposed, "/rail") || strings.Contains(exposed, "/gh") || strings.Contains(exposed, "/keyrings") {
@@ -697,9 +707,12 @@ func TestEvictCacheLRUAndHeadroom(t *testing.T) {
 		t.Fatalf("newDir should have been preserved: %v", err)
 	}
 
-	cacheDir, err := EnsureCacheDir(base, "/some/repo", 10<<20)
+	cacheDir, rel, err := AcquireCacheDir(base, "/some/repo", 10<<20)
 	if err != nil {
-		t.Fatalf("EnsureCacheDir: %v", err)
+		t.Fatalf("AcquireCacheDir: %v", err)
+	}
+	if err := rel(); err != nil {
+		t.Fatalf("release cache dir: %v", err)
 	}
 	check := CheckCacheHeadroom(cacheDir, 1<<20)
 	if check.Status != StatusPass {
@@ -989,7 +1002,7 @@ func TestLandlockCrossDirRenameAndClosedReaper(t *testing.T) {
 	if err != nil {
 		t.Skipf("Landlock unavailable: %v", err)
 	}
-	runner, err := NewLandlockRunner("")
+	runner, err := NewLandlockRunner()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1177,9 +1190,6 @@ func TestLandlockWritableOverlayIsolatesSnapshot(t *testing.T) {
 	if _, err := ProbeLandlockABI(); err != nil {
 		t.Skip("landlock unavailable")
 	}
-	if _, err := os.Stat(os.Args[0]); err != nil {
-		t.Skip("test binary path unavailable")
-	}
 	snapDir := t.TempDir()
 	cacheDir := t.TempDir()
 	origFile := filepath.Join(snapDir, "src.txt")
@@ -1212,9 +1222,13 @@ func TestLandlockWritableOverlayIsolatesSnapshot(t *testing.T) {
 	if data, _ := os.ReadFile(origFile); string(data) != "orig\n" {
 		t.Fatalf("host snapshot mutated: %q", string(data))
 	}
-	// Verify buildLandlockRules grants RW only on SnapshotDir when WritableSnapshot=true.
-	cfg := landlockChildConfig{SnapshotDir: wsDir, CacheDir: cacheDir, TempDir: t.TempDir(), WritableSnapshot: true}
-	if rules := buildLandlockRules(cfg, 11); len(rules) == 0 {
-		t.Fatal("expected non-empty landlock rules")
+	tmpDir := t.TempDir()
+	rulesRW := buildLandlockRules(landlockChildConfig{SnapshotDir: wsDir, CacheDir: cacheDir, TempDir: tmpDir, WritableSnapshot: true}, 11)
+	rulesRO := buildLandlockRules(landlockChildConfig{SnapshotDir: wsDir, CacheDir: cacheDir, TempDir: tmpDir, WritableSnapshot: false}, 11)
+	if fmt.Sprintf("%+v", rulesRW) == fmt.Sprintf("%+v", rulesRO) {
+		t.Fatal("expected WritableSnapshot=true to produce different Landlock rules than false")
+	}
+	if !strings.Contains(fmt.Sprintf("%+v", rulesRW), wsDir) {
+		t.Fatalf("expected rulesRW to reference wsDir %q: %+v", wsDir, rulesRW)
 	}
 }

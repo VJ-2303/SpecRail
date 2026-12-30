@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"rail/internal/workspace"
 )
 
 // DefaultConfigPath returns $XDG_CONFIG_HOME/rail/config.toml, falling back to
@@ -63,7 +65,7 @@ func LockPath(repoRoot string) (string, error) {
 	if strings.TrimSpace(repoRoot) == "" {
 		return "", errors.New("config: repo root is empty")
 	}
-	canonical, err := resolvePath(repoRoot)
+	canonical, err := workspace.ResolveCanonicalPath(repoRoot)
 	if err != nil {
 		return "", fmt.Errorf("config: resolve repo root %q: %w", repoRoot, err)
 	}

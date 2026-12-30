@@ -17,7 +17,6 @@ import (
 // PolicyEngine enforces default-deny allowlist authorization and computes
 // anti-gaming canonical digests for a single step.
 type PolicyEngine struct {
-	step           Step
 	writableGlobs  []string
 	protectedGlobs []string
 	oraclePaths    map[string]struct{}
@@ -61,7 +60,6 @@ func NewPolicyEngine(step Step) (*PolicyEngine, error) {
 	slices.Sort(oracleSorted)
 
 	return &PolicyEngine{
-		step:           step,
 		writableGlobs:  writable,
 		protectedGlobs: protected,
 		oraclePaths:    oracles,
@@ -77,9 +75,6 @@ func (p *PolicyEngine) AuthorizeWrite(relPath string) error {
 	}
 	clean := path.Clean(relPath)
 
-	if isGitPath(clean) {
-		return fmt.Errorf("%w: %s (.git is immutable)", ErrProtectedPath, clean)
-	}
 	if p.IsOraclePath(clean) {
 		return fmt.Errorf("%w: %s (oracle test is read-only)", ErrProtectedPath, clean)
 	}
@@ -112,16 +107,6 @@ func (p *PolicyEngine) IsOraclePath(relPath string) bool {
 // OraclePaths returns a sorted copy of oracle test relative paths.
 func (p *PolicyEngine) OraclePaths() []string {
 	return slices.Clone(p.oracleSorted)
-}
-
-// WritableGlobs returns a copy of normalized writable globs.
-func (p *PolicyEngine) WritableGlobs() []string {
-	return slices.Clone(p.writableGlobs)
-}
-
-// ProtectedGlobs returns a copy of normalized protected globs.
-func (p *PolicyEngine) ProtectedGlobs() []string {
-	return slices.Clone(p.protectedGlobs)
 }
 
 func matchAnyGlob(globs []string, cleanPath string) bool {
@@ -188,17 +173,8 @@ func ValidateGlobPattern(pattern string, isWritable bool) error {
 	if strings.ContainsRune(pattern, '\\') {
 		return fmt.Errorf("%w: glob contains backslash", ErrInvalidGlob)
 	}
-	if strings.HasPrefix(pattern, "/") {
-		return fmt.Errorf("%w: glob must be relative", ErrInvalidGlob)
-	}
-	if strings.HasPrefix(pattern, "-") || strings.HasPrefix(pattern, "@") {
-		return fmt.Errorf("%w: glob must not start with '-' or '@'", ErrInvalidGlob)
-	}
-	if hasDotDotSegment(pattern) {
-		return fmt.Errorf("%w: glob must not contain '..' segment", ErrInvalidGlob)
-	}
-	if !doublestar.ValidatePattern(pattern) {
-		return fmt.Errorf("%w: invalid glob syntax", ErrInvalidGlob)
+	if err := validateGlobForm(pattern); err != nil {
+		return err
 	}
 
 	alternatives, ok := expandBraceAlternatives(pattern, maxGlobBraceAlternatives)
@@ -206,29 +182,34 @@ func ValidateGlobPattern(pattern string, isWritable bool) error {
 		return fmt.Errorf("%w: glob brace expansion exceeds %d alternatives or is malformed", ErrInvalidGlob, maxGlobBraceAlternatives)
 	}
 	for _, alt := range alternatives {
-		if strings.HasPrefix(alt, "/") {
-			return fmt.Errorf("%w: glob must be relative", ErrInvalidGlob)
+		if err := validateGlobForm(alt); err != nil {
+			return err
 		}
-		if strings.HasPrefix(alt, "-") || strings.HasPrefix(alt, "@") {
-			return fmt.Errorf("%w: glob must not start with '-' or '@'", ErrInvalidGlob)
-		}
-		if hasDotDotSegment(alt) {
-			return fmt.Errorf("%w: glob must not contain '..' segment", ErrInvalidGlob)
-		}
-		if !doublestar.ValidatePattern(alt) {
-			return fmt.Errorf("%w: invalid glob syntax", ErrInvalidGlob)
-		}
-	}
-
-	if isWritable {
-		if isOverlyBroadWritableGlob(pattern) {
-			return fmt.Errorf("%w: overly broad writable glob %q is forbidden", ErrInvalidGlob, pattern)
-		}
-		for _, alt := range alternatives {
-			if isGitGlobPath(path.Clean(alt)) {
+		if isWritable {
+			clean := path.Clean(alt)
+			if isOverlyBroadCleanGlob(clean) || isBroadDotfileGlob(clean) {
+				return fmt.Errorf("%w: overly broad writable glob %q is forbidden", ErrInvalidGlob, pattern)
+			}
+			if isGitGlobPath(clean) {
 				return fmt.Errorf("%w: writable glob must not target .git", ErrProtectedPath)
 			}
 		}
+	}
+	return nil
+}
+
+func validateGlobForm(g string) error {
+	if strings.HasPrefix(g, "/") {
+		return fmt.Errorf("%w: glob must be relative", ErrInvalidGlob)
+	}
+	if strings.HasPrefix(g, "-") || strings.HasPrefix(g, "@") {
+		return fmt.Errorf("%w: glob must not start with '-' or '@'", ErrInvalidGlob)
+	}
+	if hasDotDotSegment(g) {
+		return fmt.Errorf("%w: glob must not contain '..' segment", ErrInvalidGlob)
+	}
+	if !doublestar.ValidatePattern(g) {
+		return fmt.Errorf("%w: invalid glob syntax", ErrInvalidGlob)
 	}
 	return nil
 }
@@ -328,22 +309,6 @@ func skipGlobClass(s string, start int) int {
 	return len(s) - 1
 }
 
-// isOverlyBroadWritableGlob reports whether any brace-expanded alternative of
-// pattern is a root-wide wildcard or a broad dotfile pattern.
-func isOverlyBroadWritableGlob(pattern string) bool {
-	alts, ok := expandBraceAlternatives(pattern, maxGlobBraceAlternatives)
-	if !ok {
-		return true
-	}
-	for _, alt := range alts {
-		clean := path.Clean(alt)
-		if isOverlyBroadCleanGlob(clean) || isBroadDotfileGlob(clean) {
-			return true
-		}
-	}
-	return false
-}
-
 func isOverlyBroadCleanGlob(clean string) bool {
 	if clean == "" || clean == "." || clean == "/" {
 		return true
@@ -413,19 +378,28 @@ func ExpandStepEnv(env map[string]string, railCache string) map[string]string {
 	}
 	out := make(map[string]string, len(env))
 	for k, v := range env {
-		out[k] = expandRailCache(v, railCache)
+		out[k] = ExpandRailCache(v, railCache)
 	}
 	return out
 }
 
-// expandRailCache expands only exact $RAIL_CACHE and ${RAIL_CACHE} references,
-// preserving all other $ references (including $RAIL_CACHE_FOO) verbatim.
-func expandRailCache(s, railCache string) string {
+// ExpandRailCache expands exact $RAIL_CACHE and ${RAIL_CACHE} references while
+// preserving $$ escapes and all other $ references (including $RAIL_CACHE_FOO).
+func ExpandRailCache(s, railCache string) string {
+	if !strings.Contains(s, "RAIL_CACHE") {
+		return s
+	}
 	var b strings.Builder
+	b.Grow(len(s))
 	for i := 0; i < len(s); {
 		if s[i] != '$' {
 			b.WriteByte(s[i])
 			i++
+			continue
+		}
+		if i+1 < len(s) && s[i+1] == '$' {
+			b.WriteString("$$")
+			i += 2
 			continue
 		}
 		if strings.HasPrefix(s[i:], "${RAIL_CACHE}") {

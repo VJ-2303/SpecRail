@@ -184,16 +184,9 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		if err != nil {
 			host = addr
 		}
-		baseCfg := tr.TLSClientConfig
-		if baseCfg == nil {
-			baseCfg = &tls.Config{MinVersion: tls.VersionTLS12}
-		}
-		tlsCfg := baseCfg.Clone()
+		tlsCfg := tr.TLSClientConfig.Clone()
 		if tlsCfg.ServerName == "" {
 			tlsCfg.ServerName = host
-		}
-		if tlsCfg.MinVersion == 0 {
-			tlsCfg.MinVersion = tls.VersionTLS12
 		}
 		tlsConn := tls.Client(raw, tlsCfg)
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
@@ -213,7 +206,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 // wire structs guarantee deterministic byte-stable JSON field ordering for KV-cache prefix hits.
 type wireChatRequest struct {
 	Model              string             `json:"model"`
-	Messages           []wireMessage      `json:"messages"`
+	Messages           []Message          `json:"messages"`
 	Tools              []ToolDef          `json:"tools,omitempty"`
 	Stream             bool               `json:"stream"`
 	StreamOptions      wireStreamOptions  `json:"stream_options"`
@@ -232,15 +225,6 @@ type wireStreamOptions struct {
 
 type wireTemplateFlags struct {
 	ReasoningEffort ReasoningEffort `json:"reasoning_effort"`
-}
-
-type wireMessage struct {
-	Role             string     `json:"role"`
-	Content          string     `json:"content"`
-	ReasoningContent string     `json:"reasoning_content,omitempty"`
-	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID       string     `json:"tool_call_id,omitempty"`
-	Name             string     `json:"name,omitempty"`
 }
 
 // MarshalRequestBody builds the deterministic JSON payload sent to /chat/completions.
@@ -290,9 +274,9 @@ func (c *Client) MarshalRequestBody(req ChatRequest) ([]byte, error) {
 		topK = &v
 	}
 
-	msgs := make([]wireMessage, 0, len(req.Messages))
+	msgs := make([]Message, 0, len(req.Messages))
 	for _, m := range req.Messages {
-		wm := wireMessage{
+		wm := Message{
 			Role:       m.Role,
 			Content:    m.Content,
 			ToolCalls:  m.ToolCalls,
@@ -385,11 +369,20 @@ func (c *Client) StreamChat(ctx context.Context, req ChatRequest) (*ChatResponse
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		body := strings.TrimSpace(redactSecret(string(bodyBytes), c.cfg.APIKey))
+		if readErr != nil {
+			readMsg := redactSecret(readErr.Error(), c.cfg.APIKey)
+			if body == "" {
+				body = fmt.Sprintf("(failed to read error body: %s)", readMsg)
+			} else {
+				body = fmt.Sprintf("%s (truncated reading error body: %s)", body, readMsg)
+			}
+		}
 		return nil, &APIError{
 			StatusCode: resp.StatusCode,
 			Endpoint:   redactSecret(c.endpoint, c.cfg.APIKey),
-			Body:       strings.TrimSpace(redactSecret(string(bodyBytes), c.cfg.APIKey)),
+			Body:       body,
 		}
 	}
 

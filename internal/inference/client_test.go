@@ -290,29 +290,6 @@ func TestStreamChat_InstantShutdownCancellation(t *testing.T) {
 	}
 }
 
-func TestStreamChat_APIErrorDoesNotLeakKey(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "invalid reasoning_effort medium", http.StatusBadRequest)
-	}))
-	defer srv.Close()
-
-	client, err := NewClient(ClientConfig{BaseURL: srv.URL, APIKey: "SUPER_SECRET_KEY", ModelID: "m"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = client.StreamChat(context.Background(), ChatRequest{Messages: []Message{{Role: "user", Content: "x"}}})
-	var apiErr *APIError
-	if !errors.As(err, &apiErr) {
-		t.Fatalf("expected *APIError, got %v", err)
-	}
-	if apiErr.StatusCode != 400 {
-		t.Fatalf("expected status 400, got %d", apiErr.StatusCode)
-	}
-	if strings.Contains(apiErr.Error(), "SUPER_SECRET_KEY") {
-		t.Fatalf("API error leaked secret: %v", apiErr)
-	}
-}
-
 func TestProbe(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)

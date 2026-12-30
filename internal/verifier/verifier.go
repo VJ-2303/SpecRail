@@ -6,9 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
-	"os/exec"
 	"path"
 	"slices"
 	"strings"
@@ -42,11 +40,7 @@ func New(cfg Config) (*Verifier, error) {
 		return nil, errors.New("verifier: step verify_cmd must not be empty")
 	}
 
-	oracles := make(map[string]string, len(cfg.Step.OracleTests))
-	for _, ot := range cfg.Step.OracleTests {
-		sum := sha256.Sum256([]byte(ot.Content))
-		oracles[path.Clean(ot.Path)] = hex.EncodeToString(sum[:])
-	}
+	oracles := OracleDigests(cfg.Step.OracleTests)
 
 	return &Verifier{
 		cfg:          cfg,
@@ -55,9 +49,14 @@ func New(cfg Config) (*Verifier, error) {
 	}, nil
 }
 
-// OracleDigests returns expected SHA-256 digests keyed by cleaned relative path.
-func (v *Verifier) OracleDigests() map[string]string {
-	return maps.Clone(v.oracleDigest)
+// OracleDigests returns expected SHA-256 hex digests keyed by cleaned relative path.
+func OracleDigests(oracles []plan.OracleTest) map[string]string {
+	out := make(map[string]string, len(oracles))
+	for _, ot := range oracles {
+		sum := sha256.Sum256([]byte(ot.Content))
+		out[path.Clean(ot.Path)] = hex.EncodeToString(sum[:])
+	}
+	return out
 }
 
 // MaterializeOracleTests writes step.OracleTests into the worktree strictly via
@@ -147,7 +146,7 @@ func (v *Verifier) RunPreEdit(ctx context.Context) (*GateResult, error) {
 		ProtectedHashes: protectedHashes,
 		Duration:        time.Since(start),
 	}
-	if res.TimedOut || res.OOMKilled || res.Signal != "" {
+	if isAbnormalResult(res) {
 		out.Outcome = OutcomeInfraError
 		out.PauseReason = PauseInfraUnavailable
 		out.ErrorTail = DeduplicatedErrorTail(res.Stdout, res.Stderr, DefaultErrorTailBytes)
@@ -198,7 +197,7 @@ func (v *Verifier) RunGate(ctx context.Context, commandID string, timeoutOverrid
 		return nil, fmt.Errorf("list changed paths: %w", err)
 	}
 
-	if err := v.checkOracleIntegrity(); err != nil {
+	if err := VerifyOracleIntegrity(v.cfg.WorktreeRoot, v.cfg.Policy.OraclePaths(), v.oracleDigest); err != nil {
 		return &GateResult{
 			Outcome:         OutcomeFailed,
 			PauseReason:     PauseScopeViolation,
@@ -210,21 +209,12 @@ func (v *Verifier) RunGate(ctx context.Context, commandID string, timeoutOverrid
 		}, nil
 	}
 
-	// Separate untouched harness-materialized oracle tests from worker edits.
+	// Separate untouched harness-materialized oracle tests (already verified above) from worker edits.
 	effectiveChanged := make([]string, 0, len(changed))
 	var violations []string
 	for _, p := range changed {
 		clean := path.Clean(p)
-		if wantDigest, isOracle := v.oracleDigest[clean]; isOracle {
-			curDigests, err := workspace.HashFiles(v.cfg.WorktreeRoot, []string{clean})
-			if err != nil {
-				violations = append(violations, fmt.Sprintf("%s: oracle test integrity check failed: %v", clean, err))
-				continue
-			}
-			if curDigests[clean] == wantDigest {
-				continue // intact oracle test written by harness
-			}
-			violations = append(violations, fmt.Sprintf("%s: oracle test was modified", clean))
+		if _, isOracle := v.oracleDigest[clean]; isOracle {
 			continue
 		}
 		if err := v.cfg.Policy.AuthorizeWrite(clean); err != nil {
@@ -259,16 +249,10 @@ func (v *Verifier) RunGate(ctx context.Context, commandID string, timeoutOverrid
 		return nil, fmt.Errorf("hash changed files: %w", err)
 	}
 	primaryCmd := v.cfg.Step.VerifyCmd
-	cacheCmd := slices.Clone(v.cfg.Step.VerifyCmd)
 	if runRegressionOnly {
 		primaryCmd = v.cfg.Step.RegressionCmd
-		cacheCmd = append([]string{"regression:"}, v.cfg.Step.RegressionCmd...)
-	} else if runRegressionAfter {
-		cacheCmd = append(cacheCmd, "--rail-regression-sep--")
-		cacheCmd = append(cacheCmd, v.cfg.Step.RegressionCmd...)
-	} else {
-		cacheCmd = append([]string{"verify_only:"}, cacheCmd...)
 	}
+	cacheCmd := CandidateCacheCmd(v.cfg.Step.VerifyCmd, v.cfg.Step.RegressionCmd, commandID)
 	candHash, err := plan.ComputeCandidateHash(v.cfg.AssignmentHash, cacheCmd, fileHashes)
 	if err != nil {
 		return nil, fmt.Errorf("compute candidate hash: %w", err)
@@ -372,15 +356,7 @@ func (v *Verifier) runCommandWithControlProbe(
 	changed []string,
 	candHash string,
 ) (*GateResult, error) {
-	res, err := v.cfg.Sandbox.ExecIsolated(ctx, sandbox.ExecRequest{
-		Argv:            argv,
-		SnapshotDir:     snapRoot.Dir(),
-		SnapshotFD:      snapRoot.FD(),
-		CacheDir:        v.cfg.CacheDir,
-		Env:             v.expandedEnv,
-		Limits:          limits,
-		WritableOverlay: true,
-	})
+	res, err := v.execInSnapshotRoot(ctx, snapRoot, argv, limits)
 	if err != nil {
 		if ctx.Err() != nil {
 			return &GateResult{
@@ -413,7 +389,7 @@ func (v *Verifier) runCommandWithControlProbe(
 		Signal:        res.Signal,
 	}
 
-	if res.ExitCode == 0 && !res.TimedOut && !res.OOMKilled && res.Signal == "" {
+	if res.ExitCode == 0 && !isAbnormalResult(res) {
 		out.Outcome = OutcomePassed
 		return out, nil
 	}
@@ -422,8 +398,7 @@ func (v *Verifier) runCommandWithControlProbe(
 	out.ErrorHash = NormalizeErrorHash(argv, combined)
 	out.ErrorTail = DeduplicatedErrorTail(res.Stdout, res.Stderr, DefaultErrorTailBytes)
 
-	// Normal non-zero exit (test/compile failure) -> reproducible failed attempt.
-	if !res.TimedOut && !res.OOMKilled && res.Signal == "" {
+	if !isAbnormalResult(res) {
 		out.Outcome = OutcomeFailed
 		return out, nil
 	}
@@ -449,7 +424,7 @@ func (v *Verifier) runCommandWithControlProbe(
 		out.ControlProbeNote = "baseline control probe error: " + baseErr.Error()
 		return out, nil
 	}
-	if baseRes.TimedOut || baseRes.OOMKilled || baseRes.Signal != "" || baseRes.ExitCode != 0 {
+	if isAbnormalResult(baseRes) || baseRes.ExitCode != 0 {
 		out.Outcome = OutcomeInfraError
 		out.PauseReason = PauseInfraUnavailable
 		out.ControlProbeNote = fmt.Sprintf("baseline also failed (exit=%d timed_out=%v oom=%v sig=%s)", baseRes.ExitCode, baseRes.TimedOut, baseRes.OOMKilled, baseRes.Signal)
@@ -457,16 +432,18 @@ func (v *Verifier) runCommandWithControlProbe(
 	}
 
 	// Baseline passed -> rerun candidate once to detect flakiness.
-	rerun, rerunErr := v.cfg.Sandbox.ExecIsolated(ctx, sandbox.ExecRequest{
-		Argv:            argv,
-		SnapshotDir:     snapRoot.Dir(),
-		SnapshotFD:      snapRoot.FD(),
-		CacheDir:        v.cfg.CacheDir,
-		Env:             v.expandedEnv,
-		Limits:          limits,
-		WritableOverlay: true,
-	})
-	if rerunErr == nil && rerun.ExitCode == 0 && !rerun.TimedOut && !rerun.OOMKilled && rerun.Signal == "" {
+	rerun, rerunErr := v.execInSnapshotRoot(ctx, snapRoot, argv, limits)
+	if rerunErr != nil {
+		if ctx.Err() != nil {
+			out.Outcome = OutcomeInterrupted
+			return out, ctx.Err()
+		}
+		out.Outcome = OutcomeInfraError
+		out.PauseReason = PauseInfraUnavailable
+		out.ControlProbeNote = "candidate rerun error: " + rerunErr.Error()
+		return out, nil
+	}
+	if rerun.ExitCode == 0 && !isAbnormalResult(rerun) {
 		out.Outcome = OutcomeFlaky
 		out.PauseReason = PauseFlakyTestDetected
 		out.ControlProbeNote = "baseline passed and candidate passed on single rerun"
@@ -487,7 +464,7 @@ func (v *Verifier) RunControlProbe(ctx context.Context, argv []string, limits sa
 	}
 	defer func() { _ = os.RemoveAll(baseDir) }()
 
-	if err := extractCommitStrict(ctx, v.cfg.WorktreeRoot.Dir(), v.cfg.CheckpointSHA, baseDir); err != nil {
+	if err := workspace.ExtractCommit(ctx, v.cfg.WorktreeRoot.Dir(), v.cfg.CheckpointSHA, baseDir); err != nil {
 		return sandbox.ExecResult{}, fmt.Errorf("extract checkpoint %s: %w", v.cfg.CheckpointSHA, err)
 	}
 	baseRoot, err := workspace.OpenRoot(baseDir)
@@ -504,10 +481,14 @@ func (v *Verifier) RunControlProbe(ctx context.Context, argv []string, limits sa
 		}
 	}
 
+	return v.execInSnapshotRoot(ctx, baseRoot, argv, limits)
+}
+
+func (v *Verifier) execInSnapshotRoot(ctx context.Context, snapRoot *workspace.Root, argv []string, limits sandbox.Limits) (sandbox.ExecResult, error) {
 	return v.cfg.Sandbox.ExecIsolated(ctx, sandbox.ExecRequest{
 		Argv:            argv,
-		SnapshotDir:     baseRoot.Dir(),
-		SnapshotFD:      baseRoot.FD(),
+		SnapshotDir:     snapRoot.Dir(),
+		SnapshotFD:      snapRoot.FD(),
 		CacheDir:        v.cfg.CacheDir,
 		Env:             v.expandedEnv,
 		Limits:          limits,
@@ -515,75 +496,8 @@ func (v *Verifier) RunControlProbe(ctx context.Context, argv []string, limits sa
 	})
 }
 
-func extractCommitStrict(ctx context.Context, repoDir, commitSHA, dstDir string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	// Use a temporary index with read-tree + checkout-index instead of git archive
-	// so repository .gitattributes (export-ignore/export-subst) cannot hide or alter baseline files.
-	idxFile, err := os.CreateTemp("", "rail-probe-idx-*")
-	if err != nil {
-		return err
-	}
-	idxPath := idxFile.Name()
-	_ = idxFile.Close()
-	_ = os.Remove(idxPath) // git read-tree creates the index file fresh
-	defer func() { _ = os.Remove(idxPath) }()
-
-	env := sanitizedProbeGitEnv(idxPath)
-	rt := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "read-tree", commitSHA)
-	rt.Dir = repoDir
-	rt.Env = env
-	if out, err := rt.CombinedOutput(); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("git read-tree: %w", ctxErr)
-		}
-		return fmt.Errorf("git read-tree: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-
-	co := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "-c", "core.symlinks=false", "--work-tree="+dstDir, "checkout-index", "-a", "-f")
-	co.Dir = repoDir
-	co.Env = env
-	if out, err := co.CombinedOutput(); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("git checkout-index: %w", ctxErr)
-		}
-		return fmt.Errorf("git checkout-index: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	return nil
-}
-
-func sanitizedProbeGitEnv(indexPath string) []string {
-	blocked := map[string]bool{
-		"GIT_DIR":                          true,
-		"GIT_WORK_TREE":                    true,
-		"GIT_INDEX_FILE":                   true,
-		"GIT_OBJECT_DIRECTORY":             true,
-		"GIT_ALTERNATE_OBJECT_DIRECTORIES": true,
-		"GIT_COMMON_DIR":                   true,
-		"GIT_CEILING_DIRECTORIES":          true,
-		"GIT_LITERAL_PATHSPECS":            true,
-		"GIT_ICASE_PATHSPECS":              true,
-		"GIT_GLOB_PATHSPECS":               true,
-		"GIT_NOGLOB_PATHSPECS":             true,
-		"GIT_EXTERNAL_DIFF":                true,
-		"GIT_PREFIX":                       true,
-		"GIT_ATTR_SOURCE":                  true,
-		"GIT_CONFIG_COUNT":                 true,
-		"GIT_CONFIG_PARAMETERS":            true,
-		"GIT_TERMINAL_PROMPT":              true,
-	}
-	env := os.Environ()
-	out := make([]string, 0, len(env)+3)
-	for _, entry := range env {
-		key, _, ok := strings.Cut(entry, "=")
-		if !ok || blocked[key] {
-			continue
-		}
-		out = append(out, entry)
-	}
-	out = append(out, "GIT_TERMINAL_PROMPT=0", "GIT_LITERAL_PATHSPECS=1", "GIT_INDEX_FILE="+indexPath)
-	return out
+func isAbnormalResult(res sandbox.ExecResult) bool {
+	return res.TimedOut || res.OOMKilled || res.Signal != ""
 }
 
 func (v *Verifier) buildTempSnapshot(ctx context.Context) (string, *workspace.Root, error) {
@@ -608,15 +522,7 @@ func (v *Verifier) execInSnapshot(ctx context.Context, argv []string, limits san
 		_ = snapRoot.Close()
 		_ = os.RemoveAll(snapDir)
 	}()
-	return v.cfg.Sandbox.ExecIsolated(ctx, sandbox.ExecRequest{
-		Argv:            argv,
-		SnapshotDir:     snapRoot.Dir(),
-		SnapshotFD:      snapRoot.FD(),
-		CacheDir:        v.cfg.CacheDir,
-		Env:             v.expandedEnv,
-		Limits:          limits,
-		WritableOverlay: true,
-	})
+	return v.execInSnapshotRoot(ctx, snapRoot, argv, limits)
 }
 
 func (v *Verifier) allMonitoredPaths(ctx context.Context, extra []string) ([]string, error) {
@@ -651,35 +557,66 @@ func (v *Verifier) hashProtectedAndOracle(ctx context.Context) (map[string]strin
 	if err != nil {
 		return nil, err
 	}
+	return HashProtectedFiles(v.cfg.WorktreeRoot, files, v.cfg.Policy, v.cfg.ExcludePaths, v.cfg.Policy.OraclePaths())
+}
+
+// CandidateCacheCmd builds the canonical command slice hashed into candidate_hash
+// so verifier caching and 2PC commit verification always share the same key format.
+func CandidateCacheCmd(verifyCmd, regressionCmd []string, commandID string) []string {
+	switch commandID {
+	case "regression":
+		return append([]string{"regression:"}, regressionCmd...)
+	case "verify_only":
+		return append([]string{"verify_only:"}, verifyCmd...)
+	default:
+		if len(regressionCmd) > 0 {
+			cmd := slices.Clone(verifyCmd)
+			cmd = append(cmd, "--rail-regression-sep--")
+			return append(cmd, regressionCmd...)
+		}
+		return append([]string{"verify_only:"}, verifyCmd...)
+	}
+}
+
+// HashProtectedFiles digests every non-excluded, non-.git protected or oracle path
+// in allFiles (plus explicit oraclePaths) using workspace.HashMonitoredFiles.
+func HashProtectedFiles(root *workspace.Root, allFiles []string, pe *plan.PolicyEngine, excludePaths map[string]bool, oraclePaths []string) (map[string]string, error) {
 	var targets []string
-	for _, f := range files {
+	for _, f := range allFiles {
 		clean := path.Clean(f)
-		if v.cfg.ExcludePaths[clean] {
+		if excludePaths[clean] || workspace.IsGitInternalPath(clean) {
 			continue
 		}
-		if v.cfg.Policy.MatchProtected(clean) || v.cfg.Policy.IsOraclePath(clean) {
+		if pe.MatchProtected(clean) || pe.IsOraclePath(clean) {
 			targets = append(targets, clean)
 		}
 	}
-	for op := range v.oracleDigest {
-		targets = append(targets, op)
+	for _, op := range oraclePaths {
+		targets = append(targets, path.Clean(op))
+	}
+	if len(targets) == 0 {
+		return map[string]string{}, nil
 	}
 	slices.Sort(targets)
 	targets = slices.Compact(targets)
-	return workspace.HashMonitoredFiles(v.cfg.WorktreeRoot, targets)
+	return workspace.HashMonitoredFiles(root, targets)
 }
 
-func (v *Verifier) checkOracleIntegrity() error {
-	for _, clean := range v.cfg.Policy.OraclePaths() {
-		wantDigest := v.oracleDigest[clean]
-		curDigests, err := workspace.HashFiles(v.cfg.WorktreeRoot, []string{clean})
-		if err != nil {
-			return fmt.Errorf("%s: oracle test integrity check failed: %w", clean, err)
-		}
+// VerifyOracleIntegrity ensures every oracle path exists as a regular file whose
+// SHA-256 digest matches expected.
+func VerifyOracleIntegrity(root *workspace.Root, oraclePaths []string, expected map[string]string) error {
+	if len(oraclePaths) == 0 {
+		return nil
+	}
+	curDigests, err := workspace.HashFiles(root, oraclePaths)
+	if err != nil {
+		return fmt.Errorf("oracle test integrity check failed: %w", err)
+	}
+	for _, clean := range oraclePaths {
 		if curDigests[clean] == workspace.DeletedDigest {
 			return fmt.Errorf("%s: oracle test is missing", clean)
 		}
-		if curDigests[clean] != wantDigest {
+		if curDigests[clean] != expected[clean] {
 			return fmt.Errorf("%s: oracle test was modified", clean)
 		}
 	}

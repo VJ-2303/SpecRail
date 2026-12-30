@@ -1,13 +1,14 @@
 package workspace
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -21,33 +22,89 @@ type RepoLock struct {
 	released bool
 }
 
-// LockPathForRepo returns the deterministic per-repository lock file path under stateDir.
-// Symlinks in repoRoot are resolved (matching config.LockPath) before hashing.
-func LockPathForRepo(stateDir, repoRoot string) string {
-	sum := sha256.Sum256([]byte(canonicalRepoPath(repoRoot)))
-	return filepath.Join(stateDir, "locks", hex.EncodeToString(sum[:])+".lock")
+// ResolveCanonicalPath resolves symlinks component-by-component left-to-right so
+// "link/.." follows kernel resolution instead of lexical path cleaning.
+// Non-existent trailing components are preserved.
+func ResolveCanonicalPath(p string) (string, error) {
+	if p == "" {
+		return "", errors.New("workspace: path is empty")
+	}
+	raw := p
+	if !filepath.IsAbs(raw) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		raw = wd + string(filepath.Separator) + raw
+	}
+	sep := string(filepath.Separator)
+	var resolved []string
+	queue := strings.Split(raw, sep)
+	symlinks := 0
+	const maxSymlinks = 255
+	for len(queue) > 0 {
+		comp := queue[0]
+		queue = queue[1:]
+		switch comp {
+		case "", ".":
+			continue
+		case "..":
+			if len(resolved) > 0 {
+				resolved = resolved[:len(resolved)-1]
+			}
+			continue
+		}
+		candidate := sep + strings.Join(append(append([]string(nil), resolved...), comp), sep)
+		info, err := os.Lstat(candidate)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				resolved = append(resolved, comp)
+				continue
+			}
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			resolved = append(resolved, comp)
+			continue
+		}
+		symlinks++
+		if symlinks > maxSymlinks {
+			return "", fmt.Errorf("workspace: too many symlinks resolving %q", p)
+		}
+		target, err := os.Readlink(candidate)
+		if err != nil {
+			return "", err
+		}
+		if filepath.IsAbs(target) {
+			resolved = resolved[:0]
+		}
+		queue = append(strings.Split(target, sep), queue...)
+	}
+	if len(resolved) == 0 {
+		return sep, nil
+	}
+	return sep + strings.Join(resolved, sep), nil
 }
 
-func canonicalRepoPath(repoRoot string) string {
-	abs, err := filepath.Abs(repoRoot)
-	if err != nil {
-		return filepath.Clean(repoRoot)
+// CanonicalPath returns ResolveCanonicalPath(p), falling back to filepath.Clean(p) on error.
+func CanonicalPath(p string) string {
+	if p == "" {
+		return ""
 	}
-	cur := filepath.Clean(abs)
-	var tail []string
+	resolved, err := ResolveCanonicalPath(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	return resolved
+}
+
+// FlockRetryEINTR calls flock(2), retrying if interrupted by a signal.
+func FlockRetryEINTR(fd, how int) error {
 	for {
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			for i := len(tail) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, tail[i])
-			}
-			return filepath.Clean(resolved)
+		err := unix.Flock(fd, how)
+		if !errors.Is(err, unix.EINTR) {
+			return err
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return filepath.Clean(abs)
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
 	}
 }
 
@@ -67,18 +124,12 @@ func AcquireLock(lockPath string) (*RepoLock, error) {
 		return nil, fmt.Errorf("open lock file %q: %w", lockPath, err)
 	}
 
-	for {
-		if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
-			if errors.Is(err, unix.EINTR) {
-				continue
-			}
-			_ = unix.Close(fd)
-			if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
-				return nil, fmt.Errorf("%w: %s", ErrLockHeld, lockPath)
-			}
-			return nil, fmt.Errorf("acquire flock on %q: %w", lockPath, err)
+	if err := FlockRetryEINTR(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = unix.Close(fd)
+		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+			return nil, fmt.Errorf("%w: %s", ErrLockHeld, lockPath)
 		}
-		break
+		return nil, fmt.Errorf("acquire flock on %q: %w", lockPath, err)
 	}
 
 	return &RepoLock{
@@ -87,7 +138,6 @@ func AcquireLock(lockPath string) (*RepoLock, error) {
 	}, nil
 }
 
-// Path returns the path of the lock file.
 func (l *RepoLock) Path() string {
 	if l == nil {
 		return ""

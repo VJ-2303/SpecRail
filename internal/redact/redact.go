@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"regexp"
-	"sort"
 	"strings"
 )
 
@@ -26,7 +25,6 @@ type staticPattern struct {
 	repl string
 }
 
-// staticPatterns are applied in order after literal secret replacement.
 var staticPatterns = []staticPattern{
 	{
 		// PEM private key blocks (RSA, EC, OPENSSH, ENCRYPTED, PKCS#8, ...),
@@ -35,7 +33,6 @@ var staticPatterns = []staticPattern{
 		repl: Replacement,
 	},
 	{
-		// Authorization: Bearer <token> — keep the "Bearer " prefix.
 		re:   regexp.MustCompile(`(?i)\b(Bearer[ \t]+)([A-Za-z0-9._~+/=-]+)`),
 		repl: "${1}" + Replacement,
 	},
@@ -44,17 +41,14 @@ var staticPatterns = []staticPattern{
 		repl: Replacement,
 	},
 	{
-		// GitHub classic and fine-grained tokens.
 		re:   regexp.MustCompile(`\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{20,}`),
 		repl: Replacement,
 	},
 	{
-		// AWS access key IDs.
 		re:   regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}`),
 		repl: Replacement,
 	},
 	{
-		// URL credentials: keep scheme ("://") and host, redact "user:pass".
 		re:   regexp.MustCompile(`(://)([^/\s:@"'<>]+(?::[^/\s@"'<>]*)?)@`),
 		repl: "${1}" + Replacement + "@",
 	},
@@ -68,8 +62,7 @@ type trieNode struct {
 // Redactor performs value-by-value secret redaction. It is immutable after
 // construction and safe for concurrent use by multiple goroutines.
 type Redactor struct {
-	literals []string
-	trie     *trieNode
+	trie *trieNode
 }
 
 // New builds a Redactor from environ entries ("KEY=VALUE" pairs as returned by
@@ -102,21 +95,8 @@ func New(environ []string, extraSecrets ...string) *Redactor {
 		add(secret)
 	}
 
-	literals := make([]string, 0, len(seen))
-	for lit := range seen {
-		literals = append(literals, lit)
-	}
-	// Longest-match-first so overlapping secrets never leave trailing
-	// fragments behind.
-	sort.Slice(literals, func(i, j int) bool {
-		if len(literals[i]) != len(literals[j]) {
-			return len(literals[i]) > len(literals[j])
-		}
-		return literals[i] < literals[j]
-	})
-
 	root := &trieNode{children: make(map[byte]*trieNode)}
-	for _, lit := range literals {
+	for lit := range seen {
 		node := root
 		for i := 0; i < len(lit); i++ {
 			child, ok := node.children[lit[i]]
@@ -128,7 +108,7 @@ func New(environ []string, extraSecrets ...string) *Redactor {
 		}
 		node.terminal = true
 	}
-	return &Redactor{literals: literals, trie: root}
+	return &Redactor{trie: root}
 }
 
 // NewFromEnv builds a Redactor from the current process environment plus any
@@ -182,7 +162,7 @@ func (r *Redactor) RedactString(s string) string {
 // extends past the current end, so overlapping secrets never leave trailing
 // fragments behind.
 func (r *Redactor) replaceLiterals(s string) string {
-	if len(r.literals) == 0 {
+	if len(r.trie.children) == 0 {
 		return s
 	}
 	var b strings.Builder
@@ -222,35 +202,12 @@ func (r *Redactor) longestMatchAt(s string, start int) int {
 	return best
 }
 
-// RedactStringSafeForJSON redacts s while preserving JSON syntax. If s is
-// valid JSON it is redacted value-by-value and re-marshaled so patterns such
-// as truncated PEM blocks cannot consume surrounding quotes or structural
-// characters. Non-JSON input falls back to RedactString.
-func (r *Redactor) RedactStringSafeForJSON(s string) string {
-	if r == nil || s == "" {
-		return s
-	}
-	raw := []byte(s)
-	if json.Valid(raw) {
-		if out, err := r.RedactJSON(raw); err == nil {
-			return string(out)
-		}
-	}
-	return r.RedactString(s)
-}
-
-// RedactBytes redacts b and returns a new slice. Empty or nil input is
-// returned unchanged. Valid JSON input is redacted structurally and
-// re-marshaled so the result remains valid JSON even for patterns spanning
-// JSON string boundaries.
 func (r *Redactor) RedactBytes(b []byte) []byte {
-	if len(b) == 0 {
+	if r == nil || len(b) == 0 {
 		return b
 	}
-	if json.Valid(b) {
-		if out, err := r.RedactJSON(b); err == nil {
-			return out
-		}
+	if out, err := r.RedactJSON(b); err == nil {
+		return out
 	}
 	return []byte(r.RedactString(string(b)))
 }

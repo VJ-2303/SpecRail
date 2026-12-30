@@ -25,8 +25,8 @@ type Run struct {
 	// PauseSummary MUST be pre-redacted by the caller (docs/plan.md Section 8).
 	PauseSummary      *string
 	PendingCommitJSON *string
-	// IncludedPathsJSON is the JSON-encoded array of .worktreeinclude
-	// allowlisted paths prepared for this run; callers own redaction.
+	// IncludedPathsJSON is the JSON-encoded object (map[string]bool) of
+	// .worktreeinclude allowlisted paths prepared for this run; callers own redaction.
 	IncludedPathsJSON *string
 	ExitCode          *int
 	CreatedAt         string
@@ -163,8 +163,6 @@ func (s *Store) GetActiveRunForRepo(ctx context.Context, repoRoot string) (*Run,
 	return run, nil
 }
 
-// ListRuns returns runs ordered newest-created first. A limit <= 0 returns all
-// runs.
 func (s *Store) ListRuns(ctx context.Context, limit int) ([]Run, error) {
 	query := "SELECT " + runColumns + " FROM runs ORDER BY created_at DESC, run_id ASC"
 	var args []any
@@ -172,9 +170,13 @@ func (s *Store) ListRuns(ctx context.Context, limit int) ([]Run, error) {
 		query += " LIMIT ?"
 		args = append(args, limit)
 	}
+	return s.queryRuns(ctx, "list runs", query, args...)
+}
+
+func (s *Store) queryRuns(ctx context.Context, op, query string, args ...any) ([]Run, error) {
 	rows, err := s.reader.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("store: list runs: %w", err)
+		return nil, fmt.Errorf("store: %s: %w", op, err)
 	}
 	defer func() {
 		_ = rows.Close()
@@ -183,12 +185,12 @@ func (s *Store) ListRuns(ctx context.Context, limit int) ([]Run, error) {
 	for rows.Next() {
 		run, err := scanRun(rows)
 		if err != nil {
-			return nil, fmt.Errorf("store: list runs scan: %w", err)
+			return nil, fmt.Errorf("store: %s scan: %w", op, err)
 		}
 		out = append(out, *run)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: list runs rows: %w", err)
+		return nil, fmt.Errorf("store: %s rows: %w", op, err)
 	}
 	return out, nil
 }
@@ -230,24 +232,6 @@ func (s *Store) UpdateRunRevisionAndStep(ctx context.Context, runID string, revN
 	})
 	if err != nil {
 		return fmt.Errorf("store: update run revision %q: %w", runID, err)
-	}
-	return nil
-}
-
-// SetRunIncludedPaths stores included_paths_json for the run.
-func (s *Store) SetRunIncludedPaths(ctx context.Context, runID, jsonStr string) error {
-	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx,
-			"UPDATE runs SET included_paths_json = ?, updated_at = ? WHERE run_id = ?",
-			jsonStr, nowUTC(), runID,
-		)
-		if err != nil {
-			return fmt.Errorf("update: %w", err)
-		}
-		return checkRowsAffected(res, "set run included paths")
-	})
-	if err != nil {
-		return fmt.Errorf("store: set run included paths %q: %w", runID, err)
 	}
 	return nil
 }
@@ -348,20 +332,14 @@ func (s *Store) CompleteStepCommit(ctx context.Context, runID, stepPK, acceptedC
 			return err
 		}
 
-		if runSucceeded {
-			res, err = tx.ExecContext(ctx, `UPDATE runs
-				SET active_step_index = ?, current_commit = ?, pending_commit_json = NULL,
-				    status = ?, exit_code = 0, updated_at = ?
-				WHERE run_id = ?`,
-				nextStepIndex, acceptedCommit, RunStatusSucceeded, now, runID,
-			)
-		} else {
-			res, err = tx.ExecContext(ctx, `UPDATE runs
-				SET active_step_index = ?, current_commit = ?, pending_commit_json = NULL, updated_at = ?
-				WHERE run_id = ?`,
-				nextStepIndex, acceptedCommit, now, runID,
-			)
-		}
+		res, err = tx.ExecContext(ctx, `UPDATE runs
+			SET active_step_index = ?, current_commit = ?, pending_commit_json = NULL,
+			    status = CASE WHEN ? THEN ? ELSE status END,
+			    exit_code = CASE WHEN ? THEN 0 ELSE exit_code END,
+			    updated_at = ?
+			WHERE run_id = ?`,
+			nextStepIndex, acceptedCommit, runSucceeded, RunStatusSucceeded, runSucceeded, now, runID,
+		)
 		if err != nil {
 			return fmt.Errorf("update run commit state: %w", err)
 		}
@@ -373,35 +351,13 @@ func (s *Store) CompleteStepCommit(ctx context.Context, runID, stepPK, acceptedC
 	return nil
 }
 
-// ListRunsWithPendingCommitOrActive returns runs for repoRoot that either have
-// an un-reconciled pending_commit_json or are in an active state (preparing,
-// running, paused). It supports startup reconciliation without touching other
-// repositories.
 func (s *Store) ListRunsWithPendingCommitOrActive(ctx context.Context, repoRoot string) ([]Run, error) {
-	rows, err := s.reader.QueryContext(ctx,
+	return s.queryRuns(ctx, "list reconcile runs",
 		"SELECT "+runColumns+` FROM runs
 		 WHERE repo_root = ? AND (pending_commit_json IS NOT NULL OR status IN ('preparing','running','paused'))
 		 ORDER BY created_at ASC, run_id ASC`,
 		repoRoot,
 	)
-	if err != nil {
-		return nil, fmt.Errorf("store: list reconcile runs: %w", err)
-	}
-	defer func() {
-		_ = rows.Close()
-	}()
-	var out []Run
-	for rows.Next() {
-		run, err := scanRun(rows)
-		if err != nil {
-			return nil, fmt.Errorf("store: list reconcile runs scan: %w", err)
-		}
-		out = append(out, *run)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: list reconcile runs rows: %w", err)
-	}
-	return out, nil
 }
 
 // MarkInterruptedRunsPaused transitions preparing or running runs for repoRoot

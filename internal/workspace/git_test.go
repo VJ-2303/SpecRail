@@ -1,8 +1,6 @@
 package workspace
 
 import (
-	"archive/tar"
-	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -22,7 +20,7 @@ func initTestRepo(t *testing.T) (repoDir, baseCommit string) {
 		t.Helper()
 		cmd := exec.Command("git", args...)
 		cmd.Dir = repoDir
-		cmd.Env = append(os.Environ(),
+		cmd.Env = SanitizedGitEnv(
 			"GIT_AUTHOR_NAME=Rail Test",
 			"GIT_AUTHOR_EMAIL=test@rail.local",
 			"GIT_COMMITTER_NAME=Rail Test",
@@ -95,20 +93,12 @@ func TestGitWorktreeIncludeSnapshotAnd2PC(t *testing.T) {
 		t.Fatalf("unexpected initial triplet: %+v", initTriplet)
 	}
 
-	// ListFilesNul & ListFilesEOL.
 	files, err := ListFilesNul(ctx, repoDir)
 	if err != nil {
 		t.Fatalf("ListFilesNul: %v", err)
 	}
 	if !slices.Contains(files, "README.md") || slices.Contains(files, ".env") {
 		t.Fatalf("unexpected ListFilesNul: %v", files)
-	}
-	eols, err := ListFilesEOL(ctx, repoDir)
-	if err != nil {
-		t.Fatalf("ListFilesEOL: %v", err)
-	}
-	if eols["win.txt"].Worktree != "crlf" {
-		t.Fatalf("expected win.txt w/crlf, got %+v", eols["win.txt"])
 	}
 
 	// CreateWorktree honoring .worktreeinclude (copy regular .env, skip symlink link.env).
@@ -225,19 +215,6 @@ func TestGitWorktreeIncludeSnapshotAnd2PC(t *testing.T) {
 	if out, err := stageCmd.CombinedOutput(); err != nil {
 		t.Fatalf("git add stale_staged.txt: %v %s", err, out)
 	}
-	// Leading ':' filenames must be treated literally (no pathspec magic).
-	colonFile := ":literal.txt"
-	writeFile(t, filepath.Join(wtDir, colonFile), "colon content\n", 0o644)
-	if err := CheckOraclePathSafety(ctx, wtDir, []string{colonFile}); err != nil {
-		t.Fatalf("CheckOraclePathSafety(%q) unexpected err: %v", colonFile, err)
-	}
-	if diffColon, err := DiffVsHead(ctx, wtDir, colonFile, false, true); err != nil || !strings.Contains(diffColon, "+colon content") {
-		t.Fatalf("DiffVsHead(%q) = %q, err=%v", colonFile, diffColon, err)
-	}
-	if err := os.Remove(filepath.Join(wtDir, colonFile)); err != nil {
-		t.Fatal(err)
-	}
-
 	treeSHA, err := WriteTree2PC(ctx, wtDir, changed)
 	if err != nil {
 		t.Fatalf("WriteTree2PC: %v", err)
@@ -274,17 +251,16 @@ func TestGitWorktreeIncludeSnapshotAnd2PC(t *testing.T) {
 		t.Fatalf("triplet mismatch: got %+v, want head=%s tree=%s parent=%s", triplet, commitSHA, treeSHA, baseCommit)
 	}
 
-	// ArchiveCheckpoint extracts clean tree preserving exec bit.
 	archDir := t.TempDir()
-	if err := ArchiveCheckpoint(ctx, repoDir, commitSHA, archDir); err != nil {
-		t.Fatalf("ArchiveCheckpoint: %v", err)
+	if err := ExtractCommit(ctx, repoDir, commitSHA, archDir); err != nil {
+		t.Fatalf("ExtractCommit: %v", err)
 	}
 	archScript, err := os.Stat(filepath.Join(archDir, "script.sh"))
 	if err != nil || archScript.Mode().Perm() != 0o755 {
-		t.Fatalf("archived script.sh perm mismatch: %v %v", archScript, err)
+		t.Fatalf("extracted script.sh perm mismatch: %v %v", archScript, err)
 	}
 	if _, err := os.Stat(filepath.Join(archDir, "to_delete.txt")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("deleted file should not exist in archive")
+		t.Fatalf("deleted file should not exist in extracted commit")
 	}
 
 	// ResetToCommit reverts modifications and removes untracked files cleanly.
@@ -312,88 +288,15 @@ func TestGitWorktreeIncludeSnapshotAnd2PC(t *testing.T) {
 	}
 }
 
-func TestExtractTarSafeRejectsTraversalAndSymlinks(t *testing.T) {
-	makeTar := func(hdr *tar.Header, body string) []byte {
-		var buf bytes.Buffer
-		tw := tar.NewWriter(&buf)
-		if err := tw.WriteHeader(hdr); err != nil {
-			t.Fatal(err)
-		}
-		if body != "" {
-			if _, err := tw.Write([]byte(body)); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := tw.Close(); err != nil {
-			t.Fatal(err)
-		}
-		return buf.Bytes()
-	}
-
-	cases := []struct {
-		name string
-		hdr  *tar.Header
-		body string
-	}{
-		{"traversal", &tar.Header{Name: "../escape.txt", Mode: 0o644, Size: 2, Typeflag: tar.TypeReg}, "hi"},
-		{"absolute", &tar.Header{Name: "/etc/evil", Mode: 0o644, Size: 2, Typeflag: tar.TypeReg}, "hi"},
-		{"git_dir", &tar.Header{Name: ".git/config", Mode: 0o644, Size: 2, Typeflag: tar.TypeReg}, "hi"},
-		{"symlink", &tar.Header{Name: "lnk", Mode: 0o777, Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"}, ""},
-		{"hardlink", &tar.Header{Name: "hl", Mode: 0o644, Typeflag: tar.TypeLink, Linkname: "a"}, ""},
-		{"fifo", &tar.Header{Name: "pipe", Mode: 0o644, Typeflag: tar.TypeFifo}, ""},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			dst := t.TempDir()
-			root, err := OpenRoot(dst)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = root.Close() }()
-
-			raw := makeTar(tc.hdr, tc.body)
-			if err := extractTarSafe(root, bytes.NewReader(raw)); !errors.Is(err, ErrInvalidArchive) {
-				t.Fatalf("extractTarSafe(%s) err = %v, want ErrInvalidArchive", tc.name, err)
-			}
-		})
-	}
-}
-
-func TestExtractTarSafeRejectsSizeCapAndEmptyRepoEdgeCases(t *testing.T) {
-	// Oversized header size is rejected before reading payload.
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
-	if err := tw.WriteHeader(&tar.Header{
-		Name:     "huge.bin",
-		Mode:     0o644,
-		Size:     maxArchiveFileBytes + 1,
-		Typeflag: tar.TypeReg,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	root, err := OpenRoot(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = root.Close() }()
-	if err := extractTarSafe(root, bytes.NewReader(buf.Bytes())); !errors.Is(err, ErrInvalidArchive) {
-		t.Fatalf("extractTarSafe oversized err = %v, want ErrInvalidArchive", err)
-	}
-
-	// Empty repo ListFilesNul and ListFilesEOL return empty results without error.
+func TestListFilesNulEmptyRepo(t *testing.T) {
 	emptyRepo := t.TempDir()
 	initCmd := exec.Command("git", "init", "-b", "main")
 	initCmd.Dir = emptyRepo
 	if out, err := initCmd.CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v %s", err, out)
 	}
-	ctx := context.Background()
-	if files, err := ListFilesNul(ctx, emptyRepo); err != nil || len(files) != 0 {
+	if files, err := ListFilesNul(context.Background(), emptyRepo); err != nil || len(files) != 0 {
 		t.Fatalf("empty ListFilesNul = (%v, %v)", files, err)
-	}
-	if eols, err := ListFilesEOL(ctx, emptyRepo); err != nil || len(eols) != 0 {
-		t.Fatalf("empty ListFilesEOL = (%v, %v)", eols, err)
 	}
 }
 
@@ -498,7 +401,7 @@ func TestGitSpecialPathsRenamesNestedIncludeAndSanitizedEnv(t *testing.T) {
 		t.Fatalf("WriteTree2PC(nil) = %s, want HEAD tree %s", treeSHA, initTriplet.Tree)
 	}
 
-	// sanitizedGitEnv strips dangerous Git override variables and forces safe flags.
+	// SanitizedGitEnv strips dangerous Git override variables and forces safe flags.
 	for _, k := range []string{
 		"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
 		"GIT_ICASE_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS",
@@ -508,7 +411,7 @@ func TestGitSpecialPathsRenamesNestedIncludeAndSanitizedEnv(t *testing.T) {
 		t.Setenv(k, "poison")
 	}
 	envMap := make(map[string]string)
-	for _, entry := range sanitizedGitEnv() {
+	for _, entry := range SanitizedGitEnv() {
 		k, v, ok := strings.Cut(entry, "=")
 		if ok {
 			envMap[k] = v
@@ -521,10 +424,32 @@ func TestGitSpecialPathsRenamesNestedIncludeAndSanitizedEnv(t *testing.T) {
 		"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
 	} {
 		if _, exists := envMap[k]; exists {
-			t.Errorf("sanitizedGitEnv leaked %s=%q", k, envMap[k])
+			t.Errorf("SanitizedGitEnv leaked %s=%q", k, envMap[k])
 		}
 	}
 	if envMap["GIT_TERMINAL_PROMPT"] != "0" || envMap["GIT_LITERAL_PATHSPECS"] != "1" {
-		t.Errorf("sanitizedGitEnv missing safe flags: prompt=%q literal=%q", envMap["GIT_TERMINAL_PROMPT"], envMap["GIT_LITERAL_PATHSPECS"])
+		t.Errorf("SanitizedGitEnv missing safe flags: prompt=%q literal=%q", envMap["GIT_TERMINAL_PROMPT"], envMap["GIT_LITERAL_PATHSPECS"])
+	}
+}
+
+func TestExtractCommitSanitizesEnvAndHonorsContext(t *testing.T) {
+	dir, sha := initTestRepo(t)
+	dst := t.TempDir()
+	t.Setenv("GIT_DIR", filepath.Join(dir, "nonexistent-git-dir"))
+	t.Setenv("GIT_WORK_TREE", filepath.Join(dir, "nonexistent-work-tree"))
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(dir, "nonexistent-index"))
+
+	if err := ExtractCommit(context.Background(), dir, sha, dst); err != nil {
+		t.Fatalf("ExtractCommit with hostile env: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dst, "README.md"))
+	if err != nil || string(got) != "hello\n" {
+		t.Fatalf("extracted content=%q err=%v", got, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := ExtractCommit(ctx, dir, sha, t.TempDir()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }

@@ -4,14 +4,14 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/pelletier/go-toml/v2"
+
+	"rail/internal/workspace"
 )
 
 // SchemaVersion is the only supported config.toml schema version.
@@ -79,7 +79,6 @@ type ValidationError struct {
 	Errors []string
 }
 
-// Error implements error.
 func (e *ValidationError) Error() string {
 	if e == nil || len(e.Errors) == 0 {
 		return "config: invalid configuration"
@@ -129,11 +128,11 @@ func Load(path, repoRoot string) (*Config, error) {
 		return nil, errors.New("config: path is empty")
 	}
 	if repoRoot != "" {
-		resolvedConfig, err := resolvePath(path)
+		resolvedConfig, err := workspace.ResolveCanonicalPath(path)
 		if err != nil {
 			return nil, fmt.Errorf("config: resolve path %q: %w", path, err)
 		}
-		resolvedRepo, err := resolvePath(repoRoot)
+		resolvedRepo, err := workspace.ResolveCanonicalPath(repoRoot)
 		if err != nil {
 			return nil, fmt.Errorf("config: resolve repo root %q: %w", repoRoot, err)
 		}
@@ -304,78 +303,6 @@ func (c *Config) ResolveAPIKey() (string, error) {
 		return "", fmt.Errorf("config: API key environment variable %q is unset or empty", name)
 	}
 	return val, nil
-}
-
-// resolvePath makes p absolute and resolves symlinks along every existing path
-// component while preserving components that do not yet exist. Components are
-// walked left-to-right so that ".." is applied after any preceding symlink is
-// expanded, matching kernel path resolution (for example "link/.." resolves
-// relative to the symlink target, not the lexical parent directory).
-func resolvePath(p string) (string, error) {
-	if p == "" {
-		return "", errors.New("config: path is empty")
-	}
-	raw := p
-	if !filepath.IsAbs(raw) {
-		wd, err := os.Getwd()
-		if err != nil {
-			return "", err
-		}
-		raw = wd + string(filepath.Separator) + raw
-	}
-
-	sep := string(filepath.Separator)
-	var resolved []string
-	queue := strings.Split(raw, sep)
-	symlinks := 0
-	const maxSymlinks = 255
-	for len(queue) > 0 {
-		comp := queue[0]
-		queue = queue[1:]
-		switch comp {
-		case "", ".":
-			continue
-		case "..":
-			if len(resolved) > 0 {
-				resolved = resolved[:len(resolved)-1]
-			}
-			continue
-		}
-
-		parts := append(append([]string(nil), resolved...), comp)
-		candidate := sep + strings.Join(parts, sep)
-		info, err := os.Lstat(candidate)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-				resolved = append(resolved, comp)
-				continue
-			}
-			return "", err
-		}
-		if info.Mode()&os.ModeSymlink == 0 {
-			resolved = append(resolved, comp)
-			continue
-		}
-
-		symlinks++
-		if symlinks > maxSymlinks {
-			return "", fmt.Errorf("config: too many symlinks resolving %q", p)
-		}
-		target, err := os.Readlink(candidate)
-		if err != nil {
-			return "", err
-		}
-		if filepath.IsAbs(target) {
-			resolved = resolved[:0]
-		}
-		targetParts := strings.Split(target, sep)
-		queue = append(targetParts, queue...)
-	}
-
-	if len(resolved) == 0 {
-		return sep, nil
-	}
-	return sep + strings.Join(resolved, sep), nil
 }
 
 func isInside(root, target string) bool {

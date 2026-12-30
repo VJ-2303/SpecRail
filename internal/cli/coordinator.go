@@ -42,12 +42,10 @@ type coordinator struct {
 	isTTY    bool
 }
 
-func newCoordinator(cfg *config.Config, stderr io.Writer) (*coordinator, error) {
-	apiKey, err := cfg.ResolveAPIKey()
-	if err != nil {
-		return nil, err
+func newCoordinator(cfg *config.Config, apiKey string, redactor *redact.Redactor, stderr io.Writer) (*coordinator, error) {
+	if redactor == nil {
+		redactor = redact.NewFromEnv(apiKey)
 	}
-	redactor := redact.NewFromEnv(apiKey)
 
 	dbPath, err := config.StateDBPath()
 	if err != nil {
@@ -101,21 +99,21 @@ func (c *coordinator) warnDB(op string, err error) {
 	}
 }
 
-func (c *coordinator) newInferenceClient() (*inference.Client, error) {
+func newInferenceClient(cfg *config.Config, apiKey string) (*inference.Client, error) {
 	return inference.NewClient(inference.ClientConfig{
-		BaseURL:                          c.cfg.Inference.BaseURL,
-		APIKey:                           c.apiKey,
-		ModelID:                          c.cfg.Inference.ModelID,
-		Timeout:                          time.Duration(c.cfg.Inference.TimeoutS) * time.Second,
-		Attempt1Effort:                   inference.ReasoningEffort(c.cfg.Inference.Attempt1ReasoningEffort),
-		RetryEffort:                      inference.ReasoningEffort(c.cfg.Inference.RetryReasoningEffort),
-		MirrorEffortInChatTemplateKwargs: c.cfg.Inference.MirrorEffortInChatTemplateKwargs,
-		PreserveThinking:                 c.cfg.Inference.PreserveThinking,
+		BaseURL:                          cfg.Inference.BaseURL,
+		APIKey:                           apiKey,
+		ModelID:                          cfg.Inference.ModelID,
+		Timeout:                          time.Duration(cfg.Inference.TimeoutS) * time.Second,
+		Attempt1Effort:                   inference.ReasoningEffort(cfg.Inference.Attempt1ReasoningEffort),
+		RetryEffort:                      inference.ReasoningEffort(cfg.Inference.RetryReasoningEffort),
+		MirrorEffortInChatTemplateKwargs: cfg.Inference.MirrorEffortInChatTemplateKwargs,
+		PreserveThinking:                 cfg.Inference.PreserveThinking,
 		CachePrompt:                      true,
-		Temperature:                      c.cfg.Inference.Sampling.Temperature,
-		TopP:                             c.cfg.Inference.Sampling.TopP,
-		TopK:                             c.cfg.Inference.Sampling.TopK,
-		MaxOutputTokens:                  c.cfg.Inference.MaxOutputTokens,
+		Temperature:                      cfg.Inference.Sampling.Temperature,
+		TopP:                             cfg.Inference.Sampling.TopP,
+		TopK:                             cfg.Inference.Sampling.TopK,
+		MaxOutputTokens:                  cfg.Inference.MaxOutputTokens,
 	})
 }
 
@@ -320,10 +318,7 @@ func (c *coordinator) runNew(ctx context.Context, sigCtx context.Context, repoRo
 	}
 	runRowCreated = true
 
-	redactedPlanJSON, err := c.redactor.RedactJSON(rawPlan)
-	if err != nil {
-		redactedPlanJSON = c.redactor.RedactBytes(rawPlan)
-	}
+	redactedPlanJSON := redactJSONBytes(rawPlan, c.redactor)
 	revID, err := c.db.InsertPlanRevision(ctx, runID, 1, string(redactedPlanJSON))
 	if err != nil {
 		return infraSummary(runID, "", "insert plan revision: "+err.Error())
@@ -368,7 +363,6 @@ func (c *coordinator) resumeRun(ctx context.Context, sigCtx context.Context, run
 		return infraSummary(runID, "", err.Error())
 	}
 
-	// Re-read run row after recovery.
 	runRow, err = c.db.GetRun(ctx, runID)
 	if err != nil {
 		return infraSummary(runID, "", err.Error())
@@ -494,7 +488,7 @@ func (c *coordinator) resumeRun(ctx context.Context, sigCtx context.Context, run
 				return infraSummary(runID, "", "capture diff before reset: "+derr.Error())
 			}
 			if len(excludePaths) > 0 {
-				diffText = stripExcludedDiffs(diffText, excludePaths)
+				diffText = workspace.StripExcludedDiffs(diffText, excludePaths)
 			}
 			if _, werr := art.writeResetArchive(revNum+1, diffText); werr != nil {
 				return infraSummary(runID, "", "archive diff before reset: "+werr.Error())
@@ -512,10 +506,7 @@ func (c *coordinator) resumeRun(ctx context.Context, sigCtx context.Context, run
 		if merr != nil {
 			return infraSummary(runID, "", "marshal merged plan: "+merr.Error())
 		}
-		safeMerged, rerr := c.redactor.RedactJSON(rawMerged)
-		if rerr != nil {
-			safeMerged = c.redactor.RedactBytes(rawMerged)
-		}
+		safeMerged := redactJSONBytes(rawMerged, c.redactor)
 		revNum++
 		revID, err = c.db.InsertPlanRevision(ctx, runID, revNum, string(safeMerged))
 		if err != nil {
@@ -619,7 +610,7 @@ func (c *coordinator) checkProtectedHashesOnResume(
 	if derr != nil {
 		c.warnArtifact("resume diff", derr)
 	} else if len(excludePaths) > 0 {
-		diffText = stripExcludedDiffs(diffText, excludePaths)
+		diffText = workspace.StripExcludedDiffs(diffText, excludePaths)
 	}
 	diffStat, dserr := workspace.DiffStatVsHead(ctx, wtPath)
 	if dserr != nil {
@@ -710,7 +701,7 @@ func (c *coordinator) executeLoop(
 	}
 	defer func() { _ = runner.Close() }()
 
-	client, err := c.newInferenceClient()
+	client, err := newInferenceClient(c.cfg, c.apiKey)
 	if err != nil {
 		return infraSummary(runRow.RunID, "", err.Error())
 	}
@@ -800,7 +791,7 @@ func (c *coordinator) executeLoop(
 						eh = *att.ErrorHash
 					}
 					if att.Outcome == store.OutcomeFailed && att.ReportPath != nil && *att.ReportPath != "" {
-						et = c.readCachedErrorTail(*att.ReportPath)
+						_, et = c.readAttemptReport(*att.ReportPath)
 					}
 					return &verifier.GateResult{
 						Outcome:       verifier.Outcome(att.Outcome),
@@ -922,6 +913,7 @@ func (c *coordinator) executeLoop(
 
 		priorAttemptNum := startingFailed
 		priorIdleResets := 0
+		priorNoChangeResets := 0
 		var priorRecords []worker.AttemptRecord
 		initialErrorTail := ""
 		if preLabel == "red" && preRes != nil {
@@ -934,8 +926,11 @@ func (c *coordinator) executeLoop(
 				if a.AttemptNum > priorAttemptNum {
 					priorAttemptNum = a.AttemptNum
 				}
-				if a.Outcome == store.OutcomeReset {
+				switch a.Outcome {
+				case store.OutcomeReset:
 					priorIdleResets++
+				case store.OutcomeNoChange:
+					priorNoChangeResets++
 				}
 				var hyp, et string
 				if a.ReportPath != nil && *a.ReportPath != "" {
@@ -965,31 +960,32 @@ func (c *coordinator) executeLoop(
 				c.warnArtifact("initial resume diff", derr)
 			} else if strings.TrimSpace(dt) != "" {
 				if len(excludePaths) > 0 {
-					dt = stripExcludedDiffs(dt, excludePaths)
+					dt = workspace.StripExcludedDiffs(dt, excludePaths)
 				}
 				initialDiff = c.redactor.RedactString(dt)
 			}
 		}
 
 		loop, err := worker.NewLoop(worker.Config{
-			Client:             client,
-			Router:             router,
-			Step:               step,
-			ContextItems:       p.Context,
-			FileList:           relevantFiles,
-			InitialErrorTail:   initialErrorTail,
-			InitialDiff:        initialDiff,
-			Redact:             c.redactor.RedactString,
-			Attempt1Effort:     inference.ReasoningEffort(c.cfg.Inference.Attempt1ReasoningEffort),
-			RetryEffort:        inference.ReasoningEffort(c.cfg.Inference.RetryReasoningEffort),
-			MaxFailedAttempt:   c.cfg.Budgets.MaxFailedAttempts,
-			StartingFailed:     startingFailed,
-			StartingAttemptNum: priorAttemptNum,
-			StartingIdleResets: priorIdleResets,
-			MaxIdleTurns:       c.cfg.Budgets.MaxIdleTurns,
-			ContextWindow:      c.cfg.Inference.ContextWindow,
-			MaxOutputTokens:    c.cfg.Inference.MaxOutputTokens,
-			PreserveThinking:   c.cfg.Inference.PreserveThinking,
+			Client:                 client,
+			Router:                 router,
+			Step:                   step,
+			ContextItems:           p.Context,
+			FileList:               relevantFiles,
+			InitialErrorTail:       initialErrorTail,
+			InitialDiff:            initialDiff,
+			Redact:                 c.redactor.RedactString,
+			Attempt1Effort:         inference.ReasoningEffort(c.cfg.Inference.Attempt1ReasoningEffort),
+			RetryEffort:            inference.ReasoningEffort(c.cfg.Inference.RetryReasoningEffort),
+			MaxFailedAttempt:       c.cfg.Budgets.MaxFailedAttempts,
+			StartingFailed:         startingFailed,
+			StartingAttemptNum:     priorAttemptNum,
+			StartingIdleResets:     priorIdleResets,
+			StartingNoChangeResets: priorNoChangeResets,
+			MaxIdleTurns:           c.cfg.Budgets.MaxIdleTurns,
+			ContextWindow:          c.cfg.Inference.ContextWindow,
+			MaxOutputTokens:        c.cfg.Inference.MaxOutputTokens,
+			PreserveThinking:       c.cfg.Inference.PreserveThinking,
 			OnAttemptStart: func(attemptNum int, effort inference.ReasoningEffort) {
 				aid := newID("att_")
 				attMu.Lock()
@@ -1044,7 +1040,7 @@ func (c *coordinator) executeLoop(
 				if derr != nil {
 					c.warnArtifact("attempt diff", derr)
 				} else if len(excludePaths) > 0 {
-					diffText = stripExcludedDiffs(diffText, excludePaths)
+					diffText = workspace.StripExcludedDiffs(diffText, excludePaths)
 				}
 				dp, rp, werr := art.writeAttemptFiles(idx, runRow.CurrentRevision, rec.AttemptNum, diffText, map[string]any{
 					"step_id":    step.ID,
@@ -1077,9 +1073,7 @@ func (c *coordinator) executeLoop(
 					c.warnDB("finish attempt", c.db.FinishAttempt(context.Background(), aid, string(rec.Outcome), candHash, eh, dpPtr, rpPtr, rec.TurnsUsed))
 				}
 				elapsedS := rec.FinishedAt.Sub(rec.StartedAt).Seconds()
-				chargeFailure := rec.Outcome == verifier.OutcomeFailed &&
-					(rec.GateResult == nil || (rec.GateResult.PauseReason != verifier.PauseScopeViolation && rec.GateResult.PauseReason != verifier.PausePreEditAlreadyPassed))
-				if chargeFailure {
+				if worker.IsChargeableFailure(rec.Outcome, rec.GateResult) {
 					c.warnDB("increment step failure", c.db.IncrementStepAttemptFailure(context.Background(), stepPK, rec.ErrorHash, elapsedS))
 				} else {
 					c.warnDB("add step elapsed", c.db.AddStepElapsed(context.Background(), stepPK, elapsedS))
@@ -1158,7 +1152,7 @@ func (c *coordinator) executeLoop(
 				return infraSummary(runRow.RunID, reason, summary)
 			}
 
-			attemptNum := startingFailed
+			attemptNum := priorAttemptNum
 			pktEffort := effort
 			if len(res.Attempts) > 0 {
 				last := res.Attempts[len(res.Attempts)-1]
@@ -1172,7 +1166,7 @@ func (c *coordinator) executeLoop(
 			if derr != nil {
 				c.warnArtifact("escalation diff", derr)
 			} else if len(excludePaths) > 0 {
-				diffText = stripExcludedDiffs(diffText, excludePaths)
+				diffText = workspace.StripExcludedDiffs(diffText, excludePaths)
 			}
 			diffStat, dserr := workspace.DiffStatVsHead(context.Background(), wtPath)
 			if dserr != nil {
@@ -1195,7 +1189,6 @@ func (c *coordinator) executeLoop(
 			return ExitPaused, pkt
 		}
 
-		// Check cancellation before starting 2PC commit so SIGINT/wall-budget stop cleanly.
 		if ctx.Err() != nil {
 			return c.handleCancellation(sigCtx, runRow, len(p.Steps), committedSHAs)
 		}
@@ -1207,7 +1200,14 @@ func (c *coordinator) executeLoop(
 				summary := c.redactor.RedactString(err.Error())
 				code := ExitPaused
 				c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
-				pkt := buildEscalationPacket(runRow.RunID, runRow.CurrentRevision, idx, step, startingFailed, effort, reason, "", "", nil, nil, "", err.Error(), res.Attempts, nil, c.redactor)
+				allAttempts := make([]worker.AttemptRecord, 0, len(priorRecords)+len(res.Attempts))
+				allAttempts = append(allAttempts, priorRecords...)
+				allAttempts = append(allAttempts, res.Attempts...)
+				attemptNum := priorAttemptNum
+				if len(res.Attempts) > 0 {
+					attemptNum = res.Attempts[len(res.Attempts)-1].AttemptNum
+				}
+				pkt := buildEscalationPacket(runRow.RunID, runRow.CurrentRevision, idx, step, attemptNum, effort, reason, "", "", nil, nil, "", err.Error(), allAttempts, nil, c.redactor)
 				return ExitPaused, pkt
 			}
 			reason := "commit_failed"
@@ -1244,24 +1244,12 @@ func (c *coordinator) executeLoop(
 }
 
 func (c *coordinator) hashProtectedFiles(wtRoot *workspace.Root, allFiles []string, pe *plan.PolicyEngine, excludePaths map[string]bool) map[string]string {
-	var targets []string
-	for _, f := range allFiles {
-		clean := path.Clean(f)
-		if excludePaths[clean] || clean == ".git" || strings.HasPrefix(clean, ".git/") {
-			continue
-		}
-		if pe.MatchProtected(clean) || pe.IsOraclePath(clean) {
-			targets = append(targets, clean)
-		}
-	}
-	if len(targets) == 0 {
-		return nil
-	}
-	slices.Sort(targets)
-	targets = slices.Compact(targets)
-	digests, err := workspace.HashMonitoredFiles(wtRoot, targets)
+	digests, err := verifier.HashProtectedFiles(wtRoot, allFiles, pe, excludePaths, nil)
 	if err != nil {
 		c.warnArtifact("hash protected files", err)
+		return nil
+	}
+	if len(digests) == 0 {
 		return nil
 	}
 	return digests
@@ -1344,11 +1332,6 @@ func filterRelevantFiles(allFiles []string, pe *plan.PolicyEngine, ctxItems []pl
 	}
 	slices.Sort(out)
 	return slices.Compact(out)
-}
-
-func (c *coordinator) readCachedErrorTail(reportPath string) string {
-	_, et := c.readAttemptReport(reportPath)
-	return et
 }
 
 func (c *coordinator) readAttemptReport(reportPath string) (hypothesis, errorTail string) {

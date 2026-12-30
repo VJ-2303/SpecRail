@@ -33,7 +33,7 @@ func initTestRepo(t *testing.T, files map[string]string) (string, string, *works
 		t.Helper()
 		cmd := exec.Command("git", args...)
 		cmd.Dir = dir
-		cmd.Env = append(os.Environ(),
+		cmd.Env = workspace.SanitizedGitEnv(
 			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
 			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
 		)
@@ -670,28 +670,6 @@ func TestRunGate_CacheAllCommandIDsAndRegressionRan(t *testing.T) {
 				t.Fatalf("RegressionRan=%v want %v", gr.RegressionRan, tc.wantReg)
 			}
 		})
-	}
-}
-
-func TestExtractCommitStrictSanitizesEnvAndHonorsContext(t *testing.T) {
-	dir, sha, _ := initTestRepo(t, map[string]string{"a.txt": "hello\n"})
-	dst := t.TempDir()
-	t.Setenv("GIT_DIR", filepath.Join(dir, "nonexistent-git-dir"))
-	t.Setenv("GIT_WORK_TREE", filepath.Join(dir, "nonexistent-work-tree"))
-	t.Setenv("GIT_INDEX_FILE", filepath.Join(dir, "nonexistent-index"))
-
-	if err := extractCommitStrict(context.Background(), dir, sha, dst); err != nil {
-		t.Fatalf("extractCommitStrict with hostile env: %v", err)
-	}
-	got, err := os.ReadFile(filepath.Join(dst, "a.txt"))
-	if err != nil || string(got) != "hello\n" {
-		t.Fatalf("extracted content=%q err=%v", got, err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if err := extractCommitStrict(ctx, dir, sha, t.TempDir()); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
 

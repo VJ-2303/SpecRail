@@ -146,7 +146,6 @@ func SortTools(tools []ToolDef) []ToolDef {
 	return out
 }
 
-// EstimateTokens estimates token count using the anchored len/3.5 heuristic.
 func EstimateTokens(text string) int {
 	return estimateTokenCount(len(text))
 }
@@ -170,5 +169,5 @@ func EstimateMessagesTokens(msgs []Message, tools []ToolDef) int {
 	for _, t := range tools {
 		total += len(t.Function.Name) + len(t.Function.Description) + len(t.Function.Parameters) + 16
 	}
-	return int(math.Ceil(float64(total) / 3.5))
+	return estimateTokenCount(total)
 }

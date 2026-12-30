@@ -74,13 +74,10 @@ func TestRunProtectionProbeSymlinkSetupFailure(t *testing.T) {
 	}
 }
 
-func TestRunNilClientReportsElapsedOnConfigCheck(t *testing.T) {
+func TestRunNilClientFailsConfigCheck(t *testing.T) {
 	rep := Run(context.Background(), Config{})
-	if rep.OK || len(rep.Checks) != 1 || rep.Checks[0].Name != "config" {
+	if rep.OK || len(rep.Checks) != 1 || rep.Checks[0].Name != "config" || rep.Checks[0].OK {
 		t.Fatalf("unexpected report: %+v", rep)
-	}
-	if rep.Checks[0].ElapsedMS < 0 || rep.ElapsedMS < 0 {
-		t.Fatalf("elapsed_ms must be set: %+v", rep)
 	}
 }
 

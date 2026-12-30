@@ -1324,7 +1324,7 @@ func TestRunIncludedPathsJSONRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t)
 
-	included := `["internal/auth/**","go.mod"]`
+	included := `{".env":true,"config/local.json":true}`
 	run := testRun("run-included", "req-included", "/repos/included")
 	run.IncludedPathsJSON = &included
 	if err := s.CreateRun(ctx, run); err != nil {
@@ -1338,22 +1338,6 @@ func TestRunIncludedPathsJSONRoundTrip(t *testing.T) {
 		t.Errorf("IncludedPathsJSON = %v, want %q", got.IncludedPathsJSON, included)
 	}
 
-	updated := `["cmd/**"]`
-	if err := s.SetRunIncludedPaths(ctx, "run-included", updated); err != nil {
-		t.Fatalf("SetRunIncludedPaths: %v", err)
-	}
-	got, err = s.GetRun(ctx, "run-included")
-	if err != nil {
-		t.Fatalf("GetRun after set: %v", err)
-	}
-	if got.IncludedPathsJSON == nil || *got.IncludedPathsJSON != updated {
-		t.Errorf("IncludedPathsJSON after set = %v, want %q", got.IncludedPathsJSON, updated)
-	}
-	if err := s.SetRunIncludedPaths(ctx, "missing", updated); !errors.Is(err, ErrNotFound) {
-		t.Errorf("SetRunIncludedPaths missing error = %v, want ErrNotFound", err)
-	}
-
-	// Unset column stays nil.
 	seedRun(t, s, "run-no-included", "/repos/no-included")
 	plain, err := s.GetRun(ctx, "run-no-included")
 	if err != nil {
