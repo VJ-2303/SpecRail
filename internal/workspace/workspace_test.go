@@ -1,0 +1,325 @@
+package workspace
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/google/go-cmp/cmp"
+)
+
+func TestAcquireLockMutualExclusionAndRelease(t *testing.T) {
+	stateDir := t.TempDir()
+	lockPath := LockPathForRepo(stateDir, "/tmp/example-repo")
+
+	lock1, err := AcquireLock(lockPath)
+	if err != nil {
+		t.Fatalf("first AcquireLock failed: %v", err)
+	}
+	if lock1.Path() != lockPath {
+		t.Fatalf("Path() = %q, want %q", lock1.Path(), lockPath)
+	}
+
+	fi, err := os.Stat(filepath.Dir(lockPath))
+	if err != nil {
+		t.Fatalf("stat lock parent: %v", err)
+	}
+	if fi.Mode().Perm() != 0o700 {
+		t.Fatalf("lock parent perm = %o, want 0700", fi.Mode().Perm())
+	}
+
+	lockFileInfo, err := os.Stat(lockPath)
+	if err != nil {
+		t.Fatalf("stat lock file: %v", err)
+	}
+	if lockFileInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("lock file perm = %o, want 0600", lockFileInfo.Mode().Perm())
+	}
+
+	// Second acquisition on the same lock path must fail immediately with ErrLockHeld.
+	lock2, err := AcquireLock(lockPath)
+	if !errors.Is(err, ErrLockHeld) {
+		if lock2 != nil {
+			_ = lock2.Release()
+		}
+		t.Fatalf("second AcquireLock err = %v, want ErrLockHeld", err)
+	}
+
+	// Symlinked repo paths resolve to the same lock path.
+	realRepo := t.TempDir()
+	linkRepo := filepath.Join(t.TempDir(), "repo-link")
+	if err := os.Symlink(realRepo, linkRepo); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := LockPathForRepo(stateDir, linkRepo), LockPathForRepo(stateDir, realRepo); got != want {
+		t.Fatalf("LockPathForRepo symlink mismatch: got %q, want %q", got, want)
+	}
+
+	// Release must be idempotent.
+	if err := lock1.Release(); err != nil {
+		t.Fatalf("first Release failed: %v", err)
+	}
+	if err := lock1.Release(); err != nil {
+		t.Fatalf("second Release failed: %v", err)
+	}
+
+	// Re-acquire after release succeeds.
+	lock3, err := AcquireLock(lockPath)
+	if err != nil {
+		t.Fatalf("third AcquireLock after Release failed: %v", err)
+	}
+	if err := lock3.Release(); err != nil {
+		t.Fatalf("third Release failed: %v", err)
+	}
+}
+
+func TestValidateRelPath(t *testing.T) {
+	valid := []string{
+		"a.go",
+		"internal/auth/jwt.go",
+		".env",
+		".github/workflows/ci.yml",
+		"dir/file_name-1.0.txt",
+	}
+	for _, p := range valid {
+		if err := ValidateRelPath(p); err != nil {
+			t.Errorf("ValidateRelPath(%q) unexpected error: %v", p, err)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"/etc/passwd",
+		"../secret",
+		"a/../../secret",
+		"a/./b",
+		".",
+		"..",
+		"-rf",
+		"--output=x",
+		"@HEAD",
+		"dir\\file.go",
+		"a\x00b",
+		"a//b",
+		"dir/",
+		"internal/*.go",
+		"foo?.txt",
+		"pages/[id].tsx",
+	}
+	for _, p := range invalid {
+		if err := ValidateRelPath(p); !errors.Is(err, ErrInvalidPath) {
+			t.Errorf("ValidateRelPath(%q) err = %v, want ErrInvalidPath", p, err)
+		}
+	}
+}
+
+func TestOpenat2SecurityAndIO(t *testing.T) {
+	base := t.TempDir()
+	outside := t.TempDir()
+	secretPath := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secretPath, []byte("topsecret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ProbeOpenat2(base); err != nil {
+		t.Fatalf("ProbeOpenat2(%q) failed: %v", base, err)
+	}
+
+	root, err := OpenRoot(base)
+	if err != nil {
+		t.Fatalf("OpenRoot failed: %v", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	if root.FD() <= 0 {
+		t.Fatalf("expected positive root FD, got %d", root.FD())
+	}
+
+	// Create symlink component and final symlink inside root.
+	if err := os.Symlink(outside, filepath.Join(base, "linkdir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretPath, filepath.Join(base, "linkfile")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink traversal at intermediate component must fail with ErrSymlinkEncountered.
+	if _, err := root.OpenRead("linkdir/secret.txt"); !errors.Is(err, ErrSymlinkEncountered) {
+		t.Fatalf("OpenRead through symlink dir err = %v, want ErrSymlinkEncountered", err)
+	}
+	// Final symlink must fail with ErrSymlinkEncountered.
+	if _, err := root.OpenRead("linkfile"); !errors.Is(err, ErrSymlinkEncountered) {
+		t.Fatalf("OpenRead final symlink err = %v, want ErrSymlinkEncountered", err)
+	}
+	// WriteFileAtomic must refuse symlink target and symlink parent.
+	if err := root.WriteFileAtomic("linkfile", []byte("pwn"), 0o644); !errors.Is(err, ErrSymlinkEncountered) {
+		t.Fatalf("WriteFileAtomic final symlink err = %v, want ErrSymlinkEncountered", err)
+	}
+	if err := root.WriteFileAtomic("linkdir/evil.txt", []byte("pwn"), 0o644); !errors.Is(err, ErrSymlinkEncountered) {
+		t.Fatalf("WriteFileAtomic symlink parent err = %v, want ErrSymlinkEncountered", err)
+	}
+	// RemoveFile must refuse final symlink.
+	if err := root.RemoveFile("linkfile"); !errors.Is(err, ErrSymlinkEncountered) {
+		t.Fatalf("RemoveFile symlink err = %v, want ErrSymlinkEncountered", err)
+	}
+
+	// Path escape via ../ rejected by ValidateRelPath before syscall.
+	if _, err := root.ReadFile("../secret.txt", 1024); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("ReadFile traversal err = %v, want ErrInvalidPath", err)
+	}
+	// Leading dash rejected.
+	if _, err := root.ReadFile("-flag", 1024); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("ReadFile leading dash err = %v, want ErrInvalidPath", err)
+	}
+
+	// Atomic write creates missing parents and preserves exec permissions.
+	script := []byte("#!/bin/sh\necho hi\n")
+	if err := root.WriteFileAtomic("a/b/run.sh", script, 0o755); err != nil {
+		t.Fatalf("WriteFileAtomic failed: %v", err)
+	}
+	info, err := root.StatFile("a/b/run.sh")
+	if err != nil {
+		t.Fatalf("StatFile failed: %v", err)
+	}
+	if !info.IsRegular || info.Mode.Perm() != 0o755 || info.Size != int64(len(script)) {
+		t.Fatalf("unexpected StatFile info: %+v", info)
+	}
+
+	// Bounded ReadFile returns ErrOutputTooLarge.
+	if _, err := root.ReadFile("a/b/run.sh", 4); !errors.Is(err, ErrOutputTooLarge) {
+		t.Fatalf("ReadFile over maxBytes err = %v, want ErrOutputTooLarge", err)
+	}
+	got, err := root.ReadFile("a/b/run.sh", 1024)
+	if err != nil || !bytes.Equal(got, script) {
+		t.Fatalf("ReadFile got %q (err=%v), want %q", got, err, script)
+	}
+
+	// CopyInto preserves bytes and exec bit.
+	dstDir := t.TempDir()
+	dstRoot, err := OpenRoot(dstDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dstRoot.Close() }()
+	if err := root.CopyInto(dstRoot, "a/b/run.sh"); err != nil {
+		t.Fatalf("CopyInto failed: %v", err)
+	}
+	dstInfo, err := dstRoot.StatFile("a/b/run.sh")
+	if err != nil {
+		t.Fatalf("dst StatFile failed: %v", err)
+	}
+	if dstInfo.Mode.Perm() != 0o755 {
+		t.Fatalf("dst perm = %o, want 0755", dstInfo.Mode.Perm())
+	}
+
+	// CRLF preservation with ReadLines and NormalizeLineEndings.
+	crlfContent := []byte("line1\r\nline2\r\nline3\r\n")
+	if err := root.WriteFileAtomic("win.txt", crlfContent, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := root.ReadLines("win.txt", 2, 3, 100, 1024)
+	if err != nil {
+		t.Fatalf("ReadLines failed: %v", err)
+	}
+	if res.LineEnding != LineEndingCRLF || !res.EOFNewline || res.TotalLines != 3 || res.StartLine != 2 || res.EndLine != 3 || res.Truncated {
+		t.Fatalf("unexpected ReadLines result: %+v", res)
+	}
+	if res.Content != "line2\r\nline3\r\n" {
+		t.Fatalf("ReadLines content = %q", res.Content)
+	}
+	normalized := NormalizeLineEndings([]byte("alpha\nbeta\r\ngamma\n"), LineEndingCRLF)
+	if string(normalized) != "alpha\r\nbeta\r\ngamma\r\n" {
+		t.Fatalf("NormalizeLineEndings CRLF = %q", normalized)
+	}
+	if string(NormalizeLineEndings(normalized, LineEndingLF)) != "alpha\nbeta\ngamma\n" {
+		t.Fatalf("NormalizeLineEndings LF failed")
+	}
+
+	// RemoveFile removes regular file cleanly.
+	if err := root.RemoveFile("win.txt"); err != nil {
+		t.Fatalf("RemoveFile failed: %v", err)
+	}
+	if _, err := root.StatFile("win.txt"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("StatFile after remove err = %v, want ErrNotFound", err)
+	}
+
+	// ReadLines respects maxBytes on a long line.
+	longLine := strings.Repeat("x", 100) + "\n"
+	if err := root.WriteFileAtomic("long.txt", []byte(longLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	truncRes, err := root.ReadLines("long.txt", 1, 1, 10, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !truncRes.Truncated || len(truncRes.Content) != 20 {
+		t.Fatalf("expected truncated 20 bytes, got truncated=%v len=%d", truncRes.Truncated, len(truncRes.Content))
+	}
+
+	// Close is idempotent.
+	if err := root.Close(); err != nil {
+		t.Fatalf("first Close failed: %v", err)
+	}
+	if err := root.Close(); err != nil {
+		t.Fatalf("second Close failed: %v", err)
+	}
+	if root.FD() != -1 {
+		t.Fatalf("expected FD -1 after Close, got %d", root.FD())
+	}
+}
+
+func TestDetectEOLAndHashes(t *testing.T) {
+	tests := []struct {
+		name    string
+		data    string
+		wantEOL LineEnding
+		wantEOF bool
+	}{
+		{"empty", "", LineEndingNone, false},
+		{"no_nl", "hello", LineEndingNone, false},
+		{"lf", "a\nb\n", LineEndingLF, true},
+		{"lf_no_eof", "a\nb", LineEndingLF, false},
+		{"crlf", "a\r\nb\r\n", LineEndingCRLF, true},
+		{"mixed", "a\nb\r\nc", LineEndingMixed, false},
+	}
+	for _, tc := range tests {
+		gotEOL, gotEOF := DetectEOL([]byte(tc.data))
+		if gotEOL != tc.wantEOL || gotEOF != tc.wantEOF {
+			t.Errorf("%s: got (%v, %v), want (%v, %v)", tc.name, gotEOL, gotEOF, tc.wantEOL, tc.wantEOF)
+		}
+	}
+
+	dir := t.TempDir()
+	root, err := OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	if err := root.WriteFileAtomic("a.txt", []byte("alpha"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	hashes, err := HashFiles(root, []string{"a.txt", "missing.txt", "a.txt"})
+	if err != nil {
+		t.Fatalf("HashFiles failed: %v", err)
+	}
+	if hashes["missing.txt"] != DeletedDigest {
+		t.Fatalf("missing digest = %q, want %q", hashes["missing.txt"], DeletedDigest)
+	}
+	if len(hashes["a.txt"]) != 64 {
+		t.Fatalf("expected 64-char sha256 digest, got %q", hashes["a.txt"])
+	}
+
+	h1 := ComputeCandidateHash("assign1", []string{"go", "test"}, map[string]string{"a.txt": "1", "b.txt": "2"})
+	h2 := ComputeCandidateHash("assign1", []string{"go", "test"}, map[string]string{"b.txt": "2", "./a.txt": "1"})
+	h3 := ComputeCandidateHash("assign2", []string{"go", "test"}, map[string]string{"a.txt": "1", "b.txt": "2"})
+	if diff := cmp.Diff(h1, h2); diff != "" {
+		t.Fatalf("candidate hash not order-independent:\n%s", diff)
+	}
+	if h1 == h3 {
+		t.Fatalf("expected different hash for different assignmentHash")
+	}
+}

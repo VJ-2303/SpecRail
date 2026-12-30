@@ -1,0 +1,756 @@
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+func TestMain(m *testing.M) {
+	if handled, code := MaybeRunLandlockChild(); handled {
+		os.Exit(code)
+	}
+	os.Exit(m.Run())
+}
+
+func TestParseBwrapVersionAndAppArmor(t *testing.T) {
+	maj, minV, pat, ok := ParseBwrapVersion("bubblewrap 0.13.1\n")
+	if !ok || maj != 0 || minV != 13 || pat != 1 {
+		t.Fatalf("ParseBwrapVersion got (%d,%d,%d,%v)", maj, minV, pat, ok)
+	}
+	if _, _, _, ok := ParseBwrapVersion("garbage"); ok {
+		t.Fatalf("expected invalid version parse to fail")
+	}
+	if !IsAppArmorUsernsError(1, "bwrap: setting up uid map: Permission denied") {
+		t.Fatalf("expected AppArmor error detection")
+	}
+	if IsAppArmorUsernsError(0, "setting up uid map: Permission denied") {
+		t.Fatalf("exit 0 should not trigger AppArmor fallback")
+	}
+}
+
+func TestValidateEnv(t *testing.T) {
+	got, err := validateSandboxEnv(map[string]string{
+		"GOCACHE":         "$RAIL_CACHE/go",
+		"CARGO_HOME":      "${RAIL_CACHE}/cargo",
+		"UNTOUCHED_1":     "$RAIL_CACHE_FOO",
+		"UNTOUCHED_2":     "${RAIL_CACHE_FOO}/bar",
+		"GOPROXY":         "off",
+		"RAIL_PROBE_ADDR": "127.0.0.1:12345",
+	}, "/tmp/cache")
+	if err != nil {
+		t.Fatalf("validateSandboxEnv unexpected error: %v", err)
+	}
+	if got["GOCACHE"] != "/tmp/cache/go" || got["CARGO_HOME"] != "/tmp/cache/cargo" || got["GOPROXY"] != "off" || got["RAIL_PROBE_ADDR"] != "127.0.0.1:12345" {
+		t.Fatalf("unexpected expanded env: %+v", got)
+	}
+	if strings.Contains(got["UNTOUCHED_1"], "/tmp/cache") || strings.Contains(got["UNTOUCHED_2"], "/tmp/cache") {
+		t.Fatalf("$RAIL_CACHE_FOO must not be rewritten: %+v", got)
+	}
+	for _, badKey := range []string{
+		"LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_CUSTOM",
+		"BWRAP_FOO",
+		"_RAIL_LANDLOCK_CHILD", "_RAIL_OTHER",
+		"RAIL_CACHE", "RAIL_LLM_API_KEY", "RAIL_API_KEY", "RAIL_CUSTOM", "rail_probe_addr",
+		"BASH_ENV", "ENV", "GLIBC_TUNABLES", "GCONV_PATH",
+		"XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_DIRS",
+		"PATH", "HOME", "TMPDIR",
+	} {
+		if _, err := validateSandboxEnv(map[string]string{badKey: "x"}, "/tmp/cache"); !errors.Is(err, ErrInvalidEnv) {
+			t.Errorf("validateSandboxEnv(%q) err = %v, want ErrInvalidEnv", badKey, err)
+		}
+	}
+}
+
+func TestSeccompBuildAndExport(t *testing.T) {
+	for _, blockNet := range []bool{false, true} {
+		filter, err := BuildSeccompFilter(blockNet)
+		if err != nil {
+			t.Fatalf("BuildSeccompFilter(%v): %v", blockNet, err)
+		}
+		memfd, err := ExportSeccompMemFD(filter)
+		filter.Release()
+		if err != nil {
+			t.Fatalf("ExportSeccompMemFD(%v): %v", blockNet, err)
+		}
+		fi, err := memfd.Stat()
+		_ = memfd.Close()
+		if err != nil || fi.Size() == 0 {
+			t.Fatalf("expected non-empty seccomp BPF memfd, size=%v err=%v", fi.Size(), err)
+		}
+	}
+}
+
+func TestProbeEnv(t *testing.T) {
+	ctx := context.Background()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	report := ProbeEnv(ctx, cacheDir, 1<<20, nil)
+
+	wantNames := []string{
+		"kernel_version",
+		"bwrap_version_flags",
+		"bwrap_live_probe",
+		"landlock_abi_seccomp",
+		"openat2_probe",
+		"cgroup_v2_delegation",
+		"cache_headroom",
+	}
+	if len(report.Checks) != len(wantNames) {
+		t.Fatalf("got %d checks, want %d: %+v", len(report.Checks), len(wantNames), report.Checks)
+	}
+	for i, name := range wantNames {
+		if report.Checks[i].Name != name {
+			t.Errorf("check[%d].Name = %q, want %q", i, report.Checks[i].Name, name)
+		}
+	}
+	if !report.OK {
+		t.Fatalf("ProbeEnv reported not OK: %+v", report)
+	}
+	if !report.HasOpenat2 {
+		t.Fatalf("expected HasOpenat2=true on this Linux host")
+	}
+	if report.SelectedBackend != BackendBwrap && report.SelectedBackend != BackendLandlock {
+		t.Fatalf("unexpected backend: %q", report.SelectedBackend)
+	}
+
+	// Optional probe 8 callback is appended.
+	reportWithInf := ProbeEnv(ctx, cacheDir, 1<<20, func(context.Context) ProbeCheck {
+		return ProbeCheck{Name: "inference_probe", Status: StatusPass, Message: "mock ok"}
+	})
+	if len(reportWithInf.Checks) != 8 || reportWithInf.Checks[7].Name != "inference_probe" {
+		t.Fatalf("expected probe 8 inference_probe, got %+v", reportWithInf.Checks)
+	}
+
+	// NewRunner fails closed on BackendNone.
+	if _, err := NewRunner(ProbeReport{SelectedBackend: BackendNone}); !errors.Is(err, ErrSandboxUnavailable) {
+		t.Fatalf("NewRunner(BackendNone) err = %v, want ErrSandboxUnavailable", err)
+	}
+}
+
+func TestBwrapIsolationSecurityAndTimeout(t *testing.T) {
+	ctx := context.Background()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	report := ProbeEnv(ctx, cacheDir, 1<<20, nil)
+	if report.SelectedBackend != BackendBwrap {
+		t.Skipf("bwrap backend unavailable (selected=%s); skipping bwrap tests", report.SelectedBackend)
+	}
+
+	runner, err := NewBwrapRunner(report.HasCgroupV2)
+	if err != nil {
+		t.Fatalf("NewBwrapRunner: %v", err)
+	}
+	defer func() { _ = runner.Close() }()
+
+	snapDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(snapDir, "hello.txt"), []byte("sandbox-ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Basic exec + read snapshot + write cache + cgroup membership check.
+	res, err := runner.ExecIsolated(ctx, ExecRequest{
+		Argv:        []string{"sh", "-c", "cat /workspace/hello.txt && echo cached > \"$RAIL_CACHE/out.txt\" && cat \"$RAIL_CACHE/out.txt\" && echo \"ENV=$MY_VAR\" && cat /proc/self/cgroup"},
+		SnapshotDir: snapDir,
+		CacheDir:    cacheDir,
+		Env:         map[string]string{"MY_VAR": "$RAIL_CACHE/sub"},
+	})
+	if err != nil {
+		t.Fatalf("basic bwrap ExecIsolated error: %v", err)
+	}
+	if res.ExitCode != 0 {
+		t.Fatalf("basic bwrap exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
+	}
+	if !strings.Contains(res.Stdout, "sandbox-ok") || !strings.Contains(res.Stdout, "cached") || !strings.Contains(res.Stdout, "ENV="+cacheDir+"/sub") {
+		t.Fatalf("unexpected stdout: %q", res.Stdout)
+	}
+	if report.HasCgroupV2 && !strings.Contains(res.Stdout, ".scope") {
+		t.Logf("cgroup output: %q", res.Stdout)
+	}
+
+	// 2. Read-only /workspace write denial.
+	res, err = runner.ExecIsolated(ctx, ExecRequest{
+		Argv:        []string{"sh", "-c", "touch /workspace/should-fail"},
+		SnapshotDir: snapDir,
+		CacheDir:    cacheDir,
+	})
+	if err != nil {
+		t.Fatalf("ro-workspace ExecIsolated error: %v", err)
+	}
+	if res.ExitCode == 0 {
+		t.Fatalf("expected write to /workspace to fail")
+	}
+
+	// 3. Credential masking (~/.ssh empty/masked if present on host).
+	homeDir, err := os.UserHomeDir()
+	if err == nil {
+		sshDir := filepath.Join(homeDir, ".ssh")
+		if fi, statErr := os.Stat(sshDir); statErr == nil && fi.IsDir() {
+			res, err = runner.ExecIsolated(ctx, ExecRequest{
+				Argv:        []string{"sh", "-c", fmt.Sprintf("ls -A %q", sshDir)},
+				SnapshotDir: snapDir,
+				CacheDir:    cacheDir,
+			})
+			if err != nil {
+				t.Fatalf("credential mask ExecIsolated error: %v", err)
+			}
+			if strings.TrimSpace(res.Stdout) != "" {
+				t.Fatalf("expected masked ~/.ssh to be empty, got %q", res.Stdout)
+			}
+		}
+	}
+
+	// 4. --unshare-net blocks outbound TCP connection to host listener.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	res, err = runner.ExecIsolated(ctx, ExecRequest{
+		Argv:        []string{"python3", "-c", fmt.Sprintf("import socket; s=socket.socket(); s.settimeout(1); s.connect(('127.0.0.1', %d))", ln.Addr().(*net.TCPAddr).Port)},
+		SnapshotDir: snapDir,
+		CacheDir:    cacheDir,
+	})
+	if err != nil {
+		t.Fatalf("unshare-net ExecIsolated error: %v", err)
+	}
+	if res.ExitCode == 0 {
+		t.Fatalf("expected outbound TCP to host listener to fail under --unshare-net")
+	}
+
+	// 5. seccomp blocks unshare(CLONE_NEWUSER) and ptrace inside bwrap.
+	res, err = runner.ExecIsolated(ctx, ExecRequest{
+		Argv: []string{"python3", "-c", `
+import ctypes, errno, sys
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+r1 = libc.unshare(0x10000000)
+e1 = ctypes.get_errno()
+r2 = libc.ptrace(0, 1, 0, 0)
+e2 = ctypes.get_errno()
+print(f"unshare={r1}:{e1} ptrace={r2}:{e2}")
+sys.exit(0 if r1 == -1 and e1 == errno.EPERM and r2 == -1 and e2 == errno.EPERM else 2)
+`},
+		SnapshotDir: snapDir,
+		CacheDir:    cacheDir,
+	})
+	if err != nil {
+		t.Fatalf("seccomp ExecIsolated error: %v", err)
+	}
+	if res.ExitCode != 0 {
+		t.Fatalf("seccomp check failed exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
+	}
+
+	// 6. Timeout tears down process group including background grandchild `sleep 60`.
+	pidFile := filepath.Join(cacheDir, "grandchild.pid")
+	res, err = runner.ExecIsolated(ctx, ExecRequest{
+		Argv:        []string{"sh", "-c", fmt.Sprintf("sleep 60 & echo $! > %q; wait", pidFile)},
+		SnapshotDir: snapDir,
+		CacheDir:    cacheDir,
+		Limits:      Limits{Timeout: 300 * time.Millisecond},
+	})
+	if err != nil {
+		t.Fatalf("timeout ExecIsolated error: %v", err)
+	}
+	if !res.TimedOut {
+		t.Fatalf("expected TimedOut=true, got %+v", res)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if rawPID, readErr := os.ReadFile(pidFile); readErr == nil {
+		if gpid, parseErr := strconv.Atoi(strings.TrimSpace(string(rawPID))); parseErr == nil && gpid > 0 {
+			// Inside PID namespace PID 2 may not match host PID; if it existed on host, verify dead.
+			// In addition verify via reaper child process test directly below!
+			if killErr := unix.Kill(gpid, 0); killErr == nil {
+				t.Logf("note: PID %d inside PID namespace matches an unrelated host process", gpid)
+			}
+		}
+	}
+
+	// 7. Output truncation bound.
+	res, err = runner.ExecIsolated(ctx, ExecRequest{
+		Argv:           []string{"python3", "-c", "print('A' * 5000)"},
+		SnapshotDir:    snapDir,
+		CacheDir:       cacheDir,
+		MaxOutputBytes: 128,
+	})
+	if err != nil {
+		t.Fatalf("truncation ExecIsolated error: %v", err)
+	}
+	if !strings.Contains(res.Stdout, "[output truncated]") || len(res.Stdout) > 200 {
+		t.Fatalf("expected truncated stdout <= 200 bytes, got len=%d %q", len(res.Stdout), res.Stdout)
+	}
+
+	// 8. Caller-owned SnapshotFD is not closed by ExecIsolated.
+	snapFD, err := unix.Open(snapDir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Close(snapFD) }()
+	res, err = runner.ExecIsolated(ctx, ExecRequest{
+		Argv:       []string{"cat", "/workspace/hello.txt"},
+		SnapshotFD: snapFD,
+		CacheDir:   cacheDir,
+	})
+	if err != nil || res.ExitCode != 0 || !strings.Contains(res.Stdout, "sandbox-ok") {
+		t.Fatalf("SnapshotFD exec failed: res=%+v err=%v", res, err)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(snapFD, &st); err != nil {
+		t.Fatalf("caller SnapshotFD was closed or corrupted: %v", err)
+	}
+}
+
+func TestLandlockRunnerEndToEnd(t *testing.T) {
+	abi, err := ProbeLandlockABI()
+	if err != nil {
+		t.Skipf("Landlock unavailable: %v", err)
+	}
+	t.Logf("testing Landlock ABI v%d", abi)
+
+	runner, err := NewLandlockRunner("")
+	if err != nil {
+		t.Fatalf("NewLandlockRunner: %v", err)
+	}
+	defer func() { _ = runner.Close() }()
+
+	snapDir := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("forbidden"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snapDir, "data.txt"), []byte("ll-ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	// Allowed: read snapshot, write cache.
+	res, err := runner.ExecIsolated(ctx, ExecRequest{
+		Argv:        []string{"sh", "-c", "cat data.txt && echo ok > \"$RAIL_CACHE/w.txt\" && cat \"$RAIL_CACHE/w.txt\""},
+		SnapshotDir: snapDir,
+		CacheDir:    cacheDir,
+	})
+	if err != nil || res.ExitCode != 0 || !strings.Contains(res.Stdout, "ll-ok") || !strings.Contains(res.Stdout, "ok") {
+		t.Fatalf("Landlock allowed op failed: res=%+v err=%v", res, err)
+	}
+
+	// Denied: write into snapshot dir.
+	res, err = runner.ExecIsolated(ctx, ExecRequest{
+		Argv:        []string{"sh", "-c", "echo bad > data.txt"},
+		SnapshotDir: snapDir,
+		CacheDir:    cacheDir,
+	})
+	if err != nil || res.ExitCode == 0 {
+		t.Fatalf("expected Landlock snapshot write denial, res=%+v err=%v", res, err)
+	}
+
+	// Denied: read outside dir not in allowlist.
+	res, err = runner.ExecIsolated(ctx, ExecRequest{
+		Argv:        []string{"cat", outsideFile},
+		SnapshotDir: snapDir,
+		CacheDir:    cacheDir,
+	})
+	if err != nil || res.ExitCode == 0 {
+		t.Fatalf("expected Landlock outside read denial, res=%+v err=%v", res, err)
+	}
+
+	// Denied: seccomp blocks unshare/ptrace.
+	res, err = runner.ExecIsolated(ctx, ExecRequest{
+		Argv: []string{"python3", "-c", `
+import ctypes, errno, sys
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+r = libc.unshare(0x10000000)
+e = ctypes.get_errno()
+sys.exit(0 if r == -1 and e == errno.EPERM else 2)
+`},
+		SnapshotDir: snapDir,
+		CacheDir:    cacheDir,
+	})
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("expected seccomp unshare denial inside Landlock, res=%+v err=%v", res, err)
+	}
+
+	// Denied: read parent process environ (/proc/<ppid>/environ) must fail with EACCES.
+	ppid := os.Getpid()
+	res, err = runner.ExecIsolated(ctx, ExecRequest{
+		Argv: []string{"python3", "-c", fmt.Sprintf(`
+import errno, sys
+try:
+    open("/proc/%d/environ", "rb").read()
+    sys.exit(2)
+except PermissionError as e:
+    sys.exit(0 if e.errno == errno.EACCES else 3)
+`, ppid)},
+		SnapshotDir: snapDir,
+		CacheDir:    cacheDir,
+	})
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("expected EACCES reading /proc/%d/environ under Landlock, res=%+v err=%v", ppid, res, err)
+	}
+
+	// Allowed: /bin/true, /bin/sh, and `go test` on a minimal package.
+	res, err = runner.ExecIsolated(ctx, ExecRequest{
+		Argv:        []string{"/bin/true"},
+		SnapshotDir: snapDir,
+		CacheDir:    cacheDir,
+	})
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("/bin/true failed under Landlock: res=%+v err=%v", res, err)
+	}
+	if goBin, lookErr := exec.LookPath("go"); lookErr == nil {
+		if err := os.WriteFile(filepath.Join(snapDir, "go.mod"), []byte("module lltest\n\ngo 1.24\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(snapDir, "ll_test.go"), []byte("package lltest\nimport \"testing\"\nfunc TestOK(t *testing.T) {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res, err = runner.ExecIsolated(ctx, ExecRequest{
+			Argv:        []string{goBin, "test", "."},
+			SnapshotDir: snapDir,
+			CacheDir:    cacheDir,
+			Env:         map[string]string{"GOCACHE": "$RAIL_CACHE/gocache", "GOPATH": "$RAIL_CACHE/gopath", "GOPROXY": "off"},
+		})
+		if err != nil || res.ExitCode != 0 {
+			t.Fatalf("go test failed under Landlock: res=%+v err=%v", res, err)
+		}
+	}
+
+	// Denied: TCP connect to host listener (blocked by Landlock ABI v4+ or seccomp < v10).
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	res, err = runner.ExecIsolated(ctx, ExecRequest{
+		Argv:        []string{"python3", "-c", fmt.Sprintf("import socket; s=socket.socket(); s.settimeout(1); s.connect(('127.0.0.1', %d))", ln.Addr().(*net.TCPAddr).Port)},
+		SnapshotDir: snapDir,
+		CacheDir:    cacheDir,
+	})
+	if err != nil || res.ExitCode == 0 {
+		t.Fatalf("expected Landlock outbound TCP denial, res=%+v err=%v", res, err)
+	}
+}
+
+func TestReaperKillsGrandchildProcessGroup(t *testing.T) {
+	r := newReaper(300 * time.Millisecond)
+	defer func() { _ = r.Close() }()
+
+	tmp := t.TempDir()
+	pidFile := filepath.Join(tmp, "grandchild.pid")
+	cmd := exec.Command("sh", "-c", fmt.Sprintf("sleep 60 & echo $! > %q; wait", pidFile))
+	outcome, err := r.run(context.Background(), cmd, 250*time.Millisecond, 4096, nil)
+	if err != nil {
+		t.Fatalf("reaper.run error: %v", err)
+	}
+	if !outcome.timedOut {
+		t.Fatalf("expected timedOut=true, got %+v", outcome)
+	}
+	rawPID, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read grandchild pid: %v", err)
+	}
+	gpid, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	if err != nil {
+		t.Fatalf("parse grandchild pid %q: %v", rawPID, err)
+	}
+	// Grandchild must be dead (ESRCH) once process group teardown completes.
+	time.Sleep(100 * time.Millisecond)
+	if err := unix.Kill(gpid, 0); !errors.Is(err, syscall.ESRCH) {
+		_ = unix.Kill(gpid, unix.SIGKILL)
+		t.Fatalf("grandchild pid %d still alive after timeout teardown (err=%v)", gpid, err)
+	}
+}
+
+func TestReaperDetachedGrandchildHoldingStdio(t *testing.T) {
+	r := newReaper(150 * time.Millisecond)
+	defer func() { _ = r.Close() }()
+
+	tmp := t.TempDir()
+	pidFile := filepath.Join(tmp, "detached.pid")
+	cmd := exec.Command("python3", "-c", fmt.Sprintf(`
+import subprocess, sys
+p = subprocess.Popen(["sleep", "60"], start_new_session=True, stdout=sys.stdout, stderr=sys.stderr)
+open(%q, "w").write(str(p.pid))
+subprocess.Popen(["sleep", "60"]).wait()
+`, pidFile))
+
+	t.Cleanup(func() {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
+				_ = unix.Kill(-pid, unix.SIGKILL)
+				_ = unix.Kill(pid, unix.SIGKILL)
+			}
+		}
+	})
+
+	start := time.Now()
+	outcome, err := r.run(context.Background(), cmd, 200*time.Millisecond, 4096, nil)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("reaper.run error: %v (elapsed=%v)", err, elapsed)
+	}
+	if !outcome.timedOut {
+		t.Fatalf("expected timedOut=true, got %+v", outcome)
+	}
+	if elapsed > 10*time.Second {
+		t.Fatalf("reaper.run hung waiting on detached grandchild stdio: elapsed=%v", elapsed)
+	}
+}
+
+func TestHomeSafeEntriesSymlinkedConfigAndXDG(t *testing.T) {
+	home := t.TempDir()
+	mustMkdir := func(rel string) string {
+		p := filepath.Join(home, rel)
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	mustWrite := func(rel string) string {
+		p := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// ~/.config is a symlink into ~/dotfiles/.config containing sensitive rail/gh dirs.
+	mustWrite("dotfiles/.config/rail/config.toml")
+	mustWrite("dotfiles/.config/gh/hosts.yml")
+	mustWrite("dotfiles/.config/nvim/init.lua")
+	mustWrite("dotfiles/bashrc")
+	if err := os.Symlink(filepath.Join(home, "dotfiles", ".config"), filepath.Join(home, ".config")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default XDG state & keyrings plus safe sibling.
+	mustWrite(".local/state/rail/state.db")
+	mustWrite(".local/share/keyrings/login.keyring")
+	mustWrite(".local/bin/tool")
+
+	// Custom XDG overrides inside home.
+	altState := mustMkdir("alt-state")
+	altConfig := mustMkdir("alt-cfg")
+	mustWrite("alt-state/rail/state.db")
+	mustWrite("alt-cfg/rail/config.toml")
+	mustWrite("alt-cfg/safeapp/settings.json")
+	t.Setenv("XDG_STATE_HOME", altState)
+	t.Setenv("XDG_CONFIG_HOME", altConfig)
+	t.Setenv("XDG_DATA_HOME", "")
+
+	roDirs, roFiles := homeSafeEntries(home)
+	allExposed := append(append([]string{}, roDirs...), roFiles...)
+
+	mustNotExpose := []string{
+		filepath.Join(home, "dotfiles"),
+		filepath.Join(home, "dotfiles", ".config"),
+		filepath.Join(home, "dotfiles", ".config", "rail"),
+		filepath.Join(home, "dotfiles", ".config", "gh"),
+		filepath.Join(home, ".config"),
+		filepath.Join(home, ".local"),
+		filepath.Join(home, ".local", "state"),
+		filepath.Join(home, ".local", "state", "rail"),
+		filepath.Join(home, ".local", "share"),
+		filepath.Join(home, ".local", "share", "keyrings"),
+		filepath.Join(home, "alt-state"),
+		filepath.Join(home, "alt-state", "rail"),
+		filepath.Join(home, "alt-cfg"),
+		filepath.Join(home, "alt-cfg", "rail"),
+	}
+	for _, exposed := range allExposed {
+		for _, forbidden := range mustNotExpose {
+			if exposed == forbidden || strings.HasPrefix(exposed, forbidden+string(filepath.Separator)) &&
+				!strings.HasSuffix(exposed, "nvim") && !strings.HasSuffix(exposed, "safeapp") &&
+				!strings.HasSuffix(exposed, "tool") && !strings.HasSuffix(exposed, "bashrc") {
+				if exposed == forbidden {
+					t.Errorf("homeSafeEntries exposed forbidden path %q", exposed)
+				}
+			}
+		}
+		if strings.Contains(exposed, "/rail") || strings.Contains(exposed, "/gh") || strings.Contains(exposed, "/keyrings") {
+			t.Errorf("homeSafeEntries exposed sensitive path %q", exposed)
+		}
+	}
+
+	contains := func(list []string, target string) bool {
+		for _, item := range list {
+			if item == target {
+				return true
+			}
+		}
+		return false
+	}
+	for _, wantDir := range []string{
+		filepath.Join(home, "dotfiles", ".config", "nvim"),
+		filepath.Join(home, ".local", "bin"),
+		filepath.Join(home, "alt-cfg", "safeapp"),
+	} {
+		if !contains(roDirs, wantDir) {
+			t.Errorf("expected safe dir %q in roDirs %v", wantDir, roDirs)
+		}
+	}
+	if !contains(roFiles, filepath.Join(home, "dotfiles", "bashrc")) {
+		t.Errorf("expected safe file dotfiles/bashrc in roFiles %v", roFiles)
+	}
+
+	maskArgs := strings.Join(credentialMaskArgs(home), " ")
+	for _, wantMasked := range []string{
+		filepath.Join(home, "dotfiles", ".config", "rail"),
+		filepath.Join(home, "dotfiles", ".config", "gh"),
+		filepath.Join(home, ".local", "state", "rail"),
+		filepath.Join(home, ".local", "share", "keyrings"),
+		filepath.Join(home, "alt-state", "rail"),
+		filepath.Join(home, "alt-cfg", "rail"),
+	} {
+		if !strings.Contains(maskArgs, wantMasked) {
+			t.Errorf("expected %q in bwrap credentialMaskArgs: %s", wantMasked, maskArgs)
+		}
+	}
+}
+
+func TestEvictCacheLRUAndHeadroom(t *testing.T) {
+	base := t.TempDir()
+	oldDir := filepath.Join(base, "scratch", "old")
+	midDir := filepath.Join(base, "scratch", "mid")
+	newDir := filepath.Join(base, "scratch", "new")
+	for _, d := range []string{oldDir, midDir, newDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		f := filepath.Join(d, "blob.bin")
+		if err := os.WriteFile(f, make([]byte, 1000), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := time.Now()
+	setTime := func(dir string, ts time.Time) {
+		_ = os.Chtimes(filepath.Join(dir, "blob.bin"), ts, ts)
+		_ = os.Chtimes(dir, ts, ts)
+	}
+	setTime(oldDir, now.Add(-3*time.Hour))
+	setTime(midDir, now.Add(-2*time.Hour))
+	setTime(newDir, now.Add(-1*time.Hour))
+
+	// Lock oldDir so eviction must skip it and evict midDir instead.
+	lockPath := filepath.Join(oldDir, cacheLockFileName)
+	fd, err := unix.Open(lockPath, unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = unix.Close(fd)
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Flock(fd, unix.LOCK_UN); _ = unix.Close(fd) }()
+	setTime(oldDir, now.Add(-3*time.Hour))
+	_ = os.Chtimes(lockPath, now.Add(-3*time.Hour), now.Add(-3*time.Hour))
+
+	freed, err := EvictCacheLRU(base, 2000)
+	if err != nil {
+		t.Fatalf("EvictCacheLRU: %v", err)
+	}
+	if freed < 1000 {
+		t.Fatalf("expected freed >= 1000, got %d", freed)
+	}
+	if _, err := os.Stat(oldDir); err != nil {
+		t.Fatalf("locked oldDir should have been preserved: %v", err)
+	}
+	if _, err := os.Stat(midDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("midDir should have been evicted: %v", err)
+	}
+	if _, err := os.Stat(newDir); err != nil {
+		t.Fatalf("newDir should have been preserved: %v", err)
+	}
+
+	cacheDir, err := EnsureCacheDir(base, "/some/repo", 10<<20)
+	if err != nil {
+		t.Fatalf("EnsureCacheDir: %v", err)
+	}
+	check := CheckCacheHeadroom(cacheDir, 1<<20)
+	if check.Status != StatusPass {
+		t.Fatalf("expected cache headroom pass, got %+v", check)
+	}
+}
+
+func TestAcquireCacheDirLockingAndSymlink(t *testing.T) {
+	base := t.TempDir()
+	realRepo := t.TempDir()
+	linkRepo := filepath.Join(t.TempDir(), "repo-link")
+	if err := os.Symlink(realRepo, linkRepo); err != nil {
+		t.Fatal(err)
+	}
+
+	dir1, rel1, err := AcquireCacheDir(base, realRepo, 0)
+	if err != nil {
+		t.Fatalf("AcquireCacheDir realRepo: %v", err)
+	}
+	dir2, rel2, err := AcquireCacheDir(base, linkRepo, 0)
+	if err != nil {
+		_ = rel1()
+		t.Fatalf("AcquireCacheDir linkRepo: %v", err)
+	}
+	if dir1 != dir2 {
+		_ = rel1()
+		_ = rel2()
+		t.Fatalf("symlinked repo resolved to different cache dirs: %q vs %q", dir1, dir2)
+	}
+
+	blob := filepath.Join(dir1, "big.bin")
+	if err := os.WriteFile(blob, make([]byte, 2000), 0o600); err != nil {
+		_ = rel1()
+		_ = rel2()
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-5 * time.Hour)
+	_ = os.Chtimes(blob, old, old)
+	_ = os.Chtimes(dir1, old, old)
+
+	// Held LOCK_SH prevents eviction.
+	freed, err := EvictCacheLRU(base, 100)
+	if err != nil {
+		_ = rel1()
+		_ = rel2()
+		t.Fatalf("EvictCacheLRU while locked: %v", err)
+	}
+	if freed != 0 {
+		t.Fatalf("expected locked cache dir to be skipped, freed=%d", freed)
+	}
+	if _, err := os.Stat(dir1); err != nil {
+		t.Fatalf("locked cache dir disappeared: %v", err)
+	}
+
+	// Still locked after only one of the two shared holders releases.
+	if err := rel1(); err != nil {
+		t.Fatalf("rel1: %v", err)
+	}
+	if err := rel1(); err != nil {
+		t.Fatalf("rel1 second call (idempotent): %v", err)
+	}
+	if freed, err := EvictCacheLRU(base, 100); err != nil || freed != 0 {
+		t.Fatalf("expected cache dir to stay locked with one holder remaining, freed=%d err=%v", freed, err)
+	}
+
+	// Evictable once all holders release.
+	if err := rel2(); err != nil {
+		t.Fatalf("rel2: %v", err)
+	}
+	if freed, err := EvictCacheLRU(base, 100); err != nil || freed < 2000 {
+		t.Fatalf("expected unlocked cache dir to be evicted, freed=%d err=%v", freed, err)
+	}
+	if _, err := os.Stat(dir1); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unlocked cache dir should have been removed, err=%v", err)
+	}
+}

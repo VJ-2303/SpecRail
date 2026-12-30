@@ -1,0 +1,411 @@
+package inference
+
+import (
+	"context"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestThinkTagSplitter_ArbitraryChunkBoundaries(t *testing.T) {
+	input := "pre<think>step 1\nstep 2</think>mid<think>more</think>post"
+	for chunkSize := 1; chunkSize <= 8; chunkSize++ {
+		var sp thinkTagSplitter
+		var c, r strings.Builder
+		for i := 0; i < len(input); i += chunkSize {
+			end := min(i+chunkSize, len(input))
+			vc, vr := sp.Feed(input[i:end])
+			c.WriteString(vc)
+			r.WriteString(vr)
+		}
+		vc, vr := sp.Flush()
+		c.WriteString(vc)
+		r.WriteString(vr)
+		if c.String() != "premidpost" {
+			t.Fatalf("chunkSize=%d content=%q, want premidpost", chunkSize, c.String())
+		}
+		if r.String() != "step 1\nstep 2more" {
+			t.Fatalf("chunkSize=%d reasoning=%q, want 'step 1\\nstep 2more'", chunkSize, r.String())
+		}
+	}
+}
+
+func TestStreamChat_ToolCallsUsageAndReasoning(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer test-secret" {
+			t.Errorf("unexpected auth header: %q", got)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		chunks := []string{
+			`{"model":"Muse-Glimmer-1.5-30B","choices":[{"index":0,"delta":{"reasoning_content":"think "}}]}`,
+			`{"choices":[{"index":0,"delta":{"reasoning":"more","content":"hello "}}]}`,
+			`{"choices":[{"index":0,"delta":{"content":"world"}}]}`,
+			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":"}}]}}]}`,
+			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.go\"}"}}]}}]}`,
+			`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+			`{"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":45,"prompt_tokens_details":{"cached_tokens":90},"completion_tokens_details":{"reasoning_tokens":12}}}`,
+		}
+		for _, ch := range chunks {
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", ch)
+			flusher.Flush()
+		}
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientConfig{
+		BaseURL:          srv.URL,
+		APIKey:           "test-secret",
+		ModelID:          "Muse-Glimmer-1.5-30B",
+		Timeout:          5 * time.Second,
+		Attempt1Effort:   EffortHigh,
+		RetryEffort:      EffortXHigh,
+		PreserveThinking: true,
+		CachePrompt:      true,
+		Temperature:      1.0,
+		TopP:             0.95,
+		TopK:             64,
+		MaxOutputTokens:  1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := client.StreamChat(context.Background(), ChatRequest{
+		Messages: []Message{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("StreamChat: %v", err)
+	}
+	if resp.Content != "hello world" {
+		t.Fatalf("Content = %q", resp.Content)
+	}
+	if resp.ReasoningContent != "think more" {
+		t.Fatalf("ReasoningContent = %q", resp.ReasoningContent)
+	}
+	if resp.FinishReason != "tool_calls" {
+		t.Fatalf("FinishReason = %q", resp.FinishReason)
+	}
+	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].ID != "c1" || resp.ToolCalls[0].Function.Name != "read" || resp.ToolCalls[0].Function.Arguments != `{"path":"a.go"}` {
+		t.Fatalf("unexpected ToolCalls: %+v", resp.ToolCalls)
+	}
+	if resp.Usage.Source != UsageSourceServer || resp.Usage.PromptTokens != 120 || resp.Usage.CachedTokens != 90 || resp.Usage.CompletionTokens != 45 || resp.Usage.ReasoningTokens != 12 {
+		t.Fatalf("unexpected Usage: %+v", resp.Usage)
+	}
+}
+
+func TestStreamChat_MissingToolCallIndex_vLLM18412(t *testing.T) {
+	stream := strings.Join([]string{
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_a","type":"function","function":{"name":"read","arguments":"{\"p\":\"1\"}"}}]}}]}`,
+		``,
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_b","type":"function","function":{"name":"search","arguments":"{\"q\":"}}]}}]}`,
+		``,
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":"\"hi\"}"}}]}}]}`,
+		``,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+
+	resp, err := parseSSEStream(strings.NewReader(stream), 50, nil)
+	if err != nil {
+		t.Fatalf("parseSSEStream: %v", err)
+	}
+	if len(resp.ToolCalls) != 2 {
+		t.Fatalf("expected 2 tool calls, got %+v", resp.ToolCalls)
+	}
+	if resp.ToolCalls[0].ID != "call_a" || resp.ToolCalls[0].Function.Arguments != `{"p":"1"}` {
+		t.Fatalf("bad call 0: %+v", resp.ToolCalls[0])
+	}
+	if resp.ToolCalls[1].ID != "call_b" || resp.ToolCalls[1].Function.Name != "search" || resp.ToolCalls[1].Function.Arguments != `{"q":"hi"}` {
+		t.Fatalf("bad call 1: %+v", resp.ToolCalls[1])
+	}
+	if resp.Usage.Source != UsageSourceEstimated || resp.Usage.PromptTokens != 50 || resp.Usage.CompletionTokens == 0 {
+		t.Fatalf("expected estimated usage fallback, got %+v", resp.Usage)
+	}
+}
+
+func TestParseSSEStream_LargeEventOver64KB(t *testing.T) {
+	big := strings.Repeat("a", 128*1024)
+	payload, err := jsonv2.Marshal(map[string]any{
+		"choices": []map[string]any{
+			{"index": 0, "delta": map[string]any{"tool_calls": []map[string]any{
+				{"index": 0, "id": "big", "type": "function", "function": map[string]string{"name": "edit", "arguments": big}},
+			}}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := fmt.Sprintf("data: %s\n\ndata: [DONE]\n\n", string(payload))
+	resp, err := parseSSEStream(strings.NewReader(stream), 10, nil)
+	if err != nil {
+		t.Fatalf("parseSSEStream large event: %v", err)
+	}
+	if len(resp.ToolCalls) != 1 || len(resp.ToolCalls[0].Function.Arguments) != len(big) {
+		t.Fatalf("unexpected big tool call length: %d", len(resp.ToolCalls[0].Function.Arguments))
+	}
+}
+
+func TestMarshalRequestBody_PreserveThinkingAndStability(t *testing.T) {
+	c, err := NewClient(ClientConfig{
+		BaseURL:                          "http://127.0.0.1:8000/v1",
+		ModelID:                          "Qwen4-35B-A3B",
+		Attempt1Effort:                   EffortHigh,
+		RetryEffort:                      EffortXHigh,
+		MirrorEffortInChatTemplateKwargs: true,
+		PreserveThinking:                 true,
+		CachePrompt:                      true,
+		Temperature:                      1.0,
+		TopP:                             0.95,
+		TopK:                             20,
+		MaxOutputTokens:                  4096,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := ChatRequest{
+		Messages: []Message{
+			{Role: "system", Content: "sys"},
+			{Role: "assistant", Content: "ok", ReasoningContent: "deep thought"},
+		},
+		Tools: SortTools([]ToolDef{
+			{Type: "function", Function: FunctionDef{Name: "verify", Parameters: jsontext.Value(`{"type":"object"}`)}},
+			{Type: "function", Function: FunctionDef{Name: "blocked", Parameters: jsontext.Value(`{"type":"object"}`)}},
+		}),
+		ReasoningEffort: EffortXHigh,
+	}
+	b1, err := c.MarshalRequestBody(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := c.MarshalRequestBody(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b1) != string(b2) {
+		t.Fatalf("request body not byte-stable:\n%s\nvs\n%s", b1, b2)
+	}
+	s := string(b1)
+	if !strings.Contains(s, `"reasoning_content":"deep thought"`) {
+		t.Fatalf("expected reasoning_content preserved: %s", s)
+	}
+	if !strings.Contains(s, `"chat_template_kwargs":{"reasoning_effort":"xhigh"}`) {
+		t.Fatalf("expected chat_template_kwargs mirror: %s", s)
+	}
+	if !strings.Contains(s, `"cache_prompt":true`) {
+		t.Fatalf("expected cache_prompt:true: %s", s)
+	}
+	if strings.Index(s, `"blocked"`) > strings.Index(s, `"verify"`) {
+		t.Fatalf("expected sorted tools: %s", s)
+	}
+
+	off := false
+	req.PreserveThinking = &off
+	b3, err := c.MarshalRequestBody(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b3), `"reasoning_content"`) {
+		t.Fatalf("expected reasoning_content omitted when preserve_thinking=false: %s", b3)
+	}
+}
+
+func TestStreamChat_InstantShutdownCancellation(t *testing.T) {
+	serverClosed := make(chan struct{})
+	stopServer := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"start\"}}]}\n\n")
+		flusher.Flush()
+		select {
+		case <-r.Context().Done():
+			close(serverClosed)
+		case <-stopServer:
+		}
+	}))
+	defer func() {
+		close(stopServer)
+		srv.Close()
+	}()
+
+	client, err := NewClient(ClientConfig{
+		BaseURL: srv.URL,
+		ModelID: "m",
+		Timeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	gotChunk := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.StreamChat(ctx, ChatRequest{
+			Messages: []Message{{Role: "user", Content: "go"}},
+			OnDelta: func(d StreamDelta) {
+				if d.Content == "start" {
+					close(gotChunk)
+				}
+			},
+		})
+		done <- err
+	}()
+
+	select {
+	case <-gotChunk:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first chunk")
+	}
+
+	cancelStart := time.Now()
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("StreamChat did not cancel promptly via SHUT_RDWR")
+	}
+	select {
+	case <-serverClosed:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("server did not observe immediate TCP shutdown")
+	}
+	if time.Since(cancelStart) > 500*time.Millisecond {
+		t.Fatalf("cancellation too slow: %v", time.Since(cancelStart))
+	}
+}
+
+func TestStreamChat_APIErrorDoesNotLeakKey(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "invalid reasoning_effort medium", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientConfig{BaseURL: srv.URL, APIKey: "SUPER_SECRET_KEY", ModelID: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.StreamChat(context.Background(), ChatRequest{Messages: []Message{{Role: "user", Content: "x"}}})
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("expected *APIError, got %v", err)
+	}
+	if apiErr.StatusCode != 400 {
+		t.Fatalf("expected status 400, got %d", apiErr.StatusCode)
+	}
+	if strings.Contains(apiErr.Error(), "SUPER_SECRET_KEY") {
+		t.Fatalf("API error leaked secret: %v", apiErr)
+	}
+}
+
+func TestProbe(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"model\":\"Qwen4-35B-A3B\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"p1\",\"type\":\"function\",\"function\":{\"name\":\"ping\",\"arguments\":\"{\\\"ok\\\":true}\"}}]}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientConfig{BaseURL: srv.URL, ModelID: "Qwen4-35B-A3B"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := client.Probe(context.Background())
+	if !res.OK || !res.ToolCallSeen || res.Model != "Qwen4-35B-A3B" {
+		t.Fatalf("unexpected ProbeResult: %+v", res)
+	}
+}
+
+func TestProbe_FailsWithoutFlatToolCall(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"model\":\"Qwen4-35B-A3B\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking\",\"content\":\"hello\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientConfig{BaseURL: srv.URL, ModelID: "Qwen4-35B-A3B"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := client.Probe(context.Background())
+	if res.OK {
+		t.Fatalf("Probe returned OK without flat tool_call: %+v", res)
+	}
+	if res.ToolCallSeen {
+		t.Errorf("ToolCallSeen = true, want false: %+v", res)
+	}
+	if !res.ReasoningSeen {
+		t.Errorf("ReasoningSeen = false, want true: %+v", res)
+	}
+	if res.Model != "Qwen4-35B-A3B" {
+		t.Errorf("Model = %q, want Qwen4-35B-A3B", res.Model)
+	}
+	if res.Latency <= 0 {
+		t.Errorf("Latency = %v, want > 0", res.Latency)
+	}
+	const wantMsg = "endpoint streamed successfully but did not return a flat tool_call"
+	if res.Message != wantMsg {
+		t.Errorf("Message = %q, want %q", res.Message, wantMsg)
+	}
+}
+
+func TestParseSSEStream_UnnamedSameToolCallsDoNotCoalesce(t *testing.T) {
+	stream := strings.Join([]string{
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"function":{"name":"read","arguments":"{\"p\":\"1\"}"}}]}}]}`,
+		``,
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"function":{"name":"read","arguments":"{\"p\":\"2\"}"}}]}}]}`,
+		``,
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":""}}]}}]}`,
+		``,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+
+	resp, err := parseSSEStream(strings.NewReader(stream), 10, nil)
+	if err != nil {
+		t.Fatalf("parseSSEStream: %v", err)
+	}
+	if len(resp.ToolCalls) != 2 {
+		t.Fatalf("expected 2 unnamed tool calls, got %+v", resp.ToolCalls)
+	}
+	if resp.ToolCalls[0].Function.Name != "read" || resp.ToolCalls[0].Function.Arguments != `{"p":"1"}` {
+		t.Errorf("bad call 0: %+v", resp.ToolCalls[0])
+	}
+	if resp.ToolCalls[1].Function.Name != "read" || resp.ToolCalls[1].Function.Arguments != `{"p":"2"}` {
+		t.Errorf("bad call 1: %+v", resp.ToolCalls[1])
+	}
+}
+
+func TestParseSSEStream_UnnamedArgumentChunksStillAccumulate(t *testing.T) {
+	stream := strings.Join([]string{
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":"{\"p\":"}}]}}]}`,
+		``,
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":"\"a.go\"}"}}]}}]}`,
+		``,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+
+	resp, err := parseSSEStream(strings.NewReader(stream), 10, nil)
+	if err != nil {
+		t.Fatalf("parseSSEStream: %v", err)
+	}
+	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Function.Arguments != `{"p":"a.go"}` {
+		t.Fatalf("unexpected tool calls: %+v", resp.ToolCalls)
+	}
+}
