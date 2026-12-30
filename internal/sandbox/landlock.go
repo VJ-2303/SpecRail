@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -58,14 +59,15 @@ var maskedConfigDirs = []string{
 }
 
 type landlockChildConfig struct {
-	ExpectedPPID int      `json:"expected_ppid"`
-	Argv         []string `json:"argv"`
-	SnapshotDir  string   `json:"snapshot_dir"`
-	CacheDir     string   `json:"cache_dir"`
-	TempDir      string   `json:"temp_dir"`
-	HomeDir      string   `json:"home_dir"`
-	Env          []string `json:"env"`
-	PATH         string   `json:"path"`
+	ExpectedPPID     int      `json:"expected_ppid"`
+	Argv             []string `json:"argv"`
+	SnapshotDir      string   `json:"snapshot_dir"`
+	WritableSnapshot bool     `json:"writable_snapshot"`
+	CacheDir         string   `json:"cache_dir"`
+	TempDir          string   `json:"temp_dir"`
+	HomeDir          string   `json:"home_dir"`
+	Env              []string `json:"env"`
+	PATH             string   `json:"path"`
 }
 
 // ProbeLandlockABI queries the kernel's supported Landlock ABI version.
@@ -242,7 +244,9 @@ func buildLandlockRules(cfg landlockChildConfig, abi int) []landlock.Rule {
 	} {
 		addROFile(procFile)
 	}
-	addRODir(cfg.SnapshotDir)
+	if !cfg.WritableSnapshot {
+		addRODir(cfg.SnapshotDir)
+	}
 
 	if cfg.HomeDir != "" {
 		homeDirs, homeFiles := homeSafeEntries(cfg.HomeDir)
@@ -265,8 +269,12 @@ func buildLandlockRules(cfg landlockChildConfig, abi int) []landlock.Rule {
 		rules = append(rules, landlock.ROFiles(roFiles...))
 	}
 
-	rwDirSet := make(map[string]bool, 2)
-	for _, d := range []string{cfg.TempDir, cfg.CacheDir} {
+	rwCandidates := []string{cfg.TempDir, cfg.CacheDir}
+	if cfg.WritableSnapshot {
+		rwCandidates = append(rwCandidates, cfg.SnapshotDir)
+	}
+	rwDirSet := make(map[string]bool, len(rwCandidates))
+	for _, d := range rwCandidates {
 		if d == "" {
 			continue
 		}
@@ -481,19 +489,35 @@ func (r *landlockRunner) ExecIsolated(ctx context.Context, req ExecRequest) (Exe
 	}
 	defer func() { _ = os.RemoveAll(tempDir) }()
 
+	execSnapshot := absSnapshot
+	writableSnapshot := false
+	if req.WritableOverlay {
+		wsDir, err := os.MkdirTemp("", "rail-ll-ws-*")
+		if err != nil {
+			return ExecResult{}, fmt.Errorf("create landlock writable snapshot dir: %w", err)
+		}
+		defer func() { _ = os.RemoveAll(wsDir) }()
+		if err := copyDirTreeSafe(absSnapshot, wsDir); err != nil {
+			return ExecResult{}, fmt.Errorf("copy landlock writable snapshot: %w", err)
+		}
+		execSnapshot = wsDir
+		writableSnapshot = true
+	}
+
 	homeDir, _ := os.UserHomeDir()
 	argv, safePATH := resolveArgvAndPATH(req.Argv, DefaultSafePATH, absSnapshot, absCache, homeDir)
 	envSlice := buildSandboxEnvSlice(homeDir, tempDir, absCache, safePATH, envMap)
 
 	cfgBytes, err := json.Marshal(landlockChildConfig{
-		ExpectedPPID: os.Getpid(),
-		Argv:         argv,
-		SnapshotDir:  absSnapshot,
-		CacheDir:     absCache,
-		TempDir:      tempDir,
-		HomeDir:      homeDir,
-		Env:          envSlice,
-		PATH:         safePATH,
+		ExpectedPPID:     os.Getpid(),
+		Argv:             argv,
+		SnapshotDir:      execSnapshot,
+		WritableSnapshot: writableSnapshot,
+		CacheDir:         absCache,
+		TempDir:          tempDir,
+		HomeDir:          homeDir,
+		Env:              envSlice,
+		PATH:             safePATH,
 	})
 	if err != nil {
 		return ExecResult{}, fmt.Errorf("marshal landlock config: %w", err)
@@ -562,4 +586,78 @@ func buildSandboxEnvSlice(homeDir, tmpDir, cacheDir, safePATH string, extra map[
 		out = append(out, k+"="+extra[k])
 	}
 	return out
+}
+
+// copyDirTreeSafe clones src into dst so Landlock WritableOverlay executions can
+// write build artifacts (Cargo.lock, target/, *.class, *.o, .pytest_cache) without
+// touching the caller's snapshot or live worktree. Escaping/absolute symlinks and
+// special files are skipped safely.
+func copyDirTreeSafe(src, dst string) error {
+	resolvedSrc := canonicalPath(src)
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		target := filepath.Join(dst, rel)
+		typ := d.Type()
+		if typ.IsDir() {
+			info, ierr := d.Info()
+			perm := os.FileMode(0o755)
+			if ierr == nil {
+				perm = info.Mode().Perm() | 0o700
+			}
+			return os.MkdirAll(target, perm)
+		}
+		if typ&os.ModeSymlink != 0 {
+			linkTarget, lerr := os.Readlink(p)
+			if lerr != nil || linkTarget == "" || filepath.IsAbs(linkTarget) || strings.ContainsRune(linkTarget, 0) {
+				return nil
+			}
+			// Only copy symlinks whose resolved destination remains inside resolvedSrc.
+			destCheck := filepath.Clean(filepath.Join(canonicalPath(filepath.Dir(p)), linkTarget))
+			if !isPathWithin(resolvedSrc, destCheck) {
+				return nil
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			return os.Symlink(linkTarget, target)
+		}
+		if !typ.IsRegular() {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return ierr
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		in, oerr := os.Open(p)
+		if oerr != nil {
+			return oerr
+		}
+		out, cerr := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm())
+		if cerr != nil {
+			_ = in.Close()
+			return cerr
+		}
+		_, copyErr := io.Copy(out, in)
+		inErr := in.Close()
+		outErr := out.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if outErr != nil {
+			return outErr
+		}
+		return inErr
+	})
 }

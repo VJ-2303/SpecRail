@@ -125,7 +125,7 @@ func BuildRalphResetBrief(
 	b.WriteString(BuildStepBrief(step, fileList, contextItems, 120))
 	if repeatedErrorHash != "" {
 		b.WriteString("\n## Fresh-Context Reset (Repeated Failure)\n")
-		fmt.Fprintf(&b, "The same normalized error_hash (%s) repeated twice. Change strategy.\n", repeatedErrorHash[:min(len(repeatedErrorHash), 12)])
+		fmt.Fprintf(&b, "The same normalized error_hash (%s) repeated twice. Change strategy. If the failure is an unfixable environment/permission/scope blocker outside writable_globs, call blocked instead of re-running verify.\n", repeatedErrorHash[:min(len(repeatedErrorHash), 12)])
 	} else {
 		b.WriteString("\n## Fresh-Context Reset\n")
 	}

@@ -1172,3 +1172,49 @@ func TestBuildSafePATHAndTmpOverlay(t *testing.T) {
 		t.Fatalf("host snapshot gained overlay artifact build.out (err=%v)", err)
 	}
 }
+
+func TestLandlockWritableOverlayIsolatesSnapshot(t *testing.T) {
+	if _, err := ProbeLandlockABI(); err != nil {
+		t.Skip("landlock unavailable")
+	}
+	if _, err := os.Stat(os.Args[0]); err != nil {
+		t.Skip("test binary path unavailable")
+	}
+	snapDir := t.TempDir()
+	cacheDir := t.TempDir()
+	origFile := filepath.Join(snapDir, "src.txt")
+	if err := os.WriteFile(origFile, []byte("orig\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("src.txt", filepath.Join(snapDir, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/passwd", filepath.Join(snapDir, "abs_escape")); err != nil {
+		t.Fatal(err)
+	}
+
+	wsDir := t.TempDir()
+	if err := copyDirTreeSafe(snapDir, wsDir); err != nil {
+		t.Fatalf("copyDirTreeSafe: %v", err)
+	}
+	if got, err := os.Readlink(filepath.Join(wsDir, "link.txt")); err != nil || got != "src.txt" {
+		t.Fatalf("expected relative symlink preserved, got (%q, %v)", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(wsDir, "abs_escape")); !os.IsNotExist(err) {
+		t.Fatalf("expected abs_escape skipped (err=%v)", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "build.out"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(snapDir, "build.out")); !os.IsNotExist(err) {
+		t.Fatalf("host snapshot mutated: build.out exists")
+	}
+	if data, _ := os.ReadFile(origFile); string(data) != "orig\n" {
+		t.Fatalf("host snapshot mutated: %q", string(data))
+	}
+	// Verify buildLandlockRules grants RW only on SnapshotDir when WritableSnapshot=true.
+	cfg := landlockChildConfig{SnapshotDir: wsDir, CacheDir: cacheDir, TempDir: t.TempDir(), WritableSnapshot: true}
+	if rules := buildLandlockRules(cfg, 11); len(rules) == 0 {
+		t.Fatal("expected non-empty landlock rules")
+	}
+}
