@@ -20,6 +20,7 @@ import (
 	"rail/internal/redact"
 	"rail/internal/sandbox"
 	"rail/internal/store"
+	"rail/internal/verifier"
 )
 
 // Support Landlock self-reexec when integration tests run nested inside bwrap
@@ -455,7 +456,7 @@ func TestIntegration_MaxStepsPauseAndResume(t *testing.T) {
 		t.Fatalf("expected resume exit 0, got %d payload=%+v stderr=%s", code, payload, stderr.String())
 	}
 	s2 := payload.(RunSummary)
-	if s2.ActiveStep != 2 || len(s2.CommittedSHAs) != 1 {
+	if s2.ActiveStep != 2 || len(s2.CommittedSHAs) != 2 || s2.CommittedSHAs[0] != s1.CommittedSHAs[0] || s2.CommittedSHAs[1] != s2.CurrentCommit || s2.Usage == nil {
 		t.Fatalf("unexpected resumed summary: %+v", s2)
 	}
 }
@@ -695,8 +696,8 @@ func TestIntegration_CrashMid2PCRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	r3, _ := db.GetRun(ctx, "run_2pc_mismatch")
-	if r3.Status != store.RunStatusPaused || r3.PauseReason == nil || *r3.PauseReason != pauseReasonReconciliationMismatch {
-		t.Fatalf("expected %s pause, got %+v", pauseReasonReconciliationMismatch, r3)
+	if r3.Status != store.RunStatusPaused || r3.PauseReason == nil || *r3.PauseReason != verifier.PauseReconciliationMismatch {
+		t.Fatalf("expected %s pause, got %+v", verifier.PauseReconciliationMismatch, r3)
 	}
 	wt3 := filepath.Join(stateDir, "worktrees", "run_2pc_mismatch")
 	if got := runGitTest(t, wt3, "rev-parse", "HEAD"); got != head3 {

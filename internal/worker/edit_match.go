@@ -1,14 +1,20 @@
 package worker
 
 import (
+	"bytes"
 	"encoding/json/jsontext"
+	"encoding/xml"
+	"errors"
 	"fmt"
 	"go/parser"
 	"go/token"
+	"io"
 	"math"
 	"path"
 	"regexp"
 	"strings"
+
+	"github.com/pelletier/go-toml/v2"
 
 	"rail/internal/verifier"
 )
@@ -24,6 +30,8 @@ var (
 	reReadLinePrefix = regexp.MustCompile(`^ *\d+\|(?: |$)`)
 	// Tokenize identifiers/numbers separately from punctuation so foo(a) matches foo(b).
 	reSimilarityToken = regexp.MustCompile(`[A-Za-z0-9_]+|[^\sA-Za-z0-9_]`)
+	// Match real heredoc starts (<<EOF, <<-EOF, << 'END') without rejecting bitshifts (x << 1) or trailing stream ops (std::cout <<).
+	reHeredocStart = regexp.MustCompile("<<-?[ \t]*['\"]?[A-Za-z_]\\w*")
 )
 
 func findAllOccurrences(haystack, needle string) []int {
@@ -205,15 +213,49 @@ func computeUniformIndentDelta(fileLines []indexedLine, matchIdx int, oldLines [
 	return mode, delta, true
 }
 
+func isTrailingWhitespaceOnlyMismatch(fileLines []indexedLine, matchIdx int, oldLines []string) bool {
+	trailingDiff := false
+	for j, oldLine := range oldLines {
+		fileLine := fileLines[matchIdx+j].content
+		if strings.TrimSpace(oldLine) == "" {
+			if fileLine != oldLine {
+				trailingDiff = true
+			}
+			continue
+		}
+		if leadingWhitespace(fileLine) != leadingWhitespace(oldLine) {
+			return false
+		}
+		if trailingWhitespace(fileLine) != trailingWhitespace(oldLine) {
+			trailingDiff = true
+		}
+	}
+	return trailingDiff
+}
+
+func hasMultilineBacktick(s string) bool {
+	for line := range strings.SplitSeq(s, "\n") {
+		if strings.Count(line, "`")%2 != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnsafeIndentDelimiter(s string) bool {
+	return hasMultilineBacktick(s) ||
+		strings.Contains(s, `"""`) ||
+		strings.Contains(s, `'''`) ||
+		reHeredocStart.MatchString(s)
+}
+
 func applyIndentDelta(newText string, mode int, delta string) (string, bool) {
 	if newText == "" || mode == 0 || delta == "" {
 		return newText, true
 	}
 	// Never rewrite indentation inside multiline raw/triple-quoted/heredoc literals.
-	for _, delim := range []string{"`", `"""`, `'''`, "<<"} {
-		if strings.Contains(newText, delim) {
-			return "", false
-		}
+	if hasUnsafeIndentDelimiter(newText) {
+		return "", false
 	}
 	deltaHasTab := strings.ContainsRune(delta, '\t')
 	deltaHasSpace := strings.ContainsRune(delta, ' ')
@@ -310,9 +352,9 @@ func buildEditReceipt(resultText string, applied [][2]int) string {
 	return b.String()
 }
 
-// syntaxNote runs fast, zero-subprocess syntax validation for Go and JSON files
-// after a successful edit. Diagnostics are strictly informational and never block
-// multi-edit sequences.
+// syntaxNote runs fast, zero-subprocess syntax validation for Go, JSON, TOML,
+// and XML-family files after a successful edit. Diagnostics are strictly
+// informational and never block multi-edit sequences.
 func syntaxNote(cleanPath string, data []byte) string {
 	switch strings.ToLower(path.Ext(cleanPath)) {
 	case ".go":
@@ -324,6 +366,21 @@ func syntaxNote(cleanPath string, data []byte) string {
 		if !jsontext.Value(data).IsValid() {
 			return "\n[syntax note: file is not valid strict JSON]"
 		}
+	case ".toml":
+		var doc any
+		if err := toml.Unmarshal(data, &doc); err != nil {
+			return fmt.Sprintf("\n[syntax warning: %s]", verifier.TruncateUTF8Prefix(err.Error(), 240, "..."))
+		}
+	case ".xml", ".svg", ".pom", ".csproj":
+		dec := xml.NewDecoder(bytes.NewReader(data))
+		for {
+			if _, err := dec.Token(); err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				return fmt.Sprintf("\n[syntax warning: %s]", verifier.TruncateUTF8Prefix(err.Error(), 240, "..."))
+			}
+		}
 	}
 	return ""
 }
@@ -334,7 +391,8 @@ const (
 )
 
 // nearestLineHint returns a line-numbered similarity hint pointing at the closest
-// matching window when edit.old_text misses verbatim.
+// matching window (with ±1 line of surrounding context) when edit.old_text
+// misses verbatim.
 func nearestLineHint(fileLines []indexedLine, needle string) string {
 	needle = strings.TrimRight(needle, "\r\n")
 	needleLines := strings.Split(needle, "\n")
@@ -350,20 +408,54 @@ func nearestLineHint(fileLines []indexedLine, needle string) string {
 		return ""
 	}
 	needleTokens := tokenSet(needleNorm)
+	if len(needleTokens) == 0 {
+		return ""
+	}
 
-	bestScore := 0.0
-	bestStart := 0
-	var winBuf strings.Builder
-	for i := 0; i <= len(fileLines)-win; i++ {
-		winBuf.Reset()
-		for j := range win {
-			if j > 0 {
-				winBuf.WriteByte('\n')
+	lineToks := make([][]string, len(fileLines))
+	for i, fl := range fileLines {
+		lineToks[i] = reSimilarityToken.FindAllString(strings.TrimSpace(fl.content), -1)
+	}
+
+	winCounts := make(map[string]int, len(needleTokens)*2)
+	inter := 0
+	addLine := func(toks []string) {
+		for _, tok := range toks {
+			if winCounts[tok] == 0 {
+				if _, ok := needleTokens[tok]; ok {
+					inter++
+				}
 			}
-			winBuf.WriteString(fileLines[i+j].content)
+			winCounts[tok]++
 		}
-		score := jaccardScore(needleTokens, tokenSet(strings.TrimSpace(winBuf.String())))
-		if score > bestScore {
+	}
+	removeLine := func(toks []string) {
+		for _, tok := range toks {
+			winCounts[tok]--
+			if winCounts[tok] == 0 {
+				delete(winCounts, tok)
+				if _, ok := needleTokens[tok]; ok {
+					inter--
+				}
+			}
+		}
+	}
+	scoreWin := func() float64 {
+		if len(winCounts) == 0 {
+			return 0
+		}
+		return float64(inter) / float64(len(needleTokens)+len(winCounts)-inter)
+	}
+
+	for j := range win {
+		addLine(lineToks[j])
+	}
+	bestScore := scoreWin()
+	bestStart := 0
+	for i := 1; i <= len(fileLines)-win; i++ {
+		removeLine(lineToks[i-1])
+		addLine(lineToks[i+win-1])
+		if score := scoreWin(); score > bestScore {
 			bestScore = score
 			bestStart = i
 		}
@@ -372,7 +464,9 @@ func nearestLineHint(fileLines []indexedLine, needle string) string {
 		return ""
 	}
 	end := min(bestStart+win, len(fileLines))
-	block := formatLineNumberedBlock(fileLines, bestStart, end-bestStart)
+	ctxStart := max(0, bestStart-1)
+	ctxEnd := min(len(fileLines), end+1)
+	block := formatLineNumberedBlock(fileLines, ctxStart, ctxEnd-ctxStart)
 	return fmt.Sprintf(" (closest match at lines %d-%d, similarity=%.0f%%):\n%s", bestStart+1, end, math.Round(bestScore*100), block)
 }
 
@@ -383,22 +477,6 @@ func tokenSet(s string) map[string]struct{} {
 		out[tok] = struct{}{}
 	}
 	return out
-}
-
-func jaccardScore(a, b map[string]struct{}) float64 {
-	if len(a) == 0 && len(b) == 0 {
-		return 1
-	}
-	if len(a) == 0 || len(b) == 0 {
-		return 0
-	}
-	inter := 0
-	for k := range a {
-		if _, ok := b[k]; ok {
-			inter++
-		}
-	}
-	return float64(inter) / float64(len(a)+len(b)-inter)
 }
 
 func isSecretFilename(clean string) bool {

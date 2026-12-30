@@ -324,8 +324,14 @@ func TestLoop_SameTurnVerifyGuardEffortEscalationAndRalphReset(t *testing.T) {
 	if client.calls[0].ReasoningEffort != inference.EffortHigh {
 		t.Fatalf("attempt 1 effort = %s, want high", client.calls[0].ReasoningEffort)
 	}
-	if client.calls[2].ReasoningEffort != inference.EffortXHigh {
-		t.Fatalf("attempt 2 effort = %s, want xhigh", client.calls[2].ReasoningEffort)
+	if client.calls[2].ReasoningEffort != inference.EffortHigh {
+		t.Fatalf("attempt 2 warm repair effort = %s, want pinned high", client.calls[2].ReasoningEffort)
+	}
+	if client.calls[3].ReasoningEffort != inference.EffortXHigh {
+		t.Fatalf("attempt 3 Ralph reset effort = %s, want xhigh", client.calls[3].ReasoningEffort)
+	}
+	if len(res.Attempts) != 3 || res.Attempts[0].Effort != inference.EffortHigh || res.Attempts[1].Effort != inference.EffortHigh || res.Attempts[2].Effort != inference.EffortXHigh {
+		t.Fatalf("unexpected recorded attempt efforts: %+v", res.Attempts)
 	}
 	// Verify same-turn verify guard inserted synthetic skipped result.
 	secondTurnMsgs := client.calls[1].Messages
@@ -333,8 +339,8 @@ func TestLoop_SameTurnVerifyGuardEffortEscalationAndRalphReset(t *testing.T) {
 	if lastMsg.ToolCallID != "v0" || !strings.Contains(lastMsg.Content, "skipped:") {
 		t.Fatalf("expected same-turn verify guard message, got %+v", lastMsg)
 	}
-	// Verify attempt 2 stayed warm (escalated to xhigh without wiping history),
-	// and attempt 3 received Fresh-Context Reset brief after error_hash repeated twice!
+	// Verify attempt 2 stayed warm (pinned effort without wiping history),
+	// and attempt 3 received Fresh-Context Reset brief at xhigh after error_hash repeated twice!
 	if len(client.calls[2].Messages) <= 2 {
 		t.Fatalf("expected warm KV-cached history on first verify failure, got len=%d", len(client.calls[2].Messages))
 	}
@@ -874,10 +880,13 @@ func TestLoop_InitialErrorAttempt2DiffTruncatedCallsAndDupEdit(t *testing.T) {
 		t.Fatal("expected duplicate failed edit hint on dup2")
 	}
 
-	// Single verify failure keeps warm KV-cached transcript and escalates effort to xhigh.
+	// Single verify failure keeps warm KV-cached transcript with effort pinned to high.
 	att2Msgs := client.calls[4].Messages
-	if client.calls[4].ReasoningEffort != inference.EffortXHigh {
-		t.Fatalf("Attempt 2 effort=%s, want xhigh", client.calls[4].ReasoningEffort)
+	if client.calls[4].ReasoningEffort != inference.EffortHigh {
+		t.Fatalf("Attempt 2 effort=%s, want pinned high", client.calls[4].ReasoningEffort)
+	}
+	if len(res.Attempts) != 2 || res.Attempts[0].Effort != inference.EffortHigh || res.Attempts[1].Effort != inference.EffortHigh {
+		t.Fatalf("unexpected recorded attempt efforts: %+v", res.Attempts)
 	}
 	if len(att2Msgs) <= 2 {
 		t.Fatalf("expected warm KV-cached history on single verify failure, got len=%d", len(att2Msgs))
@@ -1519,5 +1528,215 @@ func TestMaskHysteresisDisambigAndSyntaxNote(t *testing.T) {
 	})
 	if !synOut.EditOK || !strings.Contains(synOut.Content, "[syntax warning:") {
 		t.Fatalf("expected non-blocking syntax warning on broken Go edit, got %+v", synOut)
+	}
+}
+
+func TestMaskPinsLatestVerifyAndClearsOldReasoning(t *testing.T) {
+	big := strings.Repeat("x", 3500) // ~1000 tokens
+	oldReasoning := strings.Repeat("r", 3500)
+	recentReasoning := "KEEP_RECENT_REASONING"
+	msgs := []inference.Message{
+		{Role: "system", Content: "sys"},
+		{Role: "assistant", ReasoningContent: oldReasoning, ToolCalls: []inference.ToolCall{
+			{ID: "v1", Type: "function", Function: inference.ToolCallFunction{Name: "verify", Arguments: `{}`}},
+			{ID: "r1", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"a.go","start_line":1,"end_line":10}`}},
+		}},
+		{Role: "tool", ToolCallID: "v1", Name: "verify", Content: "outcome=failed exit_code=1\n" + big},
+		{Role: "tool", ToolCallID: "r1", Name: "read", Content: big},
+		{Role: "assistant", ReasoningContent: recentReasoning, ToolCalls: []inference.ToolCall{
+			{ID: "r2", Type: "function", Function: inference.ToolCallFunction{Name: "read", Arguments: `{"path":"b.go","start_line":1,"end_line":10}`}},
+		}},
+		{Role: "tool", ToolCallID: "r2", Name: "read", Content: "recent"},
+	}
+
+	// Masking r1 + oldReasoning drops est from 3200 -> ~1250 (<= target 1500), so latest verify v1 stays pinned.
+	out, ids := MaskOldObservationsWithTarget(msgs, 3200, 2500, 1500, 1)
+	if len(ids) != 1 || ids[0] != "r1" {
+		t.Fatalf("expected only r1 masked (v1 pinned), got ids=%v", ids)
+	}
+	if !strings.Contains(out[2].Content, "outcome=failed") {
+		t.Fatalf("latest verify should stay pinned: %q", out[2].Content)
+	}
+	if out[1].ReasoningContent != "" {
+		t.Fatalf("old assistant ReasoningContent should be cleared, got len=%d", len(out[1].ReasoningContent))
+	}
+	if out[4].ReasoningContent != recentReasoning {
+		t.Fatalf("recent assistant ReasoningContent at/after cutoff must not be cleared: %q", out[4].ReasoningContent)
+	}
+
+	// If masking everything else still leaves est > triggerTokens, latest verify is masked as fallback.
+	out2, ids2 := MaskOldObservationsWithTarget(msgs, 6000, 2500, 1500, 1)
+	if len(ids2) != 2 || ids2[0] != "r1" || ids2[1] != "v1" {
+		t.Fatalf("expected fallback to mask v1 after r1 and reasoning, got ids=%v", ids2)
+	}
+	if !strings.HasPrefix(out2[2].Content, "[masked verify ") {
+		t.Fatalf("expected v1 masked on fallback, got %q", out2[2].Content)
+	}
+}
+
+func TestEditMatch_IndentGuardsTrailingWSAndSyntaxNotes(t *testing.T) {
+	// Bitshifts, stream ops, and single-line Go struct tags must NOT be rejected.
+	for _, s := range []string{
+		"x := y << 1\nz := w << 2",
+		"std::cout <<\nreturn 0",
+		"type S struct {\nName string `json:\"x\"`\n}",
+	} {
+		if _, ok := applyIndentDelta(s, 1, "  "); !ok {
+			t.Fatalf("applyIndentDelta unexpectedly rejected %q", s)
+		}
+	}
+	// Real heredoc syntax and multiline backticks must still be rejected.
+	for _, s := range []string{
+		"cat <<EOF\nhello\nEOF",
+		"cat <<- 'END'\nhello\nEND",
+		"s := `one\ntwo`",
+	} {
+		if _, ok := applyIndentDelta(s, 1, "  "); ok {
+			t.Fatalf("applyIndentDelta should reject %q", s)
+		}
+	}
+
+	// Zero-subprocess syntax checks for TOML and XML-family extensions.
+	if note := syntaxNote("cfg.toml", []byte("[section]\nkey = \"ok\"\n")); note != "" {
+		t.Fatalf("valid toml warned: %q", note)
+	}
+	if note := syntaxNote("cfg.toml", []byte("[section\nkey = ")); !strings.Contains(note, "[syntax warning:") {
+		t.Fatalf("invalid toml missing warning: %q", note)
+	}
+	for _, name := range []string{"a.xml", "b.svg", "pom.pom", "app.csproj"} {
+		if note := syntaxNote(name, []byte("<root><child/></root>")); note != "" {
+			t.Fatalf("valid %s warned: %q", name, note)
+		}
+		if note := syntaxNote(name, []byte("<root><child></root>")); !strings.Contains(note, "[syntax warning:") {
+			t.Fatalf("invalid %s missing warning: %q", name, note)
+		}
+	}
+
+	// Trailing whitespace mismatch emits clear diagnostic, and nearestLineHint includes ±1 context.
+	_, sha, root := setupWorkerRepo(t, map[string]string{
+		"src/tw.txt":   "    alpha   \n    beta\n",
+		"src/hint.txt": "before ctx\ntarget foo bar baz\nafter ctx\n",
+	})
+	step := plan.Step{ID: "s1", Objective: "o", WritableGlobs: []string{"src/**"}, VerifyCmd: []string{"true"}}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	v, _ := verifier.New(verifier.Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			return sandbox.ExecResult{ExitCode: 0}, nil
+		}},
+	})
+	router := &ToolRouter{WorktreeRoot: root, Policy: pe, Verifier: v}
+	twOut := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "tw", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "edit",
+			Arguments: `{"path":"src/tw.txt","mode":"replace","edits":[{"old_text":"    alpha\n    beta","new_text":"    gamma\n    delta"}],"content":null}`,
+		},
+	})
+	if twOut.EditOK || !strings.Contains(twOut.Content, "trailing whitespace mismatch") {
+		t.Fatalf("expected trailing whitespace mismatch diagnostic, got %+v", twOut)
+	}
+
+	hintOut := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "hint", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "edit",
+			Arguments: `{"path":"src/hint.txt","mode":"replace","edits":[{"old_text":"target foo bar qux","new_text":"x"}],"content":null}`,
+		},
+	})
+	if hintOut.EditOK || !strings.Contains(hintOut.Content, "before ctx") || !strings.Contains(hintOut.Content, "after ctx") {
+		t.Fatalf("expected ±1 context lines in nearestLineHint, got %+v", hintOut)
+	}
+}
+
+func TestToolsAndPrompt_SearchCapReadMetaDiffStatAndDirSummary(t *testing.T) {
+	manyLines := strings.Repeat("needle line\n", 12)
+	exactTen := strings.Repeat("exact10 line\n", 10)
+	bigDiffBase := "base\n"
+	bigDiffNew := strings.Repeat("diffline payload 0123456789abcdef\n", 1500)
+	dir, sha, root := setupWorkerRepo(t, map[string]string{
+		"src/many.txt":   manyLines,
+		"src/exact.txt":  exactTen,
+		"src/long.txt":   strings.Repeat("line\n", defaultReadMaxLines+5),
+		"src/big.txt":    bigDiffBase,
+		"src/z_tail.txt": "before\n",
+		"secret.pem":     "PRIVATE_KEY\n",
+	})
+	if err := os.WriteFile(filepath.Join(dir, "src/big.txt"), []byte(bigDiffNew), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "src/z_tail.txt"), []byte("after\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "secret.pem"), []byte("LEAKED_KEY\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	step := plan.Step{ID: "s1", Objective: "o", WritableGlobs: []string{"src/**"}, VerifyCmd: []string{"true"}}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	v, _ := verifier.New(verifier.Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			return sandbox.ExecResult{ExitCode: 0}, nil
+		}},
+	})
+	router := &ToolRouter{WorktreeRoot: root, Policy: pe, Verifier: v}
+
+	// 12 matches in one file -> 10 emitted + (+more matches) note.
+	sMany := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "sm", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "search",
+			Arguments: `{"query":"needle","glob":"src/many.txt","fixed_strings":true,"case_sensitive":true,"files_only":false,"max_results":50}`,
+		},
+	})
+	if !sMany.OK || !strings.Contains(sMany.Content, "... (+more matches in src/many.txt)") || strings.Contains(sMany.Content, "src/many.txt:11:") {
+		t.Fatalf("expected suppressed 11th match with +more note, got:\n%s", sMany.Content)
+	}
+	// Exactly 10 matches -> no +more note.
+	sExact := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "se", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "search",
+			Arguments: `{"query":"exact10","glob":"src/exact.txt","fixed_strings":true,"case_sensitive":true,"files_only":false,"max_results":50}`,
+		},
+	})
+	if !sExact.OK || strings.Contains(sExact.Content, "+more matches") {
+		t.Fatalf("exact 10 matches should not emit +more note, got:\n%s", sExact.Content)
+	}
+
+	// toolRead emits next_start_line when truncated and notes start_line > total_lines.
+	rTrunc := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "rt", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "read",
+			Arguments: `{"path":"src/long.txt","start_line":1,"end_line":null}`,
+		},
+	})
+	if !rTrunc.OK || !strings.Contains(rTrunc.Content, "next_start_line=601") {
+		t.Fatalf("expected next_start_line=601 on truncated read, got:\n%s", rTrunc.Content)
+	}
+	rPast := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "rp", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "read",
+			Arguments: `{"path":"src/many.txt","start_line":999,"end_line":null}`,
+		},
+	})
+	if !rPast.OK || !strings.Contains(rPast.Content, "(start_line exceeds total_lines)") {
+		t.Fatalf("expected start_line exceeds total_lines note, got:\n%s", rPast.Content)
+	}
+
+	// Truncated toolDiff prepends filtered diff stat so files past the cut stay visible.
+	dOut := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "dd", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "diff",
+			Arguments: `{"path":null,"staged":false}`,
+		},
+	})
+	if !dOut.OK || !strings.Contains(dOut.Content, "src/z_tail.txt") || !strings.Contains(dOut.Content, "[diff truncated]") || strings.Contains(dOut.Content, "secret.pem") {
+		t.Fatalf("expected truncated diff with filtered diff stat header, got len=%d content=%q", len(dOut.Content), dOut.Content[:min(len(dOut.Content), 500)])
+	}
+
+	// BuildStepBriefWithContext summarizes omitted files by top directory.
+	files := []string{"a.go", "src/1.go", "src/2.go", "docs/readme.md", "rootfile.txt"}
+	brief := BuildStepBriefWithContext(step, files, nil, 1, "", "")
+	if !strings.Contains(brief, "src/ (2 files)") || !strings.Contains(brief, "docs/ (1 file)") || !strings.Contains(brief, "(root) (1 file)") {
+		t.Fatalf("expected top-directory summary for omitted files, got:\n%s", brief)
 	}
 }

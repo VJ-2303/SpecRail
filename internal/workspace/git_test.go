@@ -453,3 +453,242 @@ func TestExtractCommitSanitizesEnvAndHonorsContext(t *testing.T) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
+
+func TestCopyIntoNoSyncAndBuildSnapshotFromList(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	writeFile(t, filepath.Join(repoDir, "keep.sh"), "#!/bin/sh\necho ok\n", 0o755)
+	writeFile(t, filepath.Join(repoDir, "skip.txt"), "skip\n", 0o644)
+	writeFile(t, filepath.Join(repoDir, "excluded.txt"), "secret\n", 0o644)
+	writeFile(t, filepath.Join(repoDir, ".git", "config"), "bad\n", 0o644)
+	if err := os.Symlink("keep.sh", filepath.Join(repoDir, "safe_link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/passwd", filepath.Join(repoDir, "abs_link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../outside", filepath.Join(repoDir, "esc_link")); err != nil {
+		t.Fatal(err)
+	}
+
+	srcRoot, err := OpenRoot(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srcRoot.Close() }()
+
+	// Direct CopyIntoNoSync preserves content and executable bit.
+	noSyncDst, err := OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = noSyncDst.Close() }()
+	if err := srcRoot.CopyIntoNoSync(noSyncDst, "keep.sh"); err != nil {
+		t.Fatalf("CopyIntoNoSync: %v", err)
+	}
+	fi, err := noSyncDst.StatFile("keep.sh")
+	if err != nil || fi.Mode.Perm() != 0o755 {
+		t.Fatalf("CopyIntoNoSync stat = (%+v, %v), want perm 0755", fi, err)
+	}
+	if data, err := noSyncDst.ReadFile("keep.sh", 1024); err != nil || string(data) != "#!/bin/sh\necho ok\n" {
+		t.Fatalf("CopyIntoNoSync content = (%q, %v)", data, err)
+	}
+
+	// BuildSnapshotFromList copies only listed, non-excluded, non-.git entries.
+	snapDir := filepath.Join(t.TempDir(), "snap")
+	snapRoot, err := BuildSnapshotFromList(
+		ctx,
+		srcRoot,
+		snapDir,
+		[]string{"keep.sh", "excluded.txt", ".git/config", "safe_link", "abs_link", "esc_link", "missing.txt"},
+		map[string]bool{"excluded.txt": true},
+	)
+	if err != nil {
+		t.Fatalf("BuildSnapshotFromList: %v", err)
+	}
+	defer func() { _ = snapRoot.Close() }()
+
+	if _, err := snapRoot.StatFile("keep.sh"); err != nil {
+		t.Fatalf("snapshot missing keep.sh: %v", err)
+	}
+	if target, err := snapRoot.ReadlinkRel("safe_link"); err != nil || target != "keep.sh" {
+		t.Fatalf("snapshot safe_link = (%q, %v)", target, err)
+	}
+	for _, absent := range []string{"skip.txt", "excluded.txt", ".git/config", "abs_link", "esc_link"} {
+		if _, err := os.Lstat(filepath.Join(snapDir, absent)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("snapshot should omit %q (err=%v)", absent, err)
+		}
+	}
+}
+
+func TestExtractCommitMaterializesSafeSymlinksOnly(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = SanitizedGitEnv(
+			"GIT_AUTHOR_NAME=Rail Test",
+			"GIT_AUTHOR_EMAIL=test@rail.local",
+			"GIT_COMMITTER_NAME=Rail Test",
+			"GIT_COMMITTER_EMAIL=test@rail.local",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	run("init", "-b", "main")
+	writeFile(t, filepath.Join(repoDir, "dir", "target.txt"), "hello symlink\n", 0o644)
+	if err := os.MkdirAll(filepath.Join(repoDir, "links"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../dir/target.txt", filepath.Join(repoDir, "links", "safe")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/passwd", filepath.Join(repoDir, "links", "abs")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../outside", filepath.Join(repoDir, "links", "escape")); err != nil {
+		t.Fatal(err)
+	}
+	run("add", ".")
+	run("commit", "-m", "symlinks")
+
+	sha, err := ResolveCommit(ctx, repoDir, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := t.TempDir()
+	if err := ExtractCommit(ctx, repoDir, sha, dst); err != nil {
+		t.Fatalf("ExtractCommit: %v", err)
+	}
+
+	// Safe relative symlink must be materialized as an actual symlink.
+	safePath := filepath.Join(dst, "links", "safe")
+	fi, err := os.Lstat(safePath)
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected links/safe to be symlink, fi=%v err=%v", fi, err)
+	}
+	target, err := os.Readlink(safePath)
+	if err != nil || target != "../dir/target.txt" {
+		t.Fatalf("links/safe target = (%q, %v)", target, err)
+	}
+
+	// Unsafe/escaping symlinks must stay non-symlink placeholder files.
+	for _, name := range []string{"abs", "escape"} {
+		p := filepath.Join(dst, "links", name)
+		lfi, err := os.Lstat(p)
+		if err != nil {
+			t.Fatalf("stat %s: %v", name, err)
+		}
+		if lfi.Mode()&os.ModeSymlink != 0 {
+			t.Fatalf("unsafe symlink links/%s must NOT be materialized as symlink", name)
+		}
+		if !lfi.Mode().IsRegular() {
+			t.Fatalf("unsafe symlink links/%s expected regular placeholder, got %v", name, lfi.Mode())
+		}
+	}
+}
+
+func TestDiffStatVsHeadWithUntracked(t *testing.T) {
+	ctx := context.Background()
+	repoDir, _ := initTestRepo(t)
+	writeFile(t, filepath.Join(repoDir, "README.md"), "changed\n", 0o644)
+	writeFile(t, filepath.Join(repoDir, "win.txt"), "dropped tracked\n", 0o644)
+	writeFile(t, filepath.Join(repoDir, "new_lf.txt"), "a\nb\n", 0o644)
+	writeFile(t, filepath.Join(repoDir, "new_nonl.txt"), "a\nb", 0o644)
+	writeFile(t, filepath.Join(repoDir, "new_empty.txt"), "", 0o644)
+	writeFile(t, filepath.Join(repoDir, "new_drop.txt"), "secret\n", 0o644)
+	if err := os.Symlink("README.md", filepath.Join(repoDir, "new_link")); err != nil {
+		t.Fatal(err)
+	}
+
+	drop := func(p string) bool {
+		return p == "win.txt" || p == "new_drop.txt"
+	}
+	stat, err := DiffStatVsHeadWithUntracked(ctx, repoDir, drop)
+	if err != nil {
+		t.Fatalf("DiffStatVsHeadWithUntracked: %v", err)
+	}
+	for _, want := range []string{
+		"README.md",
+		"new_lf.txt | 2 + (new file)",
+		"new_nonl.txt | 2 + (new file)",
+		"new_empty.txt | 0 + (new file)",
+	} {
+		if !strings.Contains(stat, want) {
+			t.Errorf("stat missing %q:\n%s", want, stat)
+		}
+	}
+	for _, forbid := range []string{"win.txt", "new_drop.txt", "new_link"} {
+		if strings.Contains(stat, forbid) {
+			t.Errorf("stat unexpectedly contained %q:\n%s", forbid, stat)
+		}
+	}
+}
+
+func TestDiffVsHeadFiltered_DropAndCaps(t *testing.T) {
+	ctx := context.Background()
+	repoDir, _ := initTestRepo(t)
+
+	// 1. Pre-filter drops untracked secret file before diffing.
+	writeFile(t, filepath.Join(repoDir, "keep_u.txt"), "keep-me\n", 0o644)
+	writeFile(t, filepath.Join(repoDir, "drop_u.txt"), "drop-me\n", 0o644)
+	out, err := DiffVsHeadFiltered(ctx, repoDir, "", false, true, func(p string) bool {
+		return p == "drop_u.txt"
+	})
+	if err != nil {
+		t.Fatalf("DiffVsHeadFiltered drop: %v", err)
+	}
+	if !strings.Contains(out, "+keep-me") || strings.Contains(out, "drop-me") {
+		t.Fatalf("unexpected filtered diff:\n%s", out)
+	}
+
+	// 2. Cap untracked file count at maxUntrackedDiffFiles (200).
+	manyDir := filepath.Join(repoDir, "many")
+	for i := 0; i < 210; i++ {
+		writeFile(t, filepath.Join(manyDir, "f"+strings.Repeat("0", 3-len(itoa(i)))+itoa(i)+".txt"), "x\n", 0o644)
+	}
+	manyOut, err := DiffVsHeadFiltered(ctx, repoDir, "", false, true, func(p string) bool {
+		return !strings.HasPrefix(p, "many/")
+	})
+	if err != nil {
+		t.Fatalf("DiffVsHeadFiltered file cap: %v", err)
+	}
+	if got := strings.Count(manyOut, "diff --git "); got != maxUntrackedDiffFiles {
+		t.Fatalf("untracked diff file count = %d, want %d", got, maxUntrackedDiffFiles)
+	}
+
+	// 3. Cap untracked diff bytes at maxUntrackedDiffBytes (4 MiB).
+	bigPayload := strings.Repeat("A", 1024*1024)
+	for i := 0; i < 5; i++ {
+		writeFile(t, filepath.Join(repoDir, "big", "b"+itoa(i)+".txt"), bigPayload, 0o644)
+	}
+	bigOut, err := DiffVsHeadFiltered(ctx, repoDir, "", false, true, func(p string) bool {
+		return !strings.HasPrefix(p, "big/")
+	})
+	if err != nil {
+		t.Fatalf("DiffVsHeadFiltered byte cap: %v", err)
+	}
+	if len(bigOut) > maxUntrackedDiffBytes {
+		t.Fatalf("untracked diff bytes = %d, exceeds cap %d", len(bigOut), maxUntrackedDiffBytes)
+	}
+	if got := strings.Count(bigOut, "diff --git "); got == 0 || got >= 5 {
+		t.Fatalf("expected between 1 and 4 big files diffed, got %d", got)
+	}
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [12]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}

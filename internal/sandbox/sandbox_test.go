@@ -1231,3 +1231,157 @@ func TestLandlockWritableOverlayIsolatesSnapshot(t *testing.T) {
 		t.Fatalf("host snapshot mutated: %q", string(data))
 	}
 }
+
+func TestLimitedBufferHeadTail(t *testing.T) {
+	// Exact fit: no truncation marker.
+	lb := newLimitedBuffer(10)
+	_, _ = lb.Write([]byte("0123456789"))
+	if got := lb.String(); got != "0123456789" {
+		t.Fatalf("exact fit = %q, want 0123456789", got)
+	}
+
+	// Overflow by 1 byte: 25% head (2 bytes) + marker + 75% tail (8 bytes).
+	_, _ = lb.Write([]byte("A"))
+	want := "01" + truncMarker + "3456789A"
+	if got := lb.String(); got != want {
+		t.Fatalf("overflow+1 = %q, want %q", got, want)
+	}
+
+	// Single write larger than limit with wraparound.
+	lb2 := newLimitedBuffer(12) // head=3, tail=9
+	_, _ = lb2.Write([]byte("ABCDEFGHIJKLMNOPQRST"))
+	want2 := "ABC" + truncMarker + "LMNOPQRST"
+	if got := lb2.String(); got != want2 {
+		t.Fatalf("single big write = %q, want %q", got, want2)
+	}
+
+	// Multi-chunk ring wraparound.
+	lb3 := newLimitedBuffer(10) // head=2, tail=8
+	for _, chunk := range []string{"12", "345", "67890", "XY", "Z"} {
+		_, _ = lb3.Write([]byte(chunk))
+	}
+	want3 := "12" + truncMarker + "67890XYZ"
+	if got := lb3.String(); got != want3 {
+		t.Fatalf("multi-chunk wrap = %q, want %q", got, want3)
+	}
+
+	// Write >= tailLimit after already truncated.
+	_, _ = lb3.Write([]byte("abcdefghijkl"))
+	want3b := "12" + truncMarker + "efghijkl"
+	if got := lb3.String(); got != want3b {
+		t.Fatalf("overwrite >= tailLimit = %q, want %q", got, want3b)
+	}
+
+	// Tiny limits.
+	lbTiny := newLimitedBuffer(1) // head=0, tail=1
+	_, _ = lbTiny.Write([]byte("abc"))
+	if got := lbTiny.String(); got != truncMarker+"c" {
+		t.Fatalf("limit=1 = %q, want %q", got, truncMarker+"c")
+	}
+	lbThree := newLimitedBuffer(3) // head=0, tail=3
+	_, _ = lbThree.Write([]byte("abcdef"))
+	if got := lbThree.String(); got != truncMarker+"def" {
+		t.Fatalf("limit=3 = %q, want %q", got, truncMarker+"def")
+	}
+	lbFour := newLimitedBuffer(4) // head=1, tail=3
+	_, _ = lbFour.Write([]byte("abcdef"))
+	if got := lbFour.String(); got != "a"+truncMarker+"def" {
+		t.Fatalf("limit=4 = %q, want %q", got, "a"+truncMarker+"def")
+	}
+}
+
+func TestExtraROSystemDirsAndBwrapMounts(t *testing.T) {
+	base := t.TempDir()
+	nixStore := filepath.Join(base, "nix", "store")
+	optSafe := filepath.Join(base, "opt-safe")
+	optWorld := filepath.Join(base, "opt-world")
+	missing := filepath.Join(base, "missing")
+
+	for _, d := range []string{nixStore, optSafe, optWorld} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(optWorld, 0o777); err != nil {
+		t.Fatal(err)
+	}
+
+	got := extraROSystemDirsFrom(nixStore, optSafe)
+	if len(got) != 2 || got[0] != nixStore || got[1] != optSafe {
+		t.Fatalf("extraROSystemDirsFrom(safe) = %v, want [%s %s]", got, nixStore, optSafe)
+	}
+	gotNoOpt := extraROSystemDirsFrom(nixStore, optWorld)
+	if len(gotNoOpt) != 1 || gotNoOpt[0] != nixStore {
+		t.Fatalf("world-writable /opt must be excluded, got %v", gotNoOpt)
+	}
+	gotNone := extraROSystemDirsFrom(missing, missing)
+	if len(gotNone) != 0 {
+		t.Fatalf("missing dirs must be excluded, got %v", gotNone)
+	}
+
+	// Verify buildBwrapArgs mirrors extraROSystemDirs() as --ro-bind entries.
+	args := strings.Join(buildBwrapArgs("", t.TempDir(), 3, "", 4, DefaultSafePATH, nil, []string{"true"}), " ")
+	for _, d := range extraROSystemDirs() {
+		want := "--ro-bind " + d + " " + d
+		if !strings.Contains(args, want) {
+			t.Fatalf("buildBwrapArgs missing %q: %s", want, args)
+		}
+	}
+	// Verify Landlock rules include extraROSystemDirs() and never expose host /dev/shm.
+	if _, err := ProbeLandlockABI(); err == nil {
+		rules := fmt.Sprint(buildLandlockRules(landlockChildConfig{
+			SnapshotDir: t.TempDir(),
+			CacheDir:    t.TempDir(),
+			TempDir:     t.TempDir(),
+		}, 1))
+		if strings.Contains(rules, "/dev/shm") {
+			t.Fatalf("Landlock rules must not expose host /dev/shm: %s", rules)
+		}
+	}
+}
+
+func TestLandlockDisposableSnapshot(t *testing.T) {
+	if _, err := ProbeLandlockABI(); err != nil {
+		t.Skipf("Landlock unavailable: %v", err)
+	}
+	runner, err := NewLandlockRunner()
+	if err != nil {
+		t.Fatalf("NewLandlockRunner: %v", err)
+	}
+	defer func() { _ = runner.Close() }()
+
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+
+	// When DisposableSnapshot is false, WritableOverlay clones and leaves SnapshotDir untouched.
+	clonedSnap := t.TempDir()
+	res, err := runner.ExecIsolated(context.Background(), ExecRequest{
+		Argv:               []string{"sh", "-c", "echo cloned > marker.txt"},
+		SnapshotDir:        clonedSnap,
+		CacheDir:           cacheDir,
+		WritableOverlay:    true,
+		DisposableSnapshot: false,
+	})
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("cloned writable overlay failed: res=%+v err=%v", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(clonedSnap, "marker.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("non-disposable snapshot was mutated (err=%v)", err)
+	}
+
+	// When DisposableSnapshot is true, WritableOverlay reuses SnapshotDir directly.
+	dispSnap := t.TempDir()
+	res, err = runner.ExecIsolated(context.Background(), ExecRequest{
+		Argv:               []string{"sh", "-c", "echo direct > marker.txt"},
+		SnapshotDir:        dispSnap,
+		CacheDir:           cacheDir,
+		WritableOverlay:    true,
+		DisposableSnapshot: true,
+	})
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("disposable writable overlay failed: res=%+v err=%v", res, err)
+	}
+	data, err := os.ReadFile(filepath.Join(dispSnap, "marker.txt"))
+	if err != nil || strings.TrimSpace(string(data)) != "direct" {
+		t.Fatalf("expected disposable snapshot to be mutated directly, got %q err=%v", data, err)
+	}
+}

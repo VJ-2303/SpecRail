@@ -1,6 +1,7 @@
 package inference
 
 import (
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"fmt"
 	"io"
@@ -17,6 +18,65 @@ type sseChunk struct {
 	Model   string      `json:"model"`
 	Choices []sseChoice `json:"choices"`
 	Usage   *sseUsage   `json:"usage"`
+	Timings *sseTimings `json:"timings"`
+	Error   *sseError   `json:"error"`
+}
+
+type sseTimings struct {
+	CacheN int `json:"cache_n"`
+}
+
+type sseError struct {
+	Message string `json:"message"`
+	Type    string `json:"type"`
+	Code    string `json:"code"`
+}
+
+func (e *sseError) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var msg string
+	if err := jsonv2.Unmarshal(data, &msg); err == nil {
+		e.Message = msg
+		return nil
+	}
+	var obj struct {
+		Message string         `json:"message"`
+		Type    string         `json:"type"`
+		Code    jsontext.Value `json:"code"`
+	}
+	if err := jsonv2.Unmarshal(data, &obj); err == nil {
+		e.Message = obj.Message
+		e.Type = obj.Type
+		if code := strings.Trim(strings.TrimSpace(string(obj.Code)), `"`); code != "" && code != "null" {
+			e.Code = code
+		}
+		return nil
+	}
+	e.Message = trimmed
+	return nil
+}
+
+func (e *sseError) Error() string {
+	var parts []string
+	if e.Type != "" {
+		parts = append(parts, e.Type)
+	}
+	if e.Code != "" {
+		parts = append(parts, "code="+e.Code)
+	}
+	if e.Message != "" {
+		if len(parts) > 0 {
+			return fmt.Sprintf("SSE stream error (%s): %s", strings.Join(parts, ", "), e.Message)
+		}
+		return fmt.Sprintf("SSE stream error: %s", e.Message)
+	}
+	if len(parts) > 0 {
+		return fmt.Sprintf("SSE stream error (%s)", strings.Join(parts, ", "))
+	}
+	return "SSE stream error"
 }
 
 type sseChoice struct {
@@ -69,17 +129,19 @@ type toolCallBuilder struct {
 
 func parseSSEStream(r io.Reader, promptEstimate int, onDelta func(StreamDelta)) (*ChatResponse, error) {
 	var (
-		contentBuf         strings.Builder
-		reasoningBuf       strings.Builder
-		splitter           thinkTagSplitter
-		finishReason       string
-		rawModel           string
-		usage              Usage
-		sawUsage           bool
-		sawReasoningTokens bool
-		builders           = make(map[int]*toolCallBuilder)
-		activeIdx          = -1
-		nextSeqIdx         = 0
+		contentBuf            strings.Builder
+		reasoningBuf          strings.Builder
+		splitter              thinkTagSplitter
+		finishReason          string
+		rawModel              string
+		usage                 Usage
+		sawUsage              bool
+		sawPromptTokenDetails bool
+		timingsCacheN         int
+		sawReasoningTokens    bool
+		builders              = make(map[int]*toolCallBuilder)
+		activeIdx             = -1
+		nextSeqIdx            = 0
 	)
 
 	cfg := &sse.ReadConfig{MaxEventSize: maxSSEEventBytes}
@@ -99,6 +161,9 @@ func parseSSEStream(r io.Reader, promptEstimate int, onDelta func(StreamDelta)) 
 		if err := jsonv2.Unmarshal([]byte(data), &chunk); err != nil {
 			return nil, fmt.Errorf("decode SSE chunk: %w", err)
 		}
+		if chunk.Error != nil {
+			return nil, chunk.Error
+		}
 		if chunk.Model != "" && rawModel == "" {
 			rawModel = chunk.Model
 		}
@@ -106,6 +171,7 @@ func parseSSEStream(r io.Reader, promptEstimate int, onDelta func(StreamDelta)) 
 			sawUsage = true
 			prevReason := usage.ReasoningTokens
 			prevSawReason := sawReasoningTokens
+			prevCached := usage.CachedTokens
 			usage = Usage{
 				PromptTokens:     chunk.Usage.PromptTokens,
 				CompletionTokens: chunk.Usage.CompletionTokens,
@@ -113,6 +179,9 @@ func parseSSEStream(r io.Reader, promptEstimate int, onDelta func(StreamDelta)) 
 			}
 			if chunk.Usage.PromptTokensDetails != nil {
 				usage.CachedTokens = chunk.Usage.PromptTokensDetails.CachedTokens
+				sawPromptTokenDetails = true
+			} else if sawPromptTokenDetails {
+				usage.CachedTokens = prevCached
 			}
 			if chunk.Usage.CompletionTokensDetails != nil {
 				usage.ReasoningTokens = chunk.Usage.CompletionTokensDetails.ReasoningTokens
@@ -121,6 +190,9 @@ func parseSSEStream(r io.Reader, promptEstimate int, onDelta func(StreamDelta)) 
 				usage.ReasoningTokens = prevReason
 				sawReasoningTokens = prevSawReason
 			}
+		}
+		if chunk.Timings != nil && chunk.Timings.CacheN > 0 {
+			timingsCacheN = chunk.Timings.CacheN
 		}
 
 		// Final usage-only chunk in OpenAI/vLLM streaming carries empty choices.
@@ -221,8 +293,13 @@ func parseSSEStream(r io.Reader, promptEstimate int, onDelta func(StreamDelta)) 
 			ReasoningTokens:  min(EstimateTokens(reasoningBuf.String()), estComp),
 			Source:           UsageSourceEstimated,
 		}
-	} else if !sawReasoningTokens && reasoningBuf.Len() > 0 {
-		usage.ReasoningTokens = min(EstimateTokens(reasoningBuf.String()), usage.CompletionTokens)
+	} else {
+		if !sawPromptTokenDetails && timingsCacheN > 0 {
+			usage.CachedTokens = timingsCacheN
+		}
+		if !sawReasoningTokens && reasoningBuf.Len() > 0 {
+			usage.ReasoningTokens = min(EstimateTokens(reasoningBuf.String()), usage.CompletionTokens)
+		}
 	}
 
 	return &ChatResponse{

@@ -331,7 +331,7 @@ func (v *Verifier) RunGate(ctx context.Context, commandID string, timeoutOverrid
 		limits.Timeout = timeoutOverride
 	}
 
-	snapDir, snapRoot, err := v.buildTempSnapshot(ctx)
+	snapDir, snapRoot, err := v.buildTempSnapshotFromList(ctx, trackedBefore)
 	if err != nil {
 		return nil, err
 	}
@@ -513,13 +513,14 @@ func (v *Verifier) RunControlProbe(ctx context.Context, argv []string, limits sa
 
 func (v *Verifier) execInSnapshotRoot(ctx context.Context, snapRoot *workspace.Root, argv []string, limits sandbox.Limits) (sandbox.ExecResult, error) {
 	return v.cfg.Sandbox.ExecIsolated(ctx, sandbox.ExecRequest{
-		Argv:            argv,
-		SnapshotDir:     snapRoot.Dir(),
-		SnapshotFD:      snapRoot.FD(),
-		CacheDir:        v.cfg.CacheDir,
-		Env:             v.expandedEnv,
-		Limits:          limits,
-		WritableOverlay: true,
+		Argv:               argv,
+		SnapshotDir:        snapRoot.Dir(),
+		SnapshotFD:         snapRoot.FD(),
+		CacheDir:           v.cfg.CacheDir,
+		Env:                v.expandedEnv,
+		Limits:             limits,
+		WritableOverlay:    true,
+		DisposableSnapshot: true,
 	})
 }
 
@@ -533,6 +534,19 @@ func (v *Verifier) buildTempSnapshot(ctx context.Context) (string, *workspace.Ro
 		return "", nil, fmt.Errorf("create snapshot temp dir: %w", err)
 	}
 	snapRoot, err := workspace.BuildSnapshot(ctx, v.cfg.WorktreeRoot, snapDir, v.cfg.ExcludePaths)
+	if err != nil {
+		_ = os.RemoveAll(snapDir)
+		return "", nil, fmt.Errorf("build immutable snapshot: %w", err)
+	}
+	return snapDir, snapRoot, nil
+}
+
+func (v *Verifier) buildTempSnapshotFromList(ctx context.Context, files []string) (string, *workspace.Root, error) {
+	snapDir, err := os.MkdirTemp("", "rail-snapshot-*")
+	if err != nil {
+		return "", nil, fmt.Errorf("create snapshot temp dir: %w", err)
+	}
+	snapRoot, err := workspace.BuildSnapshotFromList(ctx, v.cfg.WorktreeRoot, snapDir, files, v.cfg.ExcludePaths)
 	if err != nil {
 		_ = os.RemoveAll(snapDir)
 		return "", nil, fmt.Errorf("build immutable snapshot: %w", err)

@@ -275,8 +275,18 @@ func TestLoadRejectsEmptyAndWhitespace(t *testing.T) {
 
 func TestLoadMissingFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing.toml")
-	if _, err := Load(path, ""); err == nil {
+	_, err := Load(path, "")
+	if err == nil {
 		t.Fatal("Load() error = nil, want missing file error")
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Load() error = %v, want os.ErrNotExist", err)
+	}
+	msg := err.Error()
+	for _, want := range []string{"schema_version = 1", "[inference]", "base_url =", "model_id ="} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("missing file error hint lacks %q: %s", want, msg)
+		}
 	}
 }
 

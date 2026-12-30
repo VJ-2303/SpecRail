@@ -105,6 +105,10 @@ type ExecRequest struct {
 	// Snapshot bytes on the host are never modified and all writes are discarded on exit.
 	// Defaults to false (strict read-only --ro-bind-fd /workspace).
 	WritableOverlay bool
+	// DisposableSnapshot indicates the snapshot directory is owned exclusively by
+	// this execution and may be mutated directly when WritableOverlay is true on
+	// backends without overlayfs (e.g. Landlock), avoiding a full directory clone.
+	DisposableSnapshot bool
 }
 
 // ExecResult contains the outcome and bounded output streams of an isolated command.

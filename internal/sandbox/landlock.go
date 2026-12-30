@@ -195,6 +195,9 @@ func buildLandlockRules(cfg landlockChildConfig, abi int) []landlock.Rule {
 	for _, sysDir := range []string{"/usr", "/bin", "/lib", "/lib64", "/etc"} {
 		addRODir(sysDir)
 	}
+	for _, extraDir := range extraROSystemDirs() {
+		addRODir(extraDir)
+	}
 	// Expose only minimal non-PID /proc entries plus /proc/self (resolved to the
 	// child's own PID) so sibling/parent /proc/<pid>/environ remain inaccessible.
 	addRODir("/proc/self")
@@ -435,16 +438,18 @@ func (r *landlockRunner) ExecIsolated(ctx context.Context, req ExecRequest) (Exe
 	execSnapshot := absSnapshot
 	writableSnapshot := false
 	if req.WritableOverlay {
-		wsDir, err := os.MkdirTemp("", "rail-ll-ws-*")
-		if err != nil {
-			return ExecResult{}, fmt.Errorf("create landlock writable snapshot dir: %w", err)
-		}
-		defer func() { _ = os.RemoveAll(wsDir) }()
-		if err := copyDirTreeSafe(absSnapshot, wsDir); err != nil {
-			return ExecResult{}, fmt.Errorf("copy landlock writable snapshot: %w", err)
-		}
-		execSnapshot = wsDir
 		writableSnapshot = true
+		if !req.DisposableSnapshot {
+			wsDir, err := os.MkdirTemp("", "rail-ll-ws-*")
+			if err != nil {
+				return ExecResult{}, fmt.Errorf("create landlock writable snapshot dir: %w", err)
+			}
+			defer func() { _ = os.RemoveAll(wsDir) }()
+			if err := copyDirTreeSafe(absSnapshot, wsDir); err != nil {
+				return ExecResult{}, fmt.Errorf("copy landlock writable snapshot: %w", err)
+			}
+			execSnapshot = wsDir
+		}
 	}
 
 	homeDir, _ := os.UserHomeDir()

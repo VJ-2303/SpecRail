@@ -485,3 +485,107 @@ func TestConcurrentRedaction(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestRedactJSONNoHTMLEscaping(t *testing.T) {
+	r := New(nil, "env-secret-123")
+	raw := []byte(`{"expr":"a < b && c > d env-secret-123","num":9007199254740993}`)
+	out, err := r.RedactJSON(raw)
+	if err != nil {
+		t.Fatalf("RedactJSON: %v", err)
+	}
+	s := string(out)
+	if strings.Contains(s, `\u003c`) || strings.Contains(s, `\u003e`) || strings.Contains(s, `\u0026`) {
+		t.Fatalf("RedactJSON HTML-escaped output: %s", s)
+	}
+	if !strings.Contains(s, `"a < b && c > d [REDACTED]"`) {
+		t.Fatalf("expected unescaped HTML chars and redaction, got %s", s)
+	}
+	if !strings.Contains(s, "9007199254740993") {
+		t.Fatalf("expected json.Number preserved, got %s", s)
+	}
+	if strings.HasSuffix(s, "\n") {
+		t.Fatalf("expected trailing newline trimmed, got %q", s)
+	}
+	if _, err := r.RedactJSON([]byte(`{"a":1}{"b":2}`)); err == nil {
+		t.Fatal("expected trailing JSON value rejected")
+	}
+}
+
+func TestFindSecretIssues(t *testing.T) {
+	const (
+		envVal = "super-env-val-99"
+		pemVal = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234\n-----END RSA PRIVATE KEY-----"
+		brVal  = "eyJhbGciOiJIUzI1NiJ9.payload.sig"
+		skVal  = "sk-abcdefghijklmnop1234"
+		ghVal  = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+		awsVal = "AKIAIOSFODNN7EXAMPLE"
+		urlVal = "postgres://dbuser:dbpass@db.example.com:5432/app"
+	)
+	r := New([]string{"MY_API_KEY=" + envVal})
+
+	doc := `{
+		"steps": [
+			{
+				"invariants": [
+					"clean",
+					"use ` + envVal + `"
+				]
+			}
+		],
+		"pem": "-----BEGIN RSA PRIVATE KEY-----\\nMIIEowIBAAKCAQEA1234\\n-----END RSA PRIVATE KEY-----",
+		"auth": "Bearer ` + brVal + `",
+		"openai": "` + skVal + `",
+		"gh": "` + ghVal + `",
+		"aws": "` + awsVal + `",
+		"dsn": "` + urlVal + `",
+		"bad-key": "clean",
+		"` + envVal + `_k": "ok",
+		"plain": 123
+	}`
+
+	issues, err := r.FindSecretIssues([]byte(doc))
+	if err != nil {
+		t.Fatalf("FindSecretIssues: %v", err)
+	}
+
+	got := make(map[string]string, len(issues))
+	for _, iss := range issues {
+		got[iss.Path] = iss.Rule
+		for _, secret := range []string{envVal, pemVal, "MIIEowIBAAKCAQEA1234", brVal, skVal, ghVal, awsVal, "dbpass"} {
+			if strings.Contains(iss.Path, secret) || strings.Contains(iss.Rule, secret) {
+				t.Fatalf("SecretIssue leaked secret %q: %+v", secret, iss)
+			}
+		}
+	}
+
+	want := map[string]string{
+		"$.steps[0].invariants[1]": "env_secret",
+		"$.pem":                    "static_pattern:pem_private_key",
+		"$.auth":                   "static_pattern:bearer_token",
+		"$.openai":                 "static_pattern:openai_key",
+		"$.gh":                     "static_pattern:github_token",
+		"$.aws":                    "static_pattern:aws_key",
+		"$.dsn":                    "static_pattern:url_userinfo",
+		"$.<redacted-key>":         "env_secret",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("FindSecretIssues count=%d want=%d: got=%+v", len(got), len(want), issues)
+	}
+	for p, rule := range want {
+		if got[p] != rule {
+			t.Errorf("issue[%s] = %q, want %q", p, got[p], rule)
+		}
+	}
+
+	// Nil receiver and invalid/trailing JSON errors.
+	var nilR *Redactor
+	if _, err := nilR.FindSecretIssues([]byte(`{}`)); err == nil {
+		t.Fatal("expected error for nil redactor")
+	}
+	if _, err := r.FindSecretIssues([]byte(`{"a":1}{"b":2}`)); err == nil {
+		t.Fatal("expected error for trailing JSON value")
+	}
+	if _, err := r.FindSecretIssues([]byte(`{`)); err == nil {
+		t.Fatal("expected error for invalid JSON")
+	}
+}

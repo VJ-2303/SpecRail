@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -21,7 +22,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const maxErrorBodyBytes = 16 * 1024
+const (
+	maxErrorBodyBytes  = 16 * 1024
+	maxStreamRetries   = 2
+	maxRetryAfterDelay = 10 * time.Second
+)
+
+var retryBackoffs = [maxStreamRetries]time.Duration{
+	500 * time.Millisecond,
+	1500 * time.Millisecond,
+}
 
 var (
 	reURLUserinfo = regexp.MustCompile(`://[^/@\s]+@`)
@@ -302,8 +312,9 @@ func (c *Client) MarshalRequestBody(req ChatRequest) ([]byte, error) {
 	return raw, nil
 }
 
-// StreamChat performs one streaming chat completion turn. When ctx is cancelled,
-// the live TCP socket receives shutdown(SHUT_RDWR) immediately.
+// StreamChat performs one streaming chat completion turn with bounded
+// pre-first-delta retries on transient transport errors or HTTP 429/502/503/504.
+// When ctx is cancelled, the live TCP socket receives shutdown(SHUT_RDWR) immediately.
 func (c *Client) StreamChat(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
 	payload, err := c.MarshalRequestBody(req)
 	if err != nil {
@@ -330,9 +341,30 @@ func (c *Client) StreamChat(ctx context.Context, req ChatRequest) (*ChatResponse
 		}
 	}()
 
+	start := time.Now()
+	for attempt := 0; ; attempt++ {
+		out, retryDelay, retryable, err := c.doStreamAttempt(reqCtx, payload, promptEst, req.OnDelta)
+		if err == nil {
+			out.Latency = time.Since(start)
+			return out, nil
+		}
+		if !retryable || attempt >= maxStreamRetries || reqCtx.Err() != nil {
+			return nil, err
+		}
+		if retryDelay <= 0 {
+			retryDelay = retryBackoffs[attempt]
+		}
+		if waitErr := waitRetryDelay(reqCtx, retryDelay); waitErr != nil {
+			return nil, fmt.Errorf("inference stream cancelled: %w", waitErr)
+		}
+		tracker.clear()
+	}
+}
+
+func (c *Client) doStreamAttempt(reqCtx context.Context, payload []byte, promptEst int, onDelta func(StreamDelta)) (out *ChatResponse, retryDelay time.Duration, retryable bool, err error) {
 	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return nil, fmt.Errorf("build inference request: %w", err)
+		return nil, 0, false, fmt.Errorf("build inference request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream")
@@ -340,13 +372,12 @@ func (c *Client) StreamChat(ctx context.Context, req ChatRequest) (*ChatResponse
 		httpReq.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 	}
 
-	start := time.Now()
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
 		if reqCtx.Err() != nil {
-			return nil, fmt.Errorf("inference stream cancelled: %w", reqCtx.Err())
+			return nil, 0, false, fmt.Errorf("inference stream cancelled: %w", reqCtx.Err())
 		}
-		return nil, fmt.Errorf("send inference request: %s", redactSecret(err.Error(), c.cfg.APIKey))
+		return nil, 0, isTransientTransportError(err), fmt.Errorf("send inference request: %s", redactSecret(err.Error(), c.cfg.APIKey))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -361,22 +392,118 @@ func (c *Client) StreamChat(ctx context.Context, req ChatRequest) (*ChatResponse
 				body = fmt.Sprintf("%s (truncated reading error body: %s)", body, readMsg)
 			}
 		}
-		return nil, &APIError{
+		apiErr := &APIError{
 			StatusCode: resp.StatusCode,
 			Endpoint:   redactSecret(c.endpoint, c.cfg.APIKey),
 			Body:       body,
 		}
+		if isRetryableStatus(resp.StatusCode) {
+			if d, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
+				return nil, d, true, apiErr
+			}
+			return nil, 0, true, apiErr
+		}
+		return nil, 0, false, apiErr
 	}
 
-	out, err := parseSSEStream(resp.Body, promptEst, req.OnDelta)
+	sawDelta := false
+	wrappedOnDelta := func(d StreamDelta) {
+		sawDelta = true
+		if onDelta != nil {
+			onDelta(d)
+		}
+	}
+	out, err = parseSSEStream(resp.Body, promptEst, wrappedOnDelta)
 	if err != nil {
 		if reqCtx.Err() != nil {
-			return nil, fmt.Errorf("inference stream cancelled: %w", reqCtx.Err())
+			return nil, 0, false, fmt.Errorf("inference stream cancelled: %w", reqCtx.Err())
 		}
-		return nil, fmt.Errorf("%s", redactSecret(err.Error(), c.cfg.APIKey))
+		canRetry := !sawDelta && isTransientTransportError(err)
+		return nil, 0, canRetry, fmt.Errorf("%s", redactSecret(err.Error(), c.cfg.APIKey))
 	}
-	out.Latency = time.Since(start)
-	return out, nil
+	return out, 0, false, nil
+}
+
+func isRetryableStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func parseRetryAfter(val string, now time.Time) (time.Duration, bool) {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(val); err == nil {
+		if secs < 0 {
+			return 0, false
+		}
+		return min(time.Duration(secs)*time.Second, maxRetryAfterDelay), true
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		d := max(t.Sub(now), 0)
+		return min(d, maxRetryAfterDelay), true
+	}
+	return 0, false
+}
+
+func isTransientTransportError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	for _, errno := range []syscall.Errno{
+		syscall.ECONNREFUSED,
+		syscall.ECONNRESET,
+		syscall.ECONNABORTED,
+		syscall.EPIPE,
+		syscall.ETIMEDOUT,
+		syscall.ENETUNREACH,
+		syscall.EHOSTUNREACH,
+	} {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return dnsErr.Temporary()
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return netErr.Timeout()
+	}
+	return false
+}
+
+func waitRetryDelay(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	select {
+	case <-timer.C:
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Probe verifies endpoint streaming and flat tool-call response handling for

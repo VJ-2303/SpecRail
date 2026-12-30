@@ -158,10 +158,11 @@ type seenCall struct {
 // triggers, or ctx is cancelled.
 //
 // On a brand-new verify failure (errRepeatCount == 1), the warm KV-cached
-// transcript is preserved and reasoning effort escalates to RetryEffort so the
-// model repairs the failure in-context without re-reading the repository.
+// transcript and pinned reasoning effort are preserved so the model repairs the
+// failure in-context without re-reading the repository or flipping effort.
 // A fresh-context Ralph reset runs when the same normalized error_hash repeats
-// twice, on idle/explore/length stalls, or on no_change resets.
+// twice, on idle/explore/length stalls, or on no_change resets, escalating
+// subsequent warm sessions to RetryEffort.
 func (l *Loop) RunStep(ctx context.Context) StepResult {
 	var result StepResult
 	st := &stepState{
@@ -213,11 +214,11 @@ func (l *Loop) buildAttemptBrief(ctx context.Context, st *stepState) string {
 		return BuildStepBriefWithContext(l.cfg.Step, l.cfg.FileList, l.cfg.ContextItems, defaultBriefMaxFiles, l.redactText(l.cfg.InitialErrorTail), initDiff)
 	}
 	dir := l.cfg.Router.WorktreeRoot.Dir()
-	diffStat, dsErr := workspace.DiffStatVsHead(ctx, dir)
+	diffStat, dsErr := workspace.DiffStatVsHeadWithUntracked(ctx, dir, l.cfg.Router.isExcludedFromDiff)
 	if dsErr != nil {
 		diffStat = fmt.Sprintf("[diff stat unavailable: %v]", dsErr)
 	} else {
-		diffStat = l.sanitizeDiffStat(diffStat)
+		diffStat = l.redactText(diffStat)
 	}
 	var currentDiff string
 	if st.useInitialDiff {
@@ -225,7 +226,7 @@ func (l *Loop) buildAttemptBrief(ctx context.Context, st *stepState) string {
 		st.useInitialDiff = false
 	} else {
 		var dErr error
-		currentDiff, dErr = workspace.DiffVsHead(ctx, dir, "", false, true)
+		currentDiff, dErr = workspace.DiffVsHeadFiltered(ctx, dir, "", false, true, l.cfg.Router.isExcludedFromDiff)
 		if dErr != nil {
 			currentDiff = fmt.Sprintf("[diff unavailable: %v]", dErr)
 		}
@@ -243,23 +244,11 @@ func (l *Loop) sanitizeDiff(diff string) string {
 	return l.redactText(diff)
 }
 
-func (l *Loop) sanitizeDiffStat(stat string) string {
-	stat = workspace.StripExcludedDiffStatFunc(stat, l.cfg.Router.isExcludedFromDiff)
-	return l.redactText(stat)
-}
-
 func (l *Loop) redactText(s string) string {
 	if l.cfg.Redact != nil {
 		return l.cfg.Redact(s)
 	}
 	return s
-}
-
-func (l *Loop) currentEffort(st *stepState) inference.ReasoningEffort {
-	if st.attemptNum > 1 {
-		return l.cfg.RetryEffort
-	}
-	return l.cfg.Attempt1Effort
 }
 
 func (l *Loop) recordAttemptFinish(st *stepState, rec AttemptRecord, result *StepResult) {
@@ -276,21 +265,21 @@ func (l *Loop) recordAttemptFinish(st *stepState, rec AttemptRecord, result *Ste
 	}
 }
 
-func (l *Loop) startAttempt(st *stepState) (inference.ReasoningEffort, AttemptRecord) {
+func (l *Loop) startAttemptWithEffort(st *stepState, effort inference.ReasoningEffort) AttemptRecord {
 	st.attemptNum++
-	effort := l.currentEffort(st)
 	if l.cfg.OnAttemptStart != nil {
 		l.cfg.OnAttemptStart(st.attemptNum, effort)
 	}
-	return effort, AttemptRecord{
+	return AttemptRecord{
 		AttemptNum: st.attemptNum,
 		Effort:     effort,
 		StartedAt:  time.Now().UTC(),
 	}
 }
 
-// runWarmSession runs one KV-cached conversation. Returning a non-empty termOutcome
-// terminates RunStep; returning "" requests a fresh-context Ralph reset.
+// runWarmSession runs one KV-cached conversation with reasoning effort pinned
+// for the entire session. Returning a non-empty termOutcome terminates RunStep;
+// returning "" requests a fresh-context Ralph reset.
 func (l *Loop) runWarmSession(
 	ctx context.Context,
 	st *stepState,
@@ -298,7 +287,11 @@ func (l *Loop) runWarmSession(
 	triggerBudget, targetBudget int,
 	result *StepResult,
 ) (termOutcome verifier.Outcome, termReason string, termBlocked *BlockedSignal) {
-	effort, rec := l.startAttempt(st)
+	effort := l.cfg.RetryEffort
+	if st.attemptNum == 0 {
+		effort = l.cfg.Attempt1Effort
+	}
+	rec := l.startAttemptWithEffort(st, effort)
 	finishAndReturn := func(outcome verifier.Outcome, reason string, blocked *BlockedSignal) (verifier.Outcome, string, *BlockedSignal) {
 		rec.Outcome = outcome
 		rec.PauseReason = reason
@@ -373,8 +366,8 @@ func (l *Loop) runWarmSession(
 			if st.errRepeatCount >= 2 {
 				return false, true, "", ""
 			}
-			// Keep warm KV-cached transcript on distinct failures; escalate effort in-place.
-			effort, rec = l.startAttempt(st)
+			// Keep warm KV-cached transcript and pinned effort on distinct failures.
+			rec = l.startAttemptWithEffort(st, effort)
 			attemptTurn = 0
 			idleTurns = 0
 			exploreTurns = 0

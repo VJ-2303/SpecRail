@@ -120,6 +120,12 @@ func Default() *Config {
 	}
 }
 
+const missingConfigHint = `schema_version = 1
+
+[inference]
+base_url = "http://127.0.0.1:8000/v1"
+model_id = "<your-model-id>"`
+
 // Load reads, strictly decodes, and validates config.toml at path. When
 // repoRoot is non-empty, Load resolves symlinks on both paths and refuses any
 // config that resolves inside the target repository with ErrConfigInsideRepo.
@@ -143,6 +149,9 @@ func Load(path, repoRoot string) (*Config, error) {
 
 	data, err := os.ReadFile(path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("config: read %q: %w\ncreate %s with:\n%s", path, err, path, missingConfigHint)
+		}
 		return nil, fmt.Errorf("config: read %q: %w", path, err)
 	}
 	if len(bytes.TrimSpace(data)) == 0 {

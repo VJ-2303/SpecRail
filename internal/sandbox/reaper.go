@@ -1,13 +1,13 @@
 package sandbox
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os/exec"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -24,8 +24,12 @@ const (
 
 type limitedBuffer struct {
 	mu        sync.Mutex
-	buf       bytes.Buffer
-	limit     int
+	head      []byte
+	headLimit int
+	tail      []byte
+	tailLimit int
+	tailPos   int
+	tailLen   int
 	truncated bool
 }
 
@@ -33,7 +37,12 @@ func newLimitedBuffer(limit int) *limitedBuffer {
 	if limit <= 0 {
 		limit = DefaultMaxOutputBytes
 	}
-	return &limitedBuffer{limit: limit}
+	headLimit := limit / 4
+	tailLimit := limit - headLimit
+	return &limitedBuffer{
+		headLimit: headLimit,
+		tailLimit: tailLimit,
+	}
 }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
@@ -41,27 +50,67 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	defer b.mu.Unlock()
 
 	origLen := len(p)
-	remaining := b.limit - b.buf.Len()
-	if remaining <= 0 {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if rem := b.headLimit - len(b.head); rem > 0 {
+		take := min(rem, len(p))
+		b.head = append(b.head, p[:take]...)
+		p = p[take:]
+	}
+	if len(p) == 0 {
+		return origLen, nil
+	}
+	if b.tailLimit <= 0 {
 		b.truncated = true
 		return origLen, nil
 	}
-	if len(p) > remaining {
-		b.buf.Write(p[:remaining])
-		b.truncated = true
+	if len(b.tail) < b.tailLimit {
+		rem := b.tailLimit - len(b.tail)
+		take := min(rem, len(p))
+		b.tail = append(b.tail, p[:take]...)
+		b.tailLen = len(b.tail)
+		p = p[take:]
+		if len(p) == 0 {
+			return origLen, nil
+		}
+		b.tailPos = 0
+	}
+	b.truncated = true
+	if len(p) >= b.tailLimit {
+		copy(b.tail, p[len(p)-b.tailLimit:])
+		b.tailPos = 0
+		b.tailLen = b.tailLimit
 		return origLen, nil
 	}
-	b.buf.Write(p)
+	first := min(b.tailLimit-b.tailPos, len(p))
+	copy(b.tail[b.tailPos:], p[:first])
+	if first < len(p) {
+		copy(b.tail, p[first:])
+	}
+	b.tailPos = (b.tailPos + len(p)) % b.tailLimit
 	return origLen, nil
 }
 
 func (b *limitedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+
+	var out strings.Builder
+	out.Grow(len(b.head) + b.tailLen + len(truncMarker))
+	out.Write(b.head)
 	if b.truncated {
-		return b.buf.String() + truncMarker
+		out.WriteString(truncMarker)
 	}
-	return b.buf.String()
+	if b.tailLen > 0 {
+		if !b.truncated || b.tailPos == 0 {
+			out.Write(b.tail[:b.tailLen])
+		} else {
+			out.Write(b.tail[b.tailPos:])
+			out.Write(b.tail[:b.tailPos])
+		}
+	}
+	return out.String()
 }
 
 type startRequest struct {

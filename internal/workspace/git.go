@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,7 +13,12 @@ import (
 	"strings"
 )
 
-const maxGitStderrBytes = 8192
+const (
+	maxGitStderrBytes          = 8192
+	maxUntrackedDiffBytes      = 4 * 1024 * 1024
+	maxUntrackedDiffFiles      = 200
+	maxUntrackedLineCountBytes = 16 * 1024 * 1024
+)
 
 // HeadTriplet records the commit, tree, and parent SHAs of HEAD for 2PC verification.
 type HeadTriplet struct {
@@ -383,6 +389,13 @@ func ChangedPaths(ctx context.Context, worktreeDir string, excludePaths map[stri
 // When includeUntracked is true and staged is false, regular untracked files are appended
 // as diffs from /dev/null.
 func DiffVsHead(ctx context.Context, worktreeDir, relPath string, staged, includeUntracked bool) (string, error) {
+	return DiffVsHeadFiltered(ctx, worktreeDir, relPath, staged, includeUntracked, nil)
+}
+
+// DiffVsHeadFiltered returns a unified diff (-U3) against HEAD (or the index when staged is true).
+// When includeUntracked is true and staged is false, regular untracked files passing drop are
+// appended as diffs from /dev/null, capped at maxUntrackedDiffBytes and maxUntrackedDiffFiles.
+func DiffVsHeadFiltered(ctx context.Context, worktreeDir, relPath string, staged, includeUntracked bool, drop func(string) bool) (string, error) {
 	if relPath != "" {
 		if err := ValidateRelPath(relPath); err != nil {
 			return "", err
@@ -403,11 +416,15 @@ func DiffVsHead(ctx context.Context, worktreeDir, relPath string, staged, includ
 	if err != nil {
 		return "", err
 	}
+	tracked := string(out)
+	if drop != nil && tracked != "" {
+		tracked = StripExcludedDiffsFunc(tracked, drop)
+	}
 	var builder strings.Builder
-	builder.Write(out)
+	builder.WriteString(tracked)
 
 	if includeUntracked && !staged {
-		untracked, err := untrackedDiffs(ctx, worktreeDir, relPath)
+		untracked, err := untrackedDiffs(ctx, worktreeDir, relPath, drop)
 		if err != nil {
 			return "", err
 		}
@@ -416,10 +433,14 @@ func DiffVsHead(ctx context.Context, worktreeDir, relPath string, staged, includ
 	return builder.String(), nil
 }
 
-func untrackedDiffs(ctx context.Context, worktreeDir, filterPath string) (string, error) {
+func untrackedDiffs(ctx context.Context, worktreeDir, filterPath string, drop func(string) bool) (string, error) {
 	out, _, _, err := runGit(ctx, worktreeDir, nil, "ls-files", "-z", "--others", "--exclude-standard")
 	if err != nil {
 		return "", err
+	}
+	files := splitNul(out)
+	if len(files) == 0 {
+		return "", nil
 	}
 	root, err := OpenRoot(worktreeDir)
 	if err != nil {
@@ -427,9 +448,19 @@ func untrackedDiffs(ctx context.Context, worktreeDir, filterPath string) (string
 	}
 	defer func() { _ = root.Close() }()
 
-	var builder strings.Builder
-	for _, rel := range splitNul(out) {
+	var (
+		builder    strings.Builder
+		totalBytes int
+		fileCount  int
+	)
+	for _, rel := range files {
+		if fileCount >= maxUntrackedDiffFiles || totalBytes >= maxUntrackedDiffBytes {
+			break
+		}
 		if filterPath != "" && rel != filterPath {
+			continue
+		}
+		if IsGitInternalPath(rel) || (drop != nil && drop(rel)) {
 			continue
 		}
 		if err := ValidateRelPath(rel); err != nil {
@@ -439,11 +470,21 @@ func untrackedDiffs(ctx context.Context, worktreeDir, filterPath string) (string
 		if err != nil || !info.IsRegular {
 			continue
 		}
+		rem := maxUntrackedDiffBytes - totalBytes
+		if info.Size > int64(rem) {
+			continue
+		}
+		fileCount++
 		diffOut, _, exitCode, diffErr := runGit(ctx, worktreeDir, nil, "--literal-pathspecs", "diff", "--no-index", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", "--", "/dev/null", rel)
 		if diffErr != nil && exitCode != 1 {
 			return "", diffErr
 		}
+		if len(diffOut) > rem {
+			builder.Write(diffOut[:rem])
+			break
+		}
 		builder.Write(diffOut)
+		totalBytes += len(diffOut)
 	}
 	return builder.String(), nil
 }
@@ -456,6 +497,92 @@ func DiffStatVsHead(ctx context.Context, worktreeDir string) (string, error) {
 		return "", err
 	}
 	return string(out), nil
+}
+
+// DiffStatVsHeadWithUntracked runs DiffStatVsHead, optionally removes entries
+// matched by drop, and appends synthetic `<path> | <N> + (new file)` entries for
+// untracked regular files (skipping .git paths and drop matches).
+func DiffStatVsHeadWithUntracked(ctx context.Context, worktreeDir string, drop func(string) bool) (string, error) {
+	stat, err := DiffStatVsHead(ctx, worktreeDir)
+	if err != nil {
+		return "", err
+	}
+	if drop != nil {
+		stat = StripExcludedDiffStatFunc(stat, drop)
+	}
+	out, _, _, err := runGit(ctx, worktreeDir, nil, "ls-files", "-z", "--others", "--exclude-standard")
+	if err != nil {
+		return "", err
+	}
+	files := splitNul(out)
+	if len(files) == 0 {
+		return stat, nil
+	}
+	root, err := OpenRoot(worktreeDir)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = root.Close() }()
+
+	var extra strings.Builder
+	for _, rel := range files {
+		if IsGitInternalPath(rel) || (drop != nil && drop(rel)) {
+			continue
+		}
+		if err := ValidateRelPath(rel); err != nil {
+			continue
+		}
+		info, err := root.StatFile(rel)
+		if err != nil || !info.IsRegular {
+			continue
+		}
+		lines, err := countFileLines(root, rel)
+		if err != nil {
+			continue
+		}
+		fmt.Fprintf(&extra, " %s | %d + (new file)\n", rel, lines)
+	}
+	if extra.Len() == 0 {
+		return stat, nil
+	}
+	if stat != "" && !strings.HasSuffix(stat, "\n") {
+		return stat + "\n" + extra.String(), nil
+	}
+	return stat + extra.String(), nil
+}
+
+func countFileLines(root *Root, rel string) (int, error) {
+	f, err := root.OpenRead(rel)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = f.Close() }()
+
+	r := io.LimitReader(f, maxUntrackedLineCountBytes)
+	buf := make([]byte, 32*1024)
+	var (
+		lines    int
+		hasBytes bool
+		lastByte byte
+	)
+	for {
+		n, readErr := r.Read(buf)
+		if n > 0 {
+			hasBytes = true
+			lastByte = buf[n-1]
+			lines += bytes.Count(buf[:n], []byte{'\n'})
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return 0, readErr
+		}
+	}
+	if hasBytes && lastByte != '\n' {
+		lines++
+	}
+	return lines, nil
 }
 
 // WriteTree2PC implements Phase 1 of crash-safe 2PC Git commits:
@@ -546,7 +673,9 @@ func InspectHeadTriplet(ctx context.Context, worktreeDir string) (HeadTriplet, e
 
 // ExtractCommit materializes commitSHA into dstDir using a temporary index with
 // read-tree + checkout-index (core.symlinks=false) so repository .gitattributes
-// (export-ignore/export-subst) cannot hide or alter baseline files.
+// (export-ignore/export-subst) cannot hide or alter baseline files. Safe relative
+// symlinks (mode 120000) are then materialized via openat2; unsafe or escaping
+// targets retain their non-symlink placeholder file.
 func ExtractCommit(ctx context.Context, repoDir, commitSHA, dstDir string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -566,6 +695,52 @@ func ExtractCommit(ctx context.Context, repoDir, commitSHA, dstDir string) error
 	}
 	if _, _, _, err := runGitWithEnv(ctx, repoDir, nil, extraEnv, "-c", "core.symlinks=false", "--work-tree="+dstDir, "checkout-index", "-a", "-f"); err != nil {
 		return err
+	}
+	lsOut, _, _, err := runGitWithEnv(ctx, repoDir, nil, extraEnv, "ls-files", "-s", "-z")
+	if err != nil {
+		return err
+	}
+	var dstRoot *Root
+	defer func() {
+		if dstRoot != nil {
+			_ = dstRoot.Close()
+		}
+	}()
+	for _, entry := range splitNul(lsOut) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		meta, rel, ok := strings.Cut(entry, "\t")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if len(fields) < 3 || fields[0] != "120000" {
+			continue
+		}
+		if IsGitInternalPath(rel) || ValidateRelPath(rel) != nil {
+			continue
+		}
+		if dstRoot == nil {
+			dstRoot, err = OpenRoot(dstDir)
+			if err != nil {
+				return err
+			}
+		}
+		targetBytes, rerr := dstRoot.ReadFile(rel, 4096)
+		if rerr != nil {
+			continue
+		}
+		target := string(targetBytes)
+		if !IsSafeRelativeSymlinkTarget(rel, target) {
+			continue
+		}
+		if err := dstRoot.RemoveFile(rel); err != nil {
+			return fmt.Errorf("remove placeholder symlink %q: %w", rel, err)
+		}
+		if err := dstRoot.CreateSymlinkRel(rel, target); err != nil {
+			return fmt.Errorf("materialize symlink %q: %w", rel, err)
+		}
 	}
 	return nil
 }
@@ -620,6 +795,21 @@ func BuildSnapshot(ctx context.Context, worktreeRoot *Root, dstDir string, exclu
 	if worktreeRoot == nil {
 		return nil, fmt.Errorf("%w: nil worktree root", ErrInvalidPath)
 	}
+	files, err := ListFilesNul(ctx, worktreeRoot.Dir())
+	if err != nil {
+		return nil, err
+	}
+	return BuildSnapshotFromList(ctx, worktreeRoot, dstDir, files, excludePaths)
+}
+
+// BuildSnapshotFromList copies the given relative paths from worktreeRoot into a clean
+// snapshot directory dstDir using CopyIntoNoSync (skipping per-file and directory fsyncs),
+// skipping .git/**, excludePaths, submodule directories, and escaping/absolute symlinks
+// while preserving safe relative symlinks.
+func BuildSnapshotFromList(ctx context.Context, worktreeRoot *Root, dstDir string, files []string, excludePaths map[string]bool) (*Root, error) {
+	if worktreeRoot == nil {
+		return nil, fmt.Errorf("%w: nil worktree root", ErrInvalidPath)
+	}
 	if err := os.MkdirAll(dstDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create snapshot directory %q: %w", dstDir, err)
 	}
@@ -628,11 +818,6 @@ func BuildSnapshot(ctx context.Context, worktreeRoot *Root, dstDir string, exclu
 		return nil, err
 	}
 
-	files, err := ListFilesNul(ctx, worktreeRoot.Dir())
-	if err != nil {
-		_ = dstRoot.Close()
-		return nil, err
-	}
 	for _, rel := range files {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			_ = dstRoot.Close()
@@ -641,7 +826,7 @@ func BuildSnapshot(ctx context.Context, worktreeRoot *Root, dstDir string, exclu
 		if IsGitInternalPath(rel) || excludePaths[rel] {
 			continue
 		}
-		if err := worktreeRoot.CopyInto(dstRoot, rel); err != nil {
+		if err := worktreeRoot.CopyIntoNoSync(dstRoot, rel); err != nil {
 			if errors.Is(err, ErrNotFound) || errors.Is(err, ErrIsDir) || errors.Is(err, ErrNotRegular) {
 				// Deleted file, git submodule directory, or non-regular file (FIFO/socket).
 				continue

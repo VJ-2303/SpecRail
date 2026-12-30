@@ -2,10 +2,14 @@ package qualify
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
+	"rail/internal/inference"
 	"rail/internal/plan"
 	"rail/internal/worker"
 	"rail/internal/workspace"
@@ -74,5 +78,38 @@ func TestResolveGoBinary(t *testing.T) {
 	fi, err := os.Stat(goBin)
 	if err != nil || fi.IsDir() || fi.Mode().Perm()&0o111 == 0 {
 		t.Fatalf("resolved go binary %q is not executable: fi=%v err=%v", goBin, fi, err)
+	}
+}
+
+func TestRunEmitsProgressOnCheckEnvFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	client, err := inference.NewClient(inference.ClientConfig{
+		BaseURL: srv.URL + "/v1",
+		ModelID: "test-model",
+		Timeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var msgs []string
+	rep := Run(context.Background(), Config{
+		Client:        client,
+		ModelID:       "test-model",
+		CacheBaseDir:  t.TempDir(),
+		CacheMaxBytes: 1 << 20,
+		MaxIdleTurns:  2,
+		OnProgress: func(msg string) {
+			msgs = append(msgs, msg)
+		},
+	})
+	if rep.OK {
+		t.Fatalf("expected failing report against 503 endpoint, got %+v", rep)
+	}
+	if len(msgs) == 0 || !strings.Contains(msgs[0], "probing") {
+		t.Fatalf("expected OnProgress milestone, got %v", msgs)
 	}
 }

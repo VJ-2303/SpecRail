@@ -44,6 +44,7 @@ Minimal valid skeleton (all keys below are required; `interfaces`/`invariants` m
 - Use **1–3 coarse steps**. The 30B–35B local worker handles multi-file implementation and unit tests autonomously.
 - Optional per-step fields: `protected_globs` (overrides `writable_globs`), `regression_cmd` (broader suite run after `verify_cmd` passes), `env` (toolchain vars; may reference `$RAIL_CACHE`; never set `PATH`, `HOME`, `TMPDIR`, `LD_*`, `XDG_*`, `RAIL_*`, or secrets), and `oracle_tests` (max 300–800 tokens, 2–5 high-signal assertions **only** when subtle math, concurrency, or security invariants could be reward-hacked).
 - Never use `writable_globs: ["**/*"]`, never pass `sh -c` shell strings, never embed secrets, and never put implementation code bodies in `plan.json`.
+- Tip: in `oracle_tests`, construct dummy `Bearer` headers dynamically (e.g., `"Bearer " + tok`) so secret scanning never rejects test fixtures.
 
 ## Step 4: Run Blocking CLI & Dispatch by Exit Code
 Execute:
@@ -52,9 +53,9 @@ Execute:
 
 | Exit Code | Meaning | Required Action |
 | :--- | :--- | :--- |
-| `0` | Succeeded & committed to branch | Read `stdout` JSON summary and report the branch + committed SHAs. **Do not** re-run tests or call `inspect`. |
+| `0` | Succeeded & committed to branch | Read `stdout` JSON summary and report branch `rail/<run_id>` + committed SHAs (your checkout is untouched). **Do not** re-run tests or call `inspect`. |
 | `2` | Paused (needs planner input) | Read `references/escalation-protocol.md`. Parse the 1.5K–4K escalation packet in `stdout` first (includes `active_step_index`, `writable_globs`, `protected_globs`, `interfaces`, `oracle_paths`, diff, and error tail). Call `rail inspect <run_id>` only if a needed snippet is missing. Update the plan and run `rail resume <run_id> --plan <updated.json> --json --wall-budget 100s` **at most once**, or finish directly if <15 lines remain. |
 | `3` | Invalid plan / preflight error | Fix every reported validation error in `plan.json` and re-run `rail run` once. |
 | `4` | Infra / sandbox / dirty checkout | Stop delegation and report the environment blocker to the user. |
-| `5` | Hit `--wall-budget` / `--max-steps` | Progress is checkpointed. Run `rail resume <run_id> --json --wall-budget 100s` to continue. |
+| `5` | Hit `--wall-budget` / `--max-steps` / `step_budget_exceeded` | Progress is checkpointed. Run `rail resume <run_id> --json --wall-budget 100s` (or add `--extend-budget 300` when `pause_reason == "step_budget_exceeded"`). |
 | `130` | Interrupted (`SIGINT`) | Stop and report checkpoint state cleanly; do not auto-retry. |

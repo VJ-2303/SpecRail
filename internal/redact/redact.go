@@ -8,8 +8,16 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 )
+
+// SecretIssue identifies a secret detected in a JSON document by JSONPath and
+// rule class without ever echoing the secret value itself.
+type SecretIssue struct {
+	Path string
+	Rule string
+}
 
 // Replacement is the marker substituted for every redacted secret. It is
 // deliberately free of JSON-significant characters so replacing it inside a
@@ -21,34 +29,41 @@ const Replacement = "[REDACTED]"
 var envKeyPattern = regexp.MustCompile(`(?i)(KEY|TOKEN|SECRET|PASS|AUTH|CRED|COOKIE|DSN|PRIVATE)`)
 
 type staticPattern struct {
+	name string
 	re   *regexp.Regexp
 	repl string
 }
 
 var staticPatterns = []staticPattern{
 	{
+		name: "pem_private_key",
 		// PEM private key blocks (RSA, EC, OPENSSH, ENCRYPTED, PKCS#8, ...),
 		// including truncated blocks with no -----END ...----- trailer.
 		re:   regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|.*)`),
 		repl: Replacement,
 	},
 	{
+		name: "bearer_token",
 		re:   regexp.MustCompile(`(?i)\b(Bearer[ \t]+)([A-Za-z0-9._~+/=-]+)`),
 		repl: "${1}" + Replacement,
 	},
 	{
+		name: "openai_key",
 		re:   regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}`),
 		repl: Replacement,
 	},
 	{
+		name: "github_token",
 		re:   regexp.MustCompile(`\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{20,}`),
 		repl: Replacement,
 	},
 	{
+		name: "aws_key",
 		re:   regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}`),
 		repl: Replacement,
 	},
 	{
+		name: "url_userinfo",
 		re:   regexp.MustCompile(`(://)([^/\s:@"'<>]+(?::[^/\s@"'<>]*)?)@`),
 		repl: "${1}" + Replacement + "@",
 	},
@@ -210,13 +225,7 @@ func (r *Redactor) RedactBytes(b []byte) []byte {
 	return []byte(r.RedactString(string(b)))
 }
 
-// RedactJSON decodes raw JSON, redacts every string value (and key if it
-// contains a secret) value-by-value, and re-marshals it so the output is
-// guaranteed to be valid JSON. Numbers are preserved via json.Number.
-func (r *Redactor) RedactJSON(raw []byte) ([]byte, error) {
-	if r == nil {
-		return nil, errors.New("redact: nil redactor")
-	}
+func decodeSingleJSON(raw []byte) (any, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var value any
@@ -230,11 +239,113 @@ func (r *Redactor) RedactJSON(raw []byte) ([]byte, error) {
 		}
 		return nil, fmt.Errorf("redact: trailing data after JSON: %w", err)
 	}
-	out, err := json.Marshal(r.redactJSONValue(value))
+	return value, nil
+}
+
+// RedactJSON decodes raw JSON, redacts every string value (and key if it
+// contains a secret) value-by-value, and re-marshals it without HTML-escaping
+// '<', '>', or '&' so the output is guaranteed to be valid JSON. Numbers are
+// preserved via json.Number.
+func (r *Redactor) RedactJSON(raw []byte) ([]byte, error) {
+	if r == nil {
+		return nil, errors.New("redact: nil redactor")
+	}
+	value, err := decodeSingleJSON(raw)
 	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(r.redactJSONValue(value)); err != nil {
 		return nil, fmt.Errorf("redact: marshal JSON: %w", err)
 	}
-	return out, nil
+	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
+}
+
+// FindSecretIssues decodes raw JSON value-by-value and reports exact JSONPath(s)
+// and rule class ("env_secret" or "static_pattern:<name>") for any detected
+// secrets without ever echoing the secret value itself.
+func (r *Redactor) FindSecretIssues(raw []byte) ([]SecretIssue, error) {
+	if r == nil {
+		return nil, errors.New("redact: nil redactor")
+	}
+	value, err := decodeSingleJSON(raw)
+	if err != nil {
+		return nil, err
+	}
+	var issues []SecretIssue
+	r.collectSecretIssues("$", value, &issues)
+	return issues, nil
+}
+
+func (r *Redactor) collectSecretIssues(jsonPath string, v any, issues *[]SecretIssue) {
+	switch x := v.(type) {
+	case string:
+		for _, rule := range r.findStringRules(x) {
+			*issues = append(*issues, SecretIssue{Path: jsonPath, Rule: rule})
+		}
+	case []any:
+		for i, elem := range x {
+			r.collectSecretIssues(fmt.Sprintf("%s[%d]", jsonPath, i), elem, issues)
+		}
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			keyRules := r.findStringRules(k)
+			var childPath string
+			if len(keyRules) > 0 {
+				childPath = jsonPath + ".<redacted-key>"
+				for _, rule := range keyRules {
+					*issues = append(*issues, SecretIssue{Path: childPath, Rule: rule})
+				}
+			} else if isSimpleJSONKey(k) {
+				childPath = jsonPath + "." + k
+			} else {
+				childPath = fmt.Sprintf("%s[%q]", jsonPath, k)
+			}
+			r.collectSecretIssues(childPath, x[k], issues)
+		}
+	}
+}
+
+func (r *Redactor) findStringRules(s string) []string {
+	if s == "" {
+		return nil
+	}
+	var rules []string
+	afterLit := r.replaceLiterals(s)
+	if afterLit != s {
+		rules = append(rules, "env_secret")
+	}
+	for _, p := range staticPatterns {
+		if p.re.MatchString(afterLit) {
+			rules = append(rules, "static_pattern:"+p.name)
+		}
+	}
+	return rules
+}
+
+func isSimpleJSONKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *Redactor) redactJSONValue(v any) any {

@@ -270,15 +270,26 @@ func (tr *ToolRouter) toolDiff(ctx context.Context, raw string) ToolOutput {
 			return ToolOutput{Content: msg}
 		}
 	}
-	diff, err := workspace.DiffVsHead(ctx, tr.WorktreeRoot.Dir(), relPath, args.Staged, !args.Staged)
+	diff, err := workspace.DiffVsHeadFiltered(ctx, tr.WorktreeRoot.Dir(), relPath, args.Staged, !args.Staged, tr.isExcludedFromDiff)
 	if err != nil {
 		return ToolOutput{Content: "error: diff failed: " + err.Error()}
 	}
+	// DiffVsHeadFiltered only filters untracked files; tracked diffs still need section stripping.
 	diff = workspace.StripExcludedDiffsFunc(diff, tr.isExcludedFromDiff)
 	if strings.TrimSpace(diff) == "" {
 		return ToolOutput{Content: "(no diff)", OK: true}
 	}
-	diff = verifier.TruncateUTF8Prefix(diff, maxDiffOutputBytes, "\n... [diff truncated]")
+	if len(diff) > maxDiffOutputBytes {
+		const suffix = "\n... [diff truncated]"
+		var header string
+		if !args.Staged && relPath == "" {
+			if stat, serr := workspace.DiffStatVsHeadWithUntracked(ctx, tr.WorktreeRoot.Dir(), tr.isExcludedFromDiff); serr == nil && strings.TrimSpace(stat) != "" {
+				header = verifier.TruncateUTF8Prefix(strings.TrimSpace(stat), maxBriefDiffStatBytes, "\n... [diff stat truncated]") + "\n\n"
+			}
+		}
+		diffBudget := max(maxDiffOutputBytes-len(header), len(suffix)+1)
+		diff = header + verifier.TruncateUTF8Prefix(diff, diffBudget, suffix)
+	}
 	return ToolOutput{Content: diff, OK: true}
 }
 
@@ -322,7 +333,10 @@ func (tr *ToolRouter) toolRead(raw string) ToolOutput {
 	fmt.Fprintf(&b, "%s | lines %d-%d/%d | eol=%s | eof_newline=%t",
 		clean, res.StartLine, res.EndLine, res.TotalLines, res.LineEnding, res.EOFNewline)
 	if res.Truncated {
-		b.WriteString(" | truncated=true")
+		fmt.Fprintf(&b, " | truncated=true | next_start_line=%d", res.EndLine+1)
+	}
+	if res.EndLine == 0 && res.TotalLines > 0 {
+		b.WriteString(" (start_line exceeds total_lines)")
 	}
 	b.WriteByte('\n')
 	if res.Content != "" {
@@ -581,6 +595,9 @@ func resolveIndentFallback(i int, clean string, fileLines []indexedLine, normali
 		}
 		mode, delta, ok := computeUniformIndentDelta(fileLines, mIdx, oldLines)
 		if !ok {
+			if isTrailingWhitespaceOnlyMismatch(fileLines, mIdx, oldLines) {
+				return editSpan{}, fmt.Sprintf("error: edit[%d].old_text not found in %s: trailing whitespace mismatch — copy exact whitespace shown below:\n%s", i, clean, block)
+			}
 			return editSpan{}, mismatchErr
 		}
 		adjustedNew, ok := applyIndentDelta(newTarget, mode, delta)
@@ -686,7 +703,7 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 			"--json",
 			"--no-config",
 			"--hidden",
-			fmt.Sprintf("--max-count=%d", maxSearchPerFile),
+			fmt.Sprintf("--max-count=%d", maxSearchPerFile+1),
 			fmt.Sprintf("--max-columns=%d", maxSearchColumns),
 		}
 	}
@@ -761,6 +778,8 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 	count := 0
 	bytesRead := 0
 	truncated := false
+	perFileCount := make(map[string]int)
+	moreNoted := make(map[string]bool)
 	var readErr error
 	br := bufio.NewReaderSize(stdoutPipe, 32*1024)
 
@@ -797,6 +816,17 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 				// Skip non-UTF8 matches emitted under lines.bytes cleanly.
 				if env.Data.Lines.Bytes == "" && env.Data.Path.Text != "" {
 					p := path.Clean(strings.TrimPrefix(env.Data.Path.Text, "./"))
+					if tr.isForbiddenReadPath(p) != "" {
+						continue
+					}
+					perFileCount[p]++
+					if perFileCount[p] > maxSearchPerFile {
+						if !moreNoted[p] {
+							moreNoted[p] = true
+							fmt.Fprintf(&out, "... (+more matches in %s)\n", p)
+						}
+						continue
+					}
 					text := strings.TrimRight(env.Data.Lines.Text, "\r\n")
 					if multiline {
 						text = verifier.TruncateUTF8Prefix(text, maxMultilineMatchBytes, "...")

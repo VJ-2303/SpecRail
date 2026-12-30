@@ -10,14 +10,18 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
+	"rail/internal/config"
 	"rail/internal/inference"
 	"rail/internal/plan"
 	"rail/internal/redact"
+	"rail/internal/sandbox"
 	"rail/internal/store"
 	"rail/internal/verifier"
 	"rail/internal/worker"
+	"rail/internal/workspace"
 )
 
 func TestSchemaCommand(t *testing.T) {
@@ -58,6 +62,7 @@ func TestEscalationPacketBoundedAndRedacted(t *testing.T) {
 			{AttemptNum: 1, Effort: "high", Outcome: "failed", Hypothesis: "try 1", ErrorHash: "abcdef1234567890"},
 		},
 		nil,
+		45*time.Second,
 		red,
 	)
 
@@ -75,7 +80,7 @@ func TestEscalationPacketBoundedAndRedacted(t *testing.T) {
 	if err := jsonv2.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("escalation packet is not valid JSON: %v", err)
 	}
-	if !strings.HasPrefix(decoded.NextCmd, "rail resume run_abc --plan ") {
+	if !strings.HasPrefix(decoded.NextCmd, "rail resume run_abc --plan ") || !strings.Contains(decoded.NextCmd, "--wall-budget 45s") {
 		t.Fatalf("unexpected next_cmd: %s", decoded.NextCmd)
 	}
 }
@@ -116,23 +121,12 @@ func TestRecoverStartupMarksInterrupted(t *testing.T) {
 
 func TestRunCommand_InvalidPlanExitCode3(t *testing.T) {
 	tmp := t.TempDir()
+	// Intentionally leave XDG_CONFIG_HOME without config.toml to verify
+	// invalid/missing plans fail with exit 3 even on unconfigured hosts.
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "cfg"))
 	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, "state"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, "cache"))
 
-	cfgDir := filepath.Join(tmp, "cfg", "rail")
-	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	cfgTOML := `
-schema_version = 1
-[inference]
-base_url = "http://127.0.0.1:8000/v1"
-model_id = "test-model"
-`
-	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(cfgTOML), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	badPlan := filepath.Join(tmp, "bad.json")
 	if err := os.WriteFile(badPlan, []byte(`{"schema_version":99}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -145,6 +139,13 @@ model_id = "test-model"
 	}
 	if !strings.Contains(out.String(), "unsupported_version") {
 		t.Fatalf("expected batched validation errors, got: %s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = ExecuteIO([]string{"run", filepath.Join(tmp, "missing.json"), "--json"}, &out, &errBuf)
+	if code != ExitInvalidPlan {
+		t.Fatalf("expected exit 3 for missing plan, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
 	}
 }
 
@@ -350,6 +351,7 @@ func TestEscalationPacketStripsThinkTags(t *testing.T) {
 			Evidence:  "<think>secret scratch</think>spec conflict",
 			Attempted: []string{"<think>hidden</think>checked file"},
 		},
+		100*time.Second,
 		red,
 	)
 	raw, err := marshalBoundedJSONWithExit(pkt, ExitPaused, red)
@@ -396,6 +398,11 @@ model_id = "test-model"
 	}
 	if !strings.Contains(out.String(), "inference_probe") || !strings.Contains(out.String(), "UNSET_CUSTOM_RAIL_KEY_TEST") {
 		t.Fatalf("expected inference_probe failure mentioning missing env var, got: %s", out.String())
+	}
+	for _, want := range []string{"host_tools", "config_file", "sqlite_version"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("check-env output missing check %q: %s", want, out.String())
+		}
 	}
 }
 
@@ -502,8 +509,8 @@ func TestRecoverStartup_RootCommitCorruptMissingAndMismatch(t *testing.T) {
 		t.Fatalf("recoverStartup(corrupt): %v", err)
 	}
 	gotCorrupt, _ := db.GetRun(ctx, "run_corrupt")
-	if gotCorrupt.Status != store.RunStatusPaused || gotCorrupt.PauseReason == nil || *gotCorrupt.PauseReason != pauseReasonReconciliationMismatch {
-		t.Fatalf("expected %s for corrupt pending_commit_json, got %+v", pauseReasonReconciliationMismatch, gotCorrupt)
+	if gotCorrupt.Status != store.RunStatusPaused || gotCorrupt.PauseReason == nil || *gotCorrupt.PauseReason != verifier.PauseReconciliationMismatch {
+		t.Fatalf("expected %s for corrupt pending_commit_json, got %+v", verifier.PauseReconciliationMismatch, gotCorrupt)
 	}
 
 	// 3. Missing worktree -> paused/reconciliation_mismatch.
@@ -523,8 +530,8 @@ func TestRecoverStartup_RootCommitCorruptMissingAndMismatch(t *testing.T) {
 		t.Fatalf("recoverStartup(missing wt): %v", err)
 	}
 	gotMissing, _ := db.GetRun(ctx, "run_missing_wt")
-	if gotMissing.Status != store.RunStatusPaused || gotMissing.PauseReason == nil || *gotMissing.PauseReason != pauseReasonReconciliationMismatch {
-		t.Fatalf("expected %s for missing worktree, got %+v", pauseReasonReconciliationMismatch, gotMissing)
+	if gotMissing.Status != store.RunStatusPaused || gotMissing.PauseReason == nil || *gotMissing.PauseReason != verifier.PauseReconciliationMismatch {
+		t.Fatalf("expected %s for missing worktree, got %+v", verifier.PauseReconciliationMismatch, gotMissing)
 	}
 }
 
@@ -579,7 +586,7 @@ func TestBuildEscalationPacketLedgerSingleLineAndNewest(t *testing.T) {
 			ErrorHash:  "0123456789abcdef",
 		})
 	}
-	pkt := buildEscalationPacket("run_1", 1, 0, step, 12, "xhigh", "max_attempts_exhausted", "", "", nil, nil, "", "", attempts, nil, red)
+	pkt := buildEscalationPacket("run_1", 1, 0, step, 12, "xhigh", "max_attempts_exhausted", "", "", nil, nil, "", "", attempts, nil, 100*time.Second, red)
 	if len(pkt.AttemptLedger) == 0 {
 		t.Fatal("expected non-empty AttemptLedger")
 	}
@@ -614,6 +621,399 @@ func TestFilterRelevantFiles_PrioritizesWritableAndCapsProtected(t *testing.T) {
 	}
 	if got[0] != "docs/note.md" || got[1] != "src/parser.py" {
 		t.Fatalf("expected priority files first, got %v", got[:2])
+	}
+}
+
+func TestKongParseErrorJSON(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	code := ExecuteIO([]string{"run", "--bogus-flag", "--json"}, &out, &errBuf)
+	if code != ExitInvalidPlan {
+		t.Fatalf("expected exit 3, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	var sum RunSummary
+	if err := jsonv2.Unmarshal(out.Bytes(), &sum); err != nil {
+		t.Fatalf("expected JSON RunSummary on stdout, got %q: %v", out.String(), err)
+	}
+	if sum.Status != "invalid_args" || sum.ExitCode != ExitInvalidPlan || len(sum.Errors) == 0 {
+		t.Fatalf("unexpected invalid_args summary: %+v", sum)
+	}
+}
+
+func TestInspectEmptyEnvDoesNotCreateDB(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "cfg"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, "state"))
+	dbPath := filepath.Join(tmp, "state", "rail", "state.db")
+
+	var out, errBuf bytes.Buffer
+	code := ExecuteIO([]string{"inspect", "--json"}, &out, &errBuf)
+	if code != ExitInvalidPlan {
+		t.Fatalf("expected exit 3, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"not_found"`) {
+		t.Fatalf("expected not_found status, got %s", out.String())
+	}
+	if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+		t.Fatalf("inspect must not create state.db on empty env; stat err=%v", err)
+	}
+}
+
+func TestInspectListAndStepDisambiguationAndUsage(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "cfg"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, "state"))
+	stateDir := filepath.Join(tmp, "state", "rail")
+	db, err := store.Open(filepath.Join(stateDir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	ctx := context.Background()
+	base := strings.Repeat("a", 40)
+	sha0 := strings.Repeat("b", 40)
+	pr := "max_attempts_exhausted"
+	ps := "failed step 1"
+	if err := db.CreateRun(ctx, store.Run{
+		RunID: "run_insp", RequestID: "req_insp", PlanDigest: "d", RepoRoot: tmp,
+		BranchName: "rail/run_insp", BaseCommit: base, CurrentCommit: sha0,
+		CurrentRevision: 2, ActiveStepIndex: 1, Status: store.RunStatusPaused,
+		PauseReason: &pr, PauseSummary: &ps,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rev1, err := db.InsertPlanRevision(ctx, "run_insp", 1, "{}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev2, err := db.InsertPlanRevision(ctx, "run_insp", 2, "{}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk0 := "run_insp:" + itoa64(rev1) + ":0"
+	pk1 := "run_insp:" + itoa64(rev2) + ":1"
+	if err := db.UpsertStepState(ctx, store.StepState{
+		StepPK: pk0, RunID: "run_insp", RevisionID: rev1, StepIndex: 0, StepID: "s0",
+		AssignmentHash: "ah0", Status: store.StepStatusCompleted, AcceptedCommit: &sha0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertStepState(ctx, store.StepState{
+		StepPK: pk1, RunID: "run_insp", RevisionID: rev2, StepIndex: 1, StepID: "s1",
+		AssignmentHash: "ah1", Status: store.StepStatusActive, FailedAttempts: 1, ActiveElapsedS: 14.2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	diff0 := filepath.Join(tmp, "s0.diff")
+	diff1 := filepath.Join(tmp, "s1.diff")
+	if err := os.WriteFile(diff0, []byte("+from step 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(diff1, []byte("+from step 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RecordAttempt(ctx, store.Attempt{
+		AttemptID: "att_0", RunID: "run_insp", StepPK: pk0, AssignmentHash: "ah0",
+		AttemptNum: 1, ReasoningEffort: "high", Outcome: store.OutcomePassed, DiffPath: &diff0, TurnsUsed: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RecordAttempt(ctx, store.Attempt{
+		AttemptID: "att_1", RunID: "run_insp", StepPK: pk1, AssignmentHash: "ah1",
+		AttemptNum: 1, ReasoningEffort: "high", Outcome: store.OutcomeFailed, DiffPath: &diff1, TurnsUsed: 3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.RecordUsageEvent(ctx, store.UsageEvent{
+		RunID: "run_insp", AttemptID: "att_0", TurnNum: 1,
+		PromptTokens: 1000, CachedTokens: 500, CompletionTokens: 200, ReasoningTokens: 50,
+		UsageSource: store.UsageSourceServer, LatencyMS: 1200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.RecordUsageEvent(ctx, store.UsageEvent{
+		RunID: "run_insp", AttemptID: "att_1", TurnNum: 1,
+		PromptTokens: 1000, CachedTokens: 1000, CompletionTokens: 300, ReasoningTokens: 80,
+		UsageSource: store.UsageSourceServer, LatencyMS: 800,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify committedSHAsForRun hydrates completed step across revisions.
+	runRow, err := db.GetRun(ctx, "run_insp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotSHAs := committedSHAsForRun(ctx, db, *runRow); len(gotSHAs) != 1 || gotSHAs[0] != sha0 {
+		t.Fatalf("committedSHAsForRun = %v, want [%s]", gotSHAs, sha0)
+	}
+
+	// List recent runs (omitted run_id).
+	var out, errBuf bytes.Buffer
+	if code := ExecuteIO([]string{"inspect", "--json"}, &out, &errBuf); code != ExitOK {
+		t.Fatalf("inspect list exit=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"run_insp"`) {
+		t.Fatalf("expected run_insp in list output: %s", out.String())
+	}
+
+	// Disambiguate --attempt 1 on --step 0 vs --step 1.
+	out.Reset()
+	errBuf.Reset()
+	if code := ExecuteIO([]string{"inspect", "run_insp", "--step", "0", "--attempt", "1", "--json"}, &out, &errBuf); code != ExitOK {
+		t.Fatalf("inspect step 0 exit=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "+from step 0") || strings.Contains(out.String(), "+from step 1") {
+		t.Fatalf("expected step 0 diff only, got: %s", out.String())
+	}
+	var payload map[string]any
+	if err := jsonv2.Unmarshal(out.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"base_commit", "current_commit", "pause_reason", "pause_summary", "steps", "attempts", "usage"} {
+		if _, ok := payload[key]; !ok {
+			t.Errorf("inspect JSON missing key %q: %s", key, out.String())
+		}
+	}
+
+	// Human mode prints pause reason, steps, attempts, and usage.
+	out.Reset()
+	errBuf.Reset()
+	if code := ExecuteIO([]string{"inspect", "run_insp", "--step", "1", "--attempt", "1"}, &out, &errBuf); code != ExitOK {
+		t.Fatalf("inspect human exit=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	for _, want := range []string{"pause_reason=max_attempts_exhausted", "usage: turns=5", "step[0]", "step[1]", "+from step 1"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("inspect human output missing %q:\n%s", want, out.String())
+		}
+	}
+}
+
+func TestValidatePlanSecretsReportsPathAndRule(t *testing.T) {
+	red := redact.NewFromEnv()
+	tok := "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.secretbodyvalue"
+	raw := []byte(`{"schema_version":1,"request_id":"r1","base_commit":"` + strings.Repeat("a", 40) + `","goal":"g","steps":[{"id":"s1","objective":"use Bearer ` + tok + `","interfaces":[],"invariants":[],"writable_globs":["a.go"],"verify_cmd":["true"]}]}`)
+	p, ve := plan.ParseAndValidate(raw)
+	if ve != nil {
+		t.Fatal(ve)
+	}
+	coord := &coordinator{cfg: config.Default(), redactor: red, stderr: &bytes.Buffer{}}
+	errs := coord.validatePlanSecretsAndEnv(raw, p)
+	if len(errs) == 0 {
+		t.Fatal("expected secret error")
+	}
+	joined := strings.Join(errs, "\n")
+	if strings.Contains(joined, tok) {
+		t.Fatalf("secret leaked in validation error: %s", joined)
+	}
+	if !strings.Contains(joined, "$.steps[0].objective") || !strings.Contains(joined, "bearer") {
+		t.Fatalf("expected JSONPath and rule class in error, got: %s", joined)
+	}
+}
+
+func TestEmitResultHumanSummaryIncludesStepsCommitsAndUsage(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	code := emitResult(false, ExitOK, RunSummary{
+		RunID:         "run_1",
+		Status:        store.RunStatusSucceeded,
+		ExitCode:      ExitOK,
+		Branch:        "rail/run_1",
+		CurrentCommit: "abcdef1234567890",
+		CommittedSHAs: []string{"1111111abcdef", "2222222abcdef"},
+		ActiveStep:    2,
+		TotalSteps:    2,
+		Usage: &RunUsageSummary{
+			PromptTokens:     2000,
+			CachedTokens:     1500,
+			CompletionTokens: 400,
+			ReasoningTokens:  100,
+			CacheHitPct:      75.0,
+			Turns:            6,
+			ElapsedMS:        4321,
+		},
+	}, redact.NewFromEnv(), &out, &errBuf)
+	if code != ExitOK {
+		t.Fatalf("code=%d", code)
+	}
+	text := out.String()
+	for _, want := range []string{"steps=2/2", "commits=2 (1111111,2222222)", "turns=6", "prompt=2000", "75.0%", "elapsed_ms=4321"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("human summary missing %q: %s", want, text)
+		}
+	}
+}
+
+func TestProbeSQLiteVersionAndHostTools(t *testing.T) {
+	sq := probeSQLiteVersion()
+	if sq.Status != sandbox.StatusPass || !strings.Contains(sq.Message, store.MinSQLiteVersion) {
+		t.Fatalf("unexpected sqlite_version probe: %+v", sq)
+	}
+	ht := probeHostTools()
+	if ht.Name != "host_tools" {
+		t.Fatalf("unexpected host_tools check: %+v", ht)
+	}
+	cf := probeConfigFile("/tmp/nonexistent/config.toml", os.ErrNotExist)
+	if cf.Status != sandbox.StatusFail || cf.Detail != "/tmp/nonexistent/config.toml" {
+		t.Fatalf("unexpected config_file check: %+v", cf)
+	}
+}
+
+func TestDirtyCheckoutReportsTopPaths(t *testing.T) {
+	repo := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t",
+			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, string(out))
+		}
+	}
+	git("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "init.txt"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "init.txt")
+	git("commit", "-m", "init")
+	base := func() string {
+		cmd := exec.Command("git", "rev-parse", "HEAD")
+		cmd.Dir = repo
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(out))
+	}()
+	for i := range 12 {
+		if err := os.WriteFile(filepath.Join(repo, "dirty_"+itoa64(int64(i))+".txt"), []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw := []byte(`{"schema_version":1,"request_id":"req_dirty","base_commit":"` + base + `","goal":"g","steps":[{"id":"s1","objective":"o","interfaces":[],"invariants":[],"writable_globs":["init.txt"],"verify_cmd":["true"]}]}`)
+	p, ve := plan.ParseAndValidate(raw)
+	if ve != nil {
+		t.Fatal(ve)
+	}
+	tmp := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, "state"))
+	db, err := store.Open(filepath.Join(tmp, "state", "rail", "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	coord := &coordinator{cfg: config.Default(), redactor: redact.NewFromEnv(), db: db, stderr: &bytes.Buffer{}}
+	code, payload := coord.runNewParsed(context.Background(), context.Background(), repo, raw, p, 0)
+	if code != ExitInfra {
+		t.Fatalf("expected exit 4, got %d payload=%+v", code, payload)
+	}
+	sum, ok := payload.(RunSummary)
+	if !ok || sum.Status != "dirty_checkout" {
+		t.Fatalf("expected dirty_checkout summary, got %+v", payload)
+	}
+	if !strings.Contains(sum.Message, "dirty_") || !strings.Contains(sum.Message, "(+2 more)") {
+		t.Fatalf("expected top 10 dirty paths + (+2 more), got: %s", sum.Message)
+	}
+}
+
+type noopSandbox struct{}
+
+func (noopSandbox) ExecIsolated(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+	return sandbox.ExecResult{ExitCode: 99}, nil
+}
+func (noopSandbox) Backend() sandbox.Backend { return sandbox.BackendBwrap }
+func (noopSandbox) Close() error             { return nil }
+
+func TestRunPreEditGate_OracleConflictOmitsCommandAndExitCode(t *testing.T) {
+	repo := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t",
+			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "oracle_test.go"), []byte("package p\n// tracked\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "oracle_test.go")
+	git("commit", "-m", "init")
+	base := git("rev-parse", "HEAD")
+
+	wtRoot, err := workspace.OpenRoot(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = wtRoot.Close() }()
+
+	step := plan.Step{
+		ID:            "s1",
+		Objective:     "o",
+		WritableGlobs: []string{"a.go"},
+		VerifyCmd:     []string{"go", "test", "./..."},
+		OracleTests:   []plan.OracleTest{{Path: "oracle_test.go", Content: "package p\n// conflict\n"}},
+	}
+	pe, err := plan.NewPolicyEngine(step)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ver, err := verifier.New(verifier.Config{
+		WorktreeRoot:   wtRoot,
+		Policy:         pe,
+		Step:           step,
+		AssignmentHash: "ah",
+		CheckpointSHA:  base,
+		CacheDir:       t.TempDir(),
+		Sandbox:        noopSandbox{},
+		Limits:         sandbox.DefaultLimits(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	db, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	runRow := store.Run{
+		RunID: "run_oc", RequestID: "req_oc", PlanDigest: "d", RepoRoot: repo,
+		BranchName: "rail/run_oc", BaseCommit: base, CurrentCommit: base, CurrentRevision: 1, Status: store.RunStatusRunning,
+	}
+	if err := db.CreateRun(context.Background(), runRow); err != nil {
+		t.Fatal(err)
+	}
+	art, err := newArtifactWriter(filepath.Join(tmp, "runs"), runRow.RunID, redact.NewFromEnv())
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord := &coordinator{cfg: config.Default(), redactor: redact.NewFromEnv(), db: db, stderr: &bytes.Buffer{}, wallBudget: 60 * time.Second}
+	_, _, code, payload := coord.runPreEditGate(context.Background(), context.Background(), art, ver, runRow, 0, step, 1, nil, time.Now())
+	if code != ExitPaused {
+		t.Fatalf("expected exit 2, got %d payload=%+v", code, payload)
+	}
+	pkt, ok := payload.(EscalationPacket)
+	if !ok {
+		t.Fatalf("expected EscalationPacket, got %T", payload)
+	}
+	if pkt.PauseReason != verifier.PauseOracleConflict {
+		t.Fatalf("pause_reason=%q want %q", pkt.PauseReason, verifier.PauseOracleConflict)
+	}
+	if len(pkt.CommandArgv) != 0 || pkt.CommandExitCode != nil {
+		t.Fatalf("oracle_conflict must not emit command_argv or command_exit_code, got argv=%v exit=%v", pkt.CommandArgv, pkt.CommandExitCode)
+	}
+	if !strings.Contains(pkt.NextCmd, "--wall-budget 60s") {
+		t.Fatalf("expected wall-budget 60s in next_cmd, got %q", pkt.NextCmd)
 	}
 }
 

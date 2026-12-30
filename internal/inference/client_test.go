@@ -624,3 +624,235 @@ func TestStripThinkTags(t *testing.T) {
 		t.Fatalf("unexpected stripped result: %q", got)
 	}
 }
+
+func TestParseSSEStream_ErrorChunkAndTimingsFallback(t *testing.T) {
+	// Object error with message, type, and numeric code.
+	objErrStream := `data: {"error":{"message":"context overflow","type":"invalid_request","code":400}}` + "\n\ndata: [DONE]\n\n"
+	if _, err := parseSSEStream(strings.NewReader(objErrStream), 10, nil); err == nil ||
+		!strings.Contains(err.Error(), "context overflow") ||
+		!strings.Contains(err.Error(), "invalid_request") ||
+		!strings.Contains(err.Error(), "code=400") {
+		t.Fatalf("expected structured SSE error, got %v", err)
+	}
+
+	// Object error with string code.
+	strCodeStream := `data: {"error":{"message":"rate limited","type":"rate_limit","code":"too_many"}}` + "\n\ndata: [DONE]\n\n"
+	if _, err := parseSSEStream(strings.NewReader(strCodeStream), 10, nil); err == nil ||
+		!strings.Contains(err.Error(), "rate limited") ||
+		!strings.Contains(err.Error(), "code=too_many") {
+		t.Fatalf("expected string-code SSE error, got %v", err)
+	}
+
+	// String error.
+	strErrStream := `data: {"error":"backend overloaded"}` + "\n\ndata: [DONE]\n\n"
+	if _, err := parseSSEStream(strings.NewReader(strErrStream), 10, nil); err == nil ||
+		!strings.Contains(err.Error(), "backend overloaded") {
+		t.Fatalf("expected string SSE error, got %v", err)
+	}
+
+	// Null error must not fail.
+	nullErrStream := strings.Join([]string{
+		`data: {"error":null,"choices":[{"index":0,"delta":{"content":"ok"}}]}`,
+		`data: [DONE]`,
+	}, "\n\n")
+	resp, err := parseSSEStream(strings.NewReader(nullErrStream), 10, nil)
+	if err != nil || resp.Content != "ok" {
+		t.Fatalf("null error chunk failed: resp=%+v err=%v", resp, err)
+	}
+
+	// timings.cache_n fallback when prompt_tokens_details is omitted (separate chunk too).
+	timingsStream := strings.Join([]string{
+		`data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}`,
+		`data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20}}`,
+		`data: {"choices":[],"timings":{"cache_n":77}}`,
+		`data: [DONE]`,
+	}, "\n\n")
+	resp, err = parseSSEStream(strings.NewReader(timingsStream), 10, nil)
+	if err != nil {
+		t.Fatalf("timings fallback parse failed: %v", err)
+	}
+	if resp.Usage.CachedTokens != 77 || resp.Usage.Source != UsageSourceServer {
+		t.Fatalf("expected CachedTokens=77 from timings.cache_n, got %+v", resp.Usage)
+	}
+
+	// Explicit prompt_tokens_details (even 0) takes precedence over timings.cache_n.
+	explicitZeroCached := strings.Join([]string{
+		`data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":0}},"timings":{"cache_n":55}}`,
+		`data: [DONE]`,
+	}, "\n\n")
+	resp, err = parseSSEStream(strings.NewReader(explicitZeroCached), 10, nil)
+	if err != nil {
+		t.Fatalf("explicit zero cached parse failed: %v", err)
+	}
+	if resp.Usage.CachedTokens != 0 {
+		t.Fatalf("expected explicit prompt_tokens_details.cached_tokens=0 to win, got %+v", resp.Usage)
+	}
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	if d, ok := parseRetryAfter("3", now); !ok || d != 3*time.Second {
+		t.Fatalf("integer Retry-After got (%v, %v)", d, ok)
+	}
+	if d, ok := parseRetryAfter("120", now); !ok || d != maxRetryAfterDelay {
+		t.Fatalf("capped Retry-After got (%v, %v), want %v", d, ok, maxRetryAfterDelay)
+	}
+	if d, ok := parseRetryAfter("0", now); !ok || d != 0 {
+		t.Fatalf("zero Retry-After got (%v, %v)", d, ok)
+	}
+	futureDate := now.Add(2 * time.Second).Format(http.TimeFormat)
+	if d, ok := parseRetryAfter(futureDate, now); !ok || d != 2*time.Second {
+		t.Fatalf("HTTP-date Retry-After got (%v, %v)", d, ok)
+	}
+	farDate := now.Add(60 * time.Second).Format(http.TimeFormat)
+	if d, ok := parseRetryAfter(farDate, now); !ok || d != maxRetryAfterDelay {
+		t.Fatalf("capped HTTP-date Retry-After got (%v, %v)", d, ok)
+	}
+	for _, bad := range []string{"", "-1", "not-a-date"} {
+		if _, ok := parseRetryAfter(bad, now); ok {
+			t.Errorf("parseRetryAfter(%q) unexpectedly succeeded", bad)
+		}
+	}
+}
+
+func TestStreamChat_PreFirstDeltaRetryPolicies(t *testing.T) {
+	// 1. Retries on 429 and 503 with Retry-After: 0 and succeeds on attempt 3.
+	var attempts int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		attempts++
+		switch attempts {
+		case 1:
+			w.Header().Set("Retry-After", "0")
+			http.Error(w, "rate limit", http.StatusTooManyRequests)
+		case 2:
+			w.Header().Set("Retry-After", "0")
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		default:
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"}}]}\n\ndata: [DONE]\n\n")
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientConfig{BaseURL: srv.URL, ModelID: "m", Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.StreamChat(context.Background(), ChatRequest{
+		Messages: []Message{{Role: "user", Content: "hi"}},
+	})
+	if err != nil || resp.Content != "recovered" || attempts != 3 {
+		t.Fatalf("retry recovery failed: resp=%+v err=%v attempts=%d", resp, err, attempts)
+	}
+
+	// 2. Does NOT retry on non-429 4xx (e.g. 400).
+	attempts = 0
+	badReqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		attempts++
+		http.Error(w, "bad request", http.StatusBadRequest)
+	}))
+	defer badReqSrv.Close()
+	c2, err := NewClient(ClientConfig{BaseURL: badReqSrv.URL, ModelID: "m", Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var apiErr *APIError
+	if _, err := c2.StreamChat(context.Background(), ChatRequest{Messages: []Message{{Role: "user", Content: "hi"}}}); !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest || attempts != 1 {
+		t.Fatalf("400 should not retry: err=%v attempts=%d", err, attempts)
+	}
+
+	// 3. Exhausts after 2 retries (3 attempts total) on persistent 502.
+	attempts = 0
+	fail502Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		attempts++
+		w.Header().Set("Retry-After", "0")
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+	}))
+	defer fail502Srv.Close()
+	c3, err := NewClient(ClientConfig{BaseURL: fail502Srv.URL, ModelID: "m", Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c3.StreamChat(context.Background(), ChatRequest{Messages: []Message{{Role: "user", Content: "hi"}}}); !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadGateway || attempts != 3 {
+		t.Fatalf("502 should stop after 3 attempts: err=%v attempts=%d", err, attempts)
+	}
+
+	// 4. Retries on transient drop before headers, succeeds on attempt 2.
+	attempts = 0
+	dropSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		attempts++
+		if attempts == 1 {
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, herr := hj.Hijack(); herr == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"after-drop\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer dropSrv.Close()
+	c4, err := NewClient(ClientConfig{BaseURL: dropSrv.URL, ModelID: "m", Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err = c4.StreamChat(context.Background(), ChatRequest{Messages: []Message{{Role: "user", Content: "hi"}}})
+	if err != nil || resp.Content != "after-drop" || attempts != 2 {
+		t.Fatalf("transient pre-header drop should retry: resp=%+v err=%v attempts=%d", resp, err, attempts)
+	}
+
+	// 5. Never retries after first delta is delivered.
+	attempts = 0
+	midDropSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		attempts++
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n")
+		flusher.Flush()
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, herr := hj.Hijack(); herr == nil {
+				_ = conn.Close()
+			}
+		}
+	}))
+	defer midDropSrv.Close()
+	c5, err := NewClient(ClientConfig{BaseURL: midDropSrv.URL, ModelID: "m", Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawDelta := false
+	_, _ = c5.StreamChat(context.Background(), ChatRequest{
+		Messages: []Message{{Role: "user", Content: "hi"}},
+		OnDelta:  func(StreamDelta) { sawDelta = true },
+	})
+	if !sawDelta || attempts != 1 {
+		t.Fatalf("post-delta drop must not retry: sawDelta=%v attempts=%d", sawDelta, attempts)
+	}
+
+	// 6. Honors ctx cancellation during retry backoff.
+	attempts = 0
+	waitSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		attempts++
+		w.Header().Set("Retry-After", "10")
+		http.Error(w, "busy", http.StatusGatewayTimeout)
+	}))
+	defer waitSrv.Close()
+	c6, err := NewClient(ClientConfig{BaseURL: waitSrv.URL, ModelID: "m", Timeout: 15 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = c6.StreamChat(ctx, ChatRequest{Messages: []Message{{Role: "user", Content: "hi"}}})
+	if !errors.Is(err, context.DeadlineExceeded) || attempts != 1 || time.Since(start) > 2*time.Second {
+		t.Fatalf("expected prompt ctx cancellation during Retry-After: err=%v attempts=%d elapsed=%v", err, attempts, time.Since(start))
+	}
+}

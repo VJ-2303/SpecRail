@@ -46,7 +46,7 @@ func MaskOldObservationsWithTarget(msgs []inference.Message, currentTokens, trig
 	cutoff := len(toolIndices) - keepRecent
 	cutoffMsgIdx := toolIndices[cutoff]
 	callsByID := make(map[string]inference.ToolCall)
-	for _, m := range msgs[:cutoffMsgIdx] {
+	for _, m := range msgs {
 		if m.Role != "assistant" {
 			continue
 		}
@@ -57,27 +57,40 @@ func MaskOldObservationsWithTarget(msgs []inference.Message, currentTokens, trig
 		}
 	}
 
+	toolNameAt := func(idx int) string {
+		m := msgs[idx]
+		if m.Name != "" {
+			return m.Name
+		}
+		return callsByID[m.ToolCallID].Function.Name
+	}
+
+	latestVerifyIdx := -1
+	for i := len(toolIndices) - 1; i >= 0; i-- {
+		if toolNameAt(toolIndices[i]) == "verify" {
+			latestVerifyIdx = toolIndices[i]
+			break
+		}
+	}
+
 	var out []inference.Message
 	est := currentTokens
 	var maskedIDs []string
-	for _, idx := range toolIndices[:cutoff] {
-		if targetTokens > 0 && est <= targetTokens {
-			break
+	ensureOut := func() {
+		if out == nil {
+			out = make([]inference.Message, len(msgs))
+			copy(out, msgs)
 		}
+	}
+	maskToolAt := func(idx int) bool {
 		m := msgs[idx]
-		if m.Name == "blocked" || len(m.Content) <= 160 {
-			continue
-		}
-		if strings.HasPrefix(m.Content, "[masked ") {
-			continue
+		if len(m.Content) <= 160 || strings.HasPrefix(m.Content, "[masked ") {
+			return false
 		}
 		tc := callsByID[m.ToolCallID]
-		name := m.Name
-		if name == "" {
-			name = tc.Function.Name
-		}
+		name := toolNameAt(idx)
 		if name == "blocked" {
-			continue
+			return false
 		}
 		if name == "" {
 			name = "tool"
@@ -85,18 +98,50 @@ func MaskOldObservationsWithTarget(msgs []inference.Message, currentTokens, trig
 		label := formatMaskedLabel(name, tc.Function.Arguments, m.Content)
 		replacement := fmt.Sprintf("[masked %s (%dB) — re-read if needed]", label, len(m.Content))
 		if len(replacement) >= len(m.Content) {
-			continue
+			return false
 		}
-		if out == nil {
-			out = make([]inference.Message, len(msgs))
-			copy(out, msgs)
-		}
+		ensureOut()
 		savedBytes := len(m.Content) - len(replacement)
 		m.Content = replacement
 		out[idx] = m
 		maskedIDs = append(maskedIDs, m.ToolCallID)
 		est -= int(float64(savedBytes) / 3.5)
+		return true
 	}
+
+	// Pass 1: mask old bulky non-pinned tool outputs oldest-first.
+	for _, idx := range toolIndices[:cutoff] {
+		if targetTokens > 0 && est <= targetTokens {
+			break
+		}
+		if idx == latestVerifyIdx {
+			continue
+		}
+		maskToolAt(idx)
+	}
+
+	// Pass 2: if still above targetTokens, clear old assistant ReasoningContent
+	// strictly before cutoffMsgIdx oldest-first before touching the latest verify output.
+	if targetTokens == 0 || est > targetTokens {
+		for i := range cutoffMsgIdx {
+			if targetTokens > 0 && est <= targetTokens {
+				break
+			}
+			if msgs[i].Role != "assistant" || msgs[i].ReasoningContent == "" {
+				continue
+			}
+			ensureOut()
+			savedBytes := len(msgs[i].ReasoningContent)
+			out[i].ReasoningContent = ""
+			est -= int(float64(savedBytes) / 3.5)
+		}
+	}
+
+	// Pass 3: only mask the pinned latest verify message if nothing else got below triggerTokens.
+	if latestVerifyIdx >= 0 && latestVerifyIdx < cutoffMsgIdx && est > triggerTokens {
+		maskToolAt(latestVerifyIdx)
+	}
+
 	if out == nil {
 		return msgs, nil
 	}

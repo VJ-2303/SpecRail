@@ -10,10 +10,9 @@ import (
 	"rail/internal/config"
 	"rail/internal/plan"
 	"rail/internal/store"
+	"rail/internal/verifier"
 	"rail/internal/workspace"
 )
-
-const pauseReasonReconciliationMismatch = "reconciliation_mismatch"
 
 // recoverStartup reconciles pending 2PC commits and marks interrupted runs paused
 // strictly for repoRoot. Callers MUST hold repoRoot's flock before calling this.
@@ -97,7 +96,7 @@ func (c *coordinator) reconcilePendingCommit(ctx context.Context, r store.Run, s
 }
 
 func (c *coordinator) pauseReconciliationMismatch(ctx context.Context, runID, detail string) error {
-	reason := pauseReasonReconciliationMismatch
+	reason := verifier.PauseReconciliationMismatch
 	summary := c.redactor.RedactString(detail)
 	code := ExitPaused
 	if err := c.db.UpdateRunStatus(ctx, runID, store.RunStatusPaused, &reason, &summary, &code); err != nil {

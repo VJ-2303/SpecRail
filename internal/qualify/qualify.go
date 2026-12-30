@@ -3,12 +3,14 @@ package qualify
 import (
 	"context"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,12 +30,25 @@ type Check struct {
 	ElapsedMS int64  `json:"elapsed_ms"`
 }
 
+// UsageReport summarizes token and turn usage for the live qualification worker run.
+type UsageReport struct {
+	PromptTokens     int64   `json:"prompt_tokens"`
+	CachedTokens     int64   `json:"cached_tokens"`
+	CompletionTokens int64   `json:"completion_tokens"`
+	ReasoningTokens  int64   `json:"reasoning_tokens"`
+	Turns            int     `json:"turns"`
+	UsageSource      string  `json:"usage_source,omitempty"`
+	CacheHitPct      float64 `json:"cache_hit_pct"`
+	ElapsedMS        int64   `json:"elapsed_ms"`
+}
+
 // Report aggregates the full `rail qualify` run outcome.
 type Report struct {
 	OK        bool            `json:"ok"`
 	Backend   sandbox.Backend `json:"backend"`
 	Model     string          `json:"model,omitempty"`
 	Checks    []Check         `json:"checks"`
+	Usage     *UsageReport    `json:"usage,omitempty"`
 	ElapsedMS int64           `json:"elapsed_ms"`
 }
 
@@ -45,9 +60,11 @@ type Config struct {
 	CacheMaxBytes    int64
 	Attempt1Effort   inference.ReasoningEffort
 	RetryEffort      inference.ReasoningEffort
+	MaxIdleTurns     int
 	MaxOutputTokens  int
 	ContextWindow    int
 	PreserveThinking bool
+	OnProgress       func(string)
 }
 
 // Run executes the built-in qualification suite against a real sandbox backend
@@ -55,6 +72,11 @@ type Config struct {
 func Run(ctx context.Context, cfg Config) Report {
 	start := time.Now()
 	rep := Report{Model: cfg.ModelID}
+	progress := func(msg string) {
+		if cfg.OnProgress != nil {
+			cfg.OnProgress(msg)
+		}
+	}
 	fail := func(name string, since time.Time, msg string) Report {
 		rep.Checks = append(rep.Checks, Check{
 			Name:      name,
@@ -70,6 +92,7 @@ func Run(ctx context.Context, cfg Config) Report {
 		return fail("config", start, "inference client is nil")
 	}
 
+	progress("qualify: probing sandbox and inference endpoint...")
 	t0 := time.Now()
 	envReport := sandbox.ProbeEnv(ctx, cfg.CacheBaseDir, cfg.CacheMaxBytes, NewInferenceProbe(cfg.Client))
 	rep.Backend = envReport.SelectedBackend
@@ -88,6 +111,7 @@ func Run(ctx context.Context, cfg Config) Report {
 		Message:   fmt.Sprintf("backend=%s all probes passed", envReport.SelectedBackend),
 		ElapsedMS: time.Since(t0).Milliseconds(),
 	})
+	progress(fmt.Sprintf("qualify: check_env passed (backend=%s, %dms)", envReport.SelectedBackend, time.Since(t0).Milliseconds()))
 
 	tSandbox := time.Now()
 	runner, err := sandbox.NewRunner(envReport)
@@ -96,6 +120,7 @@ func Run(ctx context.Context, cfg Config) Report {
 	}
 	defer func() { _ = runner.Close() }()
 
+	progress("qualify: creating disposable fixture repo...")
 	tRepo := time.Now()
 	repoDir, baseSHA, err := createFixtureRepo()
 	if err != nil {
@@ -165,6 +190,7 @@ func Run(ctx context.Context, cfg Config) Report {
 	if err != nil {
 		return fail("protection_probe_policy", tProbePolicy, err.Error())
 	}
+	progress("qualify: running protection probe...")
 	probeRouter := &worker.ToolRouter{WorktreeRoot: root, Policy: probePE}
 	protCheck := RunProtectionProbe(ctx, probeRouter, repoDir)
 	rep.Checks = append(rep.Checks, protCheck)
@@ -202,6 +228,7 @@ func Run(ctx context.Context, cfg Config) Report {
 		Verifier:     v,
 	}
 
+	progress("qualify: verifying pre-edit red baseline...")
 	tPre := time.Now()
 	preRes, err := v.RunPreEdit(ctx)
 	if err != nil || preRes.Outcome != verifier.OutcomePassed {
@@ -217,10 +244,29 @@ func Run(ctx context.Context, cfg Config) Report {
 
 	inj.armed.Store(true)
 
+	progress("qualify: starting live worker (multi-file forced recovery)...")
 	tWork := time.Now()
 	files, err := workspace.ListFilesNul(ctx, repoDir)
 	if err != nil {
 		return fail("multifile_forced_recovery", tWork, "list fixture files: "+err.Error())
+	}
+	var (
+		usageMu sync.Mutex
+		usage   UsageReport
+	)
+	onUsage := func(_, _ int, u inference.Usage, _ time.Duration) {
+		usageMu.Lock()
+		defer usageMu.Unlock()
+		usage.PromptTokens += int64(u.PromptTokens)
+		usage.CachedTokens += int64(u.CachedTokens)
+		usage.CompletionTokens += int64(u.CompletionTokens)
+		usage.ReasoningTokens += int64(u.ReasoningTokens)
+		usage.Turns++
+		if u.Source == inference.UsageSourceEstimated {
+			usage.UsageSource = inference.UsageSourceEstimated
+		} else if usage.UsageSource == "" && u.Source != "" {
+			usage.UsageSource = u.Source
+		}
 	}
 	tWorker := time.Now()
 	loop, err := worker.NewLoop(worker.Config{
@@ -231,27 +277,50 @@ func Run(ctx context.Context, cfg Config) Report {
 		Attempt1Effort:   cfg.Attempt1Effort,
 		RetryEffort:      cfg.RetryEffort,
 		MaxFailedAttempt: 3,
+		MaxIdleTurns:     cfg.MaxIdleTurns,
 		ContextWindow:    cfg.ContextWindow,
 		MaxOutputTokens:  cfg.MaxOutputTokens,
 		PreserveThinking: cfg.PreserveThinking,
+		OnUsage:          onUsage,
 	})
 	if err != nil {
 		return fail("worker_init", tWorker, err.Error())
 	}
 
 	stepRes := loop.RunStep(ctx)
+	workerElapsedMS := time.Since(tWork).Milliseconds()
+	usageMu.Lock()
+	usage.ElapsedMS = workerElapsedMS
+	if usage.PromptTokens > 0 {
+		usage.CacheHitPct = math.Round(float64(usage.CachedTokens)*1000/float64(usage.PromptTokens)) / 10
+	}
+	rep.Usage = &usage
+	usageMu.Unlock()
+	progress(fmt.Sprintf("qualify: live worker finished (outcome=%s, turns=%d, %dms)", stepRes.Outcome, rep.Usage.Turns, workerElapsedMS))
+
 	changed, err := workspace.ChangedPaths(ctx, repoDir, nil)
 	if err != nil {
 		return fail("multifile_forced_recovery", tWork, "list changed paths: "+err.Error())
 	}
 	bothEdited := slices.Contains(changed, "math/add.go") && slices.Contains(changed, "format/label.go")
 	recovered := inj.injected.Load() && stepRes.Outcome == verifier.OutcomePassed
+	checkOK := bothEdited && recovered
+	checkMsg := fmt.Sprintf("outcome=%s attempts=%d both_files_edited=%t forced_fail_injected=%t", stepRes.Outcome, len(stepRes.Attempts), bothEdited, inj.injected.Load())
+	if !checkOK {
+		if stepRes.PauseReason != "" {
+			checkMsg += " pause_reason=" + stepRes.PauseReason
+		}
+		if stepRes.LastGate != nil && strings.TrimSpace(stepRes.LastGate.ErrorTail) != "" {
+			tail := verifier.TruncateUTF8Prefix(strings.Join(strings.Fields(stepRes.LastGate.ErrorTail), " "), 300, "...")
+			checkMsg += " error_tail=" + tail
+		}
+	}
 
 	rep.Checks = append(rep.Checks, Check{
 		Name:      "multifile_forced_recovery",
-		OK:        bothEdited && recovered,
-		Message:   fmt.Sprintf("outcome=%s attempts=%d both_files_edited=%t forced_fail_injected=%t", stepRes.Outcome, len(stepRes.Attempts), bothEdited, inj.injected.Load()),
-		ElapsedMS: time.Since(tWork).Milliseconds(),
+		OK:        checkOK,
+		Message:   checkMsg,
+		ElapsedMS: workerElapsedMS,
 	})
 
 	rep.OK = true

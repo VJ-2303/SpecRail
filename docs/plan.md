@@ -6,6 +6,8 @@
 **Target Local Worker:** 30B–35B coding models (e.g., `Muse-Glimmer-1.5-30B`, `Qwen4-35B-A3B`)  
 **Target Projects:** Any repository, any language, any build or test system  
 
+> **Status note:** This document captures both the target architecture spec and implemented behavior. Implemented details where the code is stricter or richer than the original draft include `runs.included_paths_json`, expanded `EscalationPacket` fields (`active_step_index`, `interfaces`, `writable_globs`, `protected_globs`, `oracle_paths`, `command_exit_code`), `Bash(git rev-parse:*)` in `SKILL.md`, and `rail inspect` run listing / `--step` filtering. Cost models, benchmark figures, and Phase 4 routing evaluations represent target spec/design baselines.
+
 ## 1. Core Thesis & Economics
 
 Separate **planning and invariant definition** (Frontier Cloud Agent) from **iterative code editing and test-driven convergence** (30B–35B Local Worker), connected by a **deterministic, zero-config, Linux-native blocking CLI (`rail`)** that owns isolation, verification, crash-safe Git commits, and state persistence.
@@ -93,7 +95,7 @@ Author once under `.agents/skills/local-rail-planner/` ([Agent Skills Specificat
 name: local-rail-planner
 description: Delegate multi-file implementation, refactoring, and iterative compile/test loops to the local 30B-35B worker CLI (`rail`) using a compact plan.json contract. Use whenever editing 2+ files, implementing scoped features, or fixing test/type/lint failures—even if the user does not mention `rail`. Do NOT use for trivial 1-file edits (<15 lines), pure Q&A/reviews, or open-ended architecture design.
 compatibility: Requires `rail` CLI on PATH (Linux) with ~/.config/rail/config.toml configured.
-allowed-tools: "Read Glob Grep Write Bash(rail:*)"
+allowed-tools: "Read Glob Grep Write Bash(rail:*) Bash(git rev-parse:*)"
 ---
 
 # Local Rail Planner
@@ -160,10 +162,10 @@ Execute:
   `[1/2] jwt-middleware | pre-edit: red -> worker: 6 turns (high) -> verify: pass -> commit a1b2c3d (34s)`
 - **`stdout` (final handoff, emitted once at exit):** Strictly bounded under **12 KB** (well under Claude Code's `30,000`-char and OpenCode's `50 KB` truncation ceilings). Full artifacts live in `$XDG_STATE_HOME/rail/runs/<run_id>/`.
 - **Compact Escalation Packet (Exit `2`, target `1,500–4,000` tokens):**
-  1. `run_id`, `revision`, `step_id`, `attempt_num`, `reasoning_effort`, `pause_reason`, `exit_code`.
-  2. Verbatim step `objective` and `invariants` (`<= 300` tokens).
+  1. `run_id`, `revision`, `active_step_index`, `step_id`, `attempt_num`, `reasoning_effort`, `pause_reason`, `exit_code`.
+  2. Verbatim step `objective`, `interfaces`, `invariants`, `writable_globs`, `protected_globs`, and `oracle_paths` (`<= 300` tokens target).
   3. `git diff --stat` + minimal `-U3` unified diff of modified hunks (`<= 1,000` tokens).
-  4. Failing command argv + `exit_code` + normalized `error_hash` + deduplicated root-cause tail (ANSI stripped, `<= 1,200` tokens).
+  4. Failing `command_argv` + `command_exit_code` + normalized `error_hash` + deduplicated root-cause tail (ANSI stripped, `<= 1,200` tokens).
   5. Attempt ledger: 1–2 lines per attempt (`attempt -> hypothesis -> edit summary -> error_hash`, `<= 300` tokens).
   6. Worker `blocked` evidence (if any) + exact `next_cmd` (`rail resume <run_id> --plan ...`).
   - **Omitted:** Local `<think>`/`reasoning_content`, passing logs, unchanged files, and raw `read`/`search` transcripts.
@@ -268,6 +270,7 @@ CREATE TABLE IF NOT EXISTS runs (
   pause_reason         TEXT,
   pause_summary        TEXT,           -- secret-redacted
   pending_commit_json  TEXT,           -- 2PC intent record
+  included_paths_json  TEXT,           -- JSON object (map[string]bool) of .worktreeinclude paths
   exit_code            INTEGER,
   created_at           TEXT NOT NULL,
   updated_at           TEXT NOT NULL

@@ -736,4 +736,89 @@ func TestNormalizeErrorOutputMultiLanguage(t *testing.T) {
 	if h1, h2 := NormalizeErrorHash([]string{"ruby", "test.rb"}, ruby1), NormalizeErrorHash([]string{"ruby", "test.rb"}, ruby2); h1 != h2 {
 		t.Fatalf("ruby minitest rate should normalize identically: %s != %s", h1, h2)
 	}
+
+	out1 := strings.Join([]string{
+		"==12345==ERROR: AddressSanitizer: heap-use-after-free at src/lib.rs:42:9",
+		"clock 09:05:01.123 req=550e8400-e29b-41d4-a716-446655440000",
+		"Total Test time (real) = 1.23 sec (2 secs, 5 seconds, 1m23s, 2h3m4s)",
+		"thread 'tests::parse' (12345) panicked at src/lib.rs:42:9",
+		"java.lang.RuntimeException@1a2b3c4d at Foo.java:17",
+	}, "\n")
+	out2 := strings.Join([]string{
+		"==98765==ERROR: AddressSanitizer: heap-use-after-free at src/lib.rs:42:9",
+		"clock 23:59:58 req=123e4567-e89b-12d3-a456-426614174000",
+		"Total Test time (real) = 9.87 sec (8 secs, 11 seconds, 4m56s, 1h2m3s)",
+		"thread 'tests::parse' (99999) panicked at src/lib.rs:42:9",
+		"java.lang.RuntimeException@deadbeef at Foo.java:17",
+	}, "\n")
+	norm1 := NormalizeErrorOutput(out1)
+	norm2 := NormalizeErrorOutput(out2)
+	if norm1 != norm2 {
+		t.Fatalf("expected identical normalized output:\n--- 1 ---\n%s\n--- 2 ---\n%s", norm1, norm2)
+	}
+	for _, want := range []string{"==<PID>==", "<TIME>", "<UUID>", "<DUR>", "(<tid>)", "java.lang.RuntimeException@<hex>", "src/lib.rs:42:9", "Foo.java:17"} {
+		if !strings.Contains(norm1, want) {
+			t.Fatalf("normalized output missing %q:\n%s", want, norm1)
+		}
+	}
+	if NormalizeErrorOutput("pkg/foo.go:12:34: boom") != "pkg/foo.go:12:34: boom" {
+		t.Fatalf("file:line:col should be preserved verbatim, got %q", NormalizeErrorOutput("pkg/foo.go:12:34: boom"))
+	}
+}
+
+func TestTruncateHeadTailUTF8_SignalMiddleAndPauseConst(t *testing.T) {
+	if PauseReconciliationMismatch != "reconciliation_mismatch" {
+		t.Fatalf("PauseReconciliationMismatch = %q", PauseReconciliationMismatch)
+	}
+
+	var b strings.Builder
+	b.WriteString("pkg/head.go:1:1: initial build failure\n")
+	for i := range 30 {
+		if i == 15 {
+			b.WriteString("panic: middle root cause boom\n")
+			continue
+		}
+		b.WriteString("middle noise line ")
+		b.WriteString(strings.Repeat("é", 12))
+		b.WriteByte('\n')
+	}
+	b.WriteString("FAIL\tpkg/head\t0.123s")
+
+	const limit = 480
+	got := TruncateHeadTailUTF8(b.String(), limit)
+	if len(got) > limit || !utf8.ValidString(got) {
+		t.Fatalf("signal truncation len=%d limit=%d valid=%v", len(got), limit, utf8.ValidString(got))
+	}
+	for _, want := range []string{"initial build failure", "panic: middle root cause boom", "FAIL\tpkg/head\t0.123s", "lines omitted] ..."} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in signal truncation output, got:\n%s", want, got)
+		}
+	}
+}
+
+func TestRunGate_SetsDisposableSnapshot(t *testing.T) {
+	dir, sha, root := initTestRepo(t, map[string]string{"src.go": "package p\nvar X = 1\n"})
+	step := plan.Step{ID: "s1", Objective: "o", WritableGlobs: []string{"src.go"}, VerifyCmd: []string{"go", "test"}}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	if err := os.WriteFile(filepath.Join(dir, "src.go"), []byte("package p\nvar X = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var sawDisposable bool
+	v, err := New(Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(_ context.Context, req sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			sawDisposable = req.DisposableSnapshot
+			return sandbox.ExecResult{ExitCode: 0}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.RunGate(context.Background(), "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if !sawDisposable {
+		t.Fatal("expected ExecIsolated request to set DisposableSnapshot=true")
+	}
 }

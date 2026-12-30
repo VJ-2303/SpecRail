@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/x/ansi"
 
@@ -16,23 +17,35 @@ import (
 	"rail/internal/worker"
 )
 
+// RunUsageSummary aggregates token, turn, and elapsed metrics for a run.
+type RunUsageSummary struct {
+	PromptTokens     int64   `json:"prompt_tokens"`
+	CachedTokens     int64   `json:"cached_tokens"`
+	CompletionTokens int64   `json:"completion_tokens"`
+	ReasoningTokens  int64   `json:"reasoning_tokens"`
+	CacheHitPct      float64 `json:"cache_hit_pct"`
+	Turns            int     `json:"turns"`
+	ElapsedMS        int64   `json:"elapsed_ms"`
+}
+
 // RunSummary is emitted once to stdout (strictly <= 12 KB) for exit 0, 5, 130, 3, 4.
 type RunSummary struct {
-	RunID         string   `json:"run_id,omitempty"`
-	RequestID     string   `json:"request_id,omitempty"`
-	Status        string   `json:"status"`
-	ExitCode      int      `json:"exit_code"`
-	Branch        string   `json:"branch,omitempty"`
-	BaseCommit    string   `json:"base_commit,omitempty"`
-	CurrentCommit string   `json:"current_commit,omitempty"`
-	CommittedSHAs []string `json:"committed_shas,omitempty"`
-	Revision      int      `json:"revision,omitempty"`
-	ActiveStep    int      `json:"active_step_index,omitempty"`
-	TotalSteps    int      `json:"total_steps,omitempty"`
-	PauseReason   string   `json:"pause_reason,omitempty"`
-	Message       string   `json:"message,omitempty"`
-	Errors        []string `json:"errors,omitempty"`
-	NextCmd       string   `json:"next_cmd,omitempty"`
+	RunID         string           `json:"run_id,omitempty"`
+	RequestID     string           `json:"request_id,omitempty"`
+	Status        string           `json:"status"`
+	ExitCode      int              `json:"exit_code"`
+	Branch        string           `json:"branch,omitempty"`
+	BaseCommit    string           `json:"base_commit,omitempty"`
+	CurrentCommit string           `json:"current_commit,omitempty"`
+	CommittedSHAs []string         `json:"committed_shas,omitempty"`
+	Revision      int              `json:"revision,omitempty"`
+	ActiveStep    int              `json:"active_step_index,omitempty"`
+	TotalSteps    int              `json:"total_steps,omitempty"`
+	PauseReason   string           `json:"pause_reason,omitempty"`
+	Message       string           `json:"message,omitempty"`
+	Errors        []string         `json:"errors,omitempty"`
+	Usage         *RunUsageSummary `json:"usage,omitempty"`
+	NextCmd       string           `json:"next_cmd,omitempty"`
 }
 
 // EscalationPacket is the self-contained 1.5K-4K token JSON payload emitted on exit 2.
@@ -62,6 +75,16 @@ type EscalationPacket struct {
 	NextCmd         string                `json:"next_cmd"`
 }
 
+func formatWallBudget(d time.Duration) string {
+	if d <= 0 {
+		d = 100 * time.Second
+	}
+	if d%time.Second == 0 {
+		return fmt.Sprintf("%ds", int64(d/time.Second))
+	}
+	return d.String()
+}
+
 func buildEscalationPacket(
 	runID string,
 	revision int,
@@ -78,6 +101,7 @@ func buildEscalationPacket(
 	errorTail string,
 	attempts []worker.AttemptRecord,
 	blocked *worker.BlockedSignal,
+	wallBudget time.Duration,
 	redactor *redact.Redactor,
 ) EscalationPacket {
 	if redactor == nil {
@@ -160,7 +184,7 @@ func buildEscalationPacket(
 		safeBlocked = &b
 	}
 
-	nextCmd := redactor.RedactString(fmt.Sprintf("rail resume %s --plan /tmp/rail-plan-%s-rev%d.json --json --wall-budget 100s", safeRunID, safeStepID, revision+1))
+	nextCmd := redactor.RedactString(fmt.Sprintf("rail resume %s --plan /tmp/rail-plan-%s-rev%d.json --json --wall-budget %s", safeRunID, safeStepID, revision+1, formatWallBudget(wallBudget)))
 
 	return EscalationPacket{
 		RunID:           safeRunID,

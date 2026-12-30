@@ -529,7 +529,7 @@ func (r *Root) WriteFileAtomic(rel string, data []byte, perm os.FileMode) error 
 	if err := writeAllFD(tmpFD, data); err != nil {
 		return fmt.Errorf("write temp file for %q: %w", rel, err)
 	}
-	closeErr := finalizeTempFile(parentFD, tmpFD, func() error { return unix.Close(tmpFD) }, tmpName, baseName, rel, perm)
+	closeErr := finalizeTempFile(parentFD, tmpFD, func() error { return unix.Close(tmpFD) }, tmpName, baseName, rel, perm, true)
 	tmpFD = -1
 	if closeErr != nil {
 		return closeErr
@@ -556,14 +556,17 @@ func openTempFile(parentFD int, perm os.FileMode) (string, int, error) {
 }
 
 // finalizeTempFile always invokes closeFn before returning.
-func finalizeTempFile(parentFD, tmpFD int, closeFn func() error, tmpName, baseName, rel string, perm os.FileMode) error {
+// When sync is true, both the temporary file and its parent directory are fsynced.
+func finalizeTempFile(parentFD, tmpFD int, closeFn func() error, tmpName, baseName, rel string, perm os.FileMode, sync bool) error {
 	if err := unix.Fchmod(tmpFD, uint32(perm.Perm())); err != nil {
 		_ = closeFn()
 		return fmt.Errorf("fchmod temp file for %q: %w", rel, mapErrno(err))
 	}
-	if err := unix.Fsync(tmpFD); err != nil {
-		_ = closeFn()
-		return fmt.Errorf("fsync temp file for %q: %w", rel, mapErrno(err))
+	if sync {
+		if err := unix.Fsync(tmpFD); err != nil {
+			_ = closeFn()
+			return fmt.Errorf("fsync temp file for %q: %w", rel, mapErrno(err))
+		}
 	}
 	if err := closeFn(); err != nil {
 		return fmt.Errorf("close temp file for %q: %w", rel, err)
@@ -571,8 +574,10 @@ func finalizeTempFile(parentFD, tmpFD int, closeFn func() error, tmpName, baseNa
 	if err := unix.Renameat(parentFD, tmpName, parentFD, baseName); err != nil {
 		return fmt.Errorf("rename temp file to %q: %w", rel, mapErrno(err))
 	}
-	if err := fsyncDirFD(parentFD); err != nil {
-		return fmt.Errorf("fsync parent directory for %q: %w", rel, err)
+	if sync {
+		if err := fsyncDirFD(parentFD); err != nil {
+			return fmt.Errorf("fsync parent directory for %q: %w", rel, err)
+		}
 	}
 	return nil
 }
@@ -646,6 +651,17 @@ func fsyncDirFD(dirfd int) error {
 // CopyInto copies a regular file at rel from r into dstRoot at the same relative path
 // using openat2 on both sides without following symlinks, preserving permission bits.
 func (r *Root) CopyInto(dstRoot *Root, rel string) error {
+	return r.copyInto(dstRoot, rel, true)
+}
+
+// CopyIntoNoSync copies a regular file at rel from r into dstRoot at the same relative path
+// using openat2 on both sides without following symlinks, preserving permission bits,
+// while skipping per-file and parent-directory fsync calls.
+func (r *Root) CopyIntoNoSync(dstRoot *Root, rel string) error {
+	return r.copyInto(dstRoot, rel, false)
+}
+
+func (r *Root) copyInto(dstRoot *Root, rel string, sync bool) error {
 	if dstRoot == nil {
 		return fmt.Errorf("%w: nil destination root", ErrInvalidPath)
 	}
@@ -695,7 +711,7 @@ func (r *Root) CopyInto(dstRoot *Root, rel string) error {
 	if _, err := io.Copy(tmpFile, srcFile); err != nil {
 		return fmt.Errorf("copy %q: %w", rel, err)
 	}
-	closeErr := finalizeTempFile(parentFD, int(tmpFile.Fd()), tmpFile.Close, tmpName, baseName, rel, perm)
+	closeErr := finalizeTempFile(parentFD, int(tmpFile.Fd()), tmpFile.Close, tmpName, baseName, rel, perm, sync)
 	tmpFile = nil
 	if closeErr != nil {
 		return closeErr

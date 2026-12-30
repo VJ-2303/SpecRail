@@ -115,6 +115,23 @@ func bwrapNamespaceFlags() []string {
 	}
 }
 
+// extraROSystemDirs returns optional host toolchain roots (/nix/store, /opt)
+// that should be exposed read-only when present. /opt is skipped if world-writable.
+func extraROSystemDirs() []string {
+	return extraROSystemDirsFrom("/nix/store", "/opt")
+}
+
+func extraROSystemDirsFrom(nixStore, opt string) []string {
+	var dirs []string
+	if fi, err := os.Stat(nixStore); err == nil && fi.IsDir() {
+		dirs = append(dirs, nixStore)
+	}
+	if fi, err := os.Stat(opt); err == nil && fi.IsDir() && fi.Mode().Perm()&0o002 == 0 {
+		dirs = append(dirs, opt)
+	}
+	return dirs
+}
+
 func appendSysMountArgs(args []string) []string {
 	args = append(args, "--ro-bind", "/usr", "/usr")
 	// Preserve symlink topology on merged-/usr distros (e.g. Arch/Omarchy, Debian)
@@ -133,6 +150,9 @@ func appendSysMountArgs(args []string) []string {
 		if fi.IsDir() {
 			args = append(args, "--ro-bind", sysPath, sysPath)
 		}
+	}
+	for _, extraDir := range extraROSystemDirs() {
+		args = append(args, "--ro-bind", extraDir, extraDir)
 	}
 	return args
 }

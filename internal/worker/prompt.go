@@ -2,6 +2,8 @@ package worker
 
 import (
 	"fmt"
+	"path"
+	"slices"
 	"strings"
 
 	"rail/internal/plan"
@@ -10,6 +12,7 @@ import (
 
 const (
 	defaultBriefMaxFiles   = 200
+	maxBriefOmittedDirs    = 12
 	maxBriefErrorTailBytes = verifier.DefaultErrorTailBytes
 	maxBriefDiffBytes      = 8192
 	maxBriefDiffStatBytes  = 2048
@@ -90,7 +93,11 @@ func BuildStepBriefWithContext(
 			fmt.Fprintf(&b, "- %s\n", f)
 		}
 		if len(fileList) > limit {
-			fmt.Fprintf(&b, "- ... (%d more files; use search)\n", len(fileList)-limit)
+			if summary := summarizeOmittedDirs(fileList[limit:]); summary != "" {
+				fmt.Fprintf(&b, "- ... (%d more files: %s; use search)\n", len(fileList)-limit, summary)
+			} else {
+				fmt.Fprintf(&b, "- ... (%d more files; use search)\n", len(fileList)-limit)
+			}
 		}
 	}
 
@@ -143,4 +150,47 @@ func BuildRalphResetBrief(
 		}
 	}
 	return b.String()
+}
+
+func summarizeOmittedDirs(files []string) string {
+	if len(files) == 0 {
+		return ""
+	}
+	counts := make(map[string]int)
+	for _, f := range files {
+		clean := path.Clean(strings.TrimPrefix(f, "./"))
+		top, _, hasSlash := strings.Cut(clean, "/")
+		key := "(root)"
+		if hasSlash && top != "" && top != "." {
+			key = top + "/"
+		}
+		counts[key]++
+	}
+	type dirCount struct {
+		dir   string
+		count int
+	}
+	entries := make([]dirCount, 0, len(counts))
+	for dir, count := range counts {
+		entries = append(entries, dirCount{dir: dir, count: count})
+	}
+	slices.SortFunc(entries, func(a, b dirCount) int {
+		if a.count != b.count {
+			return b.count - a.count
+		}
+		return strings.Compare(a.dir, b.dir)
+	})
+	shown := min(len(entries), maxBriefOmittedDirs)
+	parts := make([]string, 0, shown+1)
+	for _, e := range entries[:shown] {
+		noun := "files"
+		if e.count == 1 {
+			noun = "file"
+		}
+		parts = append(parts, fmt.Sprintf("%s (%d %s)", e.dir, e.count, noun))
+	}
+	if len(entries) > shown {
+		parts = append(parts, fmt.Sprintf("+%d other dirs", len(entries)-shown))
+	}
+	return strings.Join(parts, ", ")
 }
