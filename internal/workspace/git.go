@@ -764,8 +764,21 @@ func BuildSnapshot(ctx context.Context, worktreeRoot *Root, dstDir string, exclu
 			continue
 		}
 		if err := worktreeRoot.CopyInto(dstRoot, rel); err != nil {
-			if isNotFound(err) {
-				// File tracked in index but deleted in working tree.
+			if isNotFound(err) || errors.Is(err, ErrIsDir) {
+				// File deleted in working tree or git submodule directory.
+				continue
+			}
+			if errors.Is(err, ErrSymlinkEncountered) {
+				if target, lerr := worktreeRoot.ReadlinkRel(rel); lerr == nil {
+					if serr := dstRoot.CreateSymlinkRel(rel, target); serr != nil &&
+						!errors.Is(serr, ErrPathEscape) &&
+						!errors.Is(serr, ErrSymlinkEncountered) &&
+						!errors.Is(serr, ErrIsDir) &&
+						!errors.Is(serr, ErrInvalidPath) {
+						_ = dstRoot.Close()
+						return nil, fmt.Errorf("snapshot symlink %q: %w", rel, serr)
+					}
+				}
 				continue
 			}
 			_ = dstRoot.Close()

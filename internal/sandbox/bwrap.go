@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -144,6 +145,8 @@ type bwrapRunner struct {
 	systemdRunPath string
 	useCgroup      bool
 	reaper         *reaper
+	overlayOnce    sync.Once
+	overlayOK      bool
 }
 
 // NewBwrapRunner constructs a bubblewrap + seccomp-bpf Runner, optionally wrapped in
@@ -201,29 +204,26 @@ func (r *bwrapRunner) ExecIsolated(ctx context.Context, req ExecRequest) (ExecRe
 		return ExecResult{}, err
 	}
 
-	// Acquire an owned duplicate of SnapshotFD so we never close a caller-owned fd.
-	var snapFD int
-	if req.SnapshotFD > 0 {
-		dupFD, err := unix.FcntlInt(uintptr(req.SnapshotFD), unix.F_DUPFD_CLOEXEC, 0)
-		if err != nil {
-			return ExecResult{}, fmt.Errorf("%w: dup snapshot fd: %w", ErrInvalidRequest, err)
-		}
-		snapFD = dupFD
-	} else {
-		absSnap, err := filepath.Abs(req.SnapshotDir)
-		if err != nil {
-			return ExecResult{}, fmt.Errorf("resolve snapshot dir %q: %w", req.SnapshotDir, err)
-		}
-		fd, err := unix.Open(absSnap, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-		if err != nil {
-			return ExecResult{}, fmt.Errorf("%w: open snapshot dir %q: %w", ErrInvalidRequest, absSnap, err)
-		}
-		snapFD = fd
+	// Determine whether to mount /workspace via ephemeral tmpfs overlayfs.
+	snapPath := req.SnapshotDir
+	if snapPath == "" && req.SnapshotFD > 0 {
+		snapPath, _ = os.Readlink(fmt.Sprintf("/proc/self/fd/%d", req.SnapshotFD))
 	}
-	snapFile := os.NewFile(uintptr(snapFD), "rail-snapshot")
-	var closeSnapOnce sync.Once
-	closeSnap := func() { closeSnapOnce.Do(func() { _ = snapFile.Close() }) }
-	defer closeSnap()
+	useOverlay := false
+	if req.WritableOverlay && snapPath != "" && !strings.ContainsRune(snapPath, ':') {
+		if fi, serr := os.Stat(snapPath); serr == nil && fi.IsDir() && r.supportsTmpOverlay() {
+			useOverlay = true
+		}
+	}
+
+	var (
+		snapFile       *os.File
+		closeSnap      = func() {}
+		extraFiles     []*os.File
+		snapshotFDArg  = -1
+		seccompFDArg   = 3
+		overlaySrcPath string
+	)
 
 	// bwrap isolates networking via --unshare-net (keeping loopback functional for local tests),
 	// so do not block AF_INET/AF_INET6 inside the seccomp filter here.
@@ -240,9 +240,42 @@ func (r *bwrapRunner) ExecIsolated(ctx context.Context, req ExecRequest) (ExecRe
 	closeSeccomp := func() { closeSeccompOnce.Do(func() { _ = seccompFile.Close() }) }
 	defer closeSeccomp()
 
+	if useOverlay {
+		overlaySrcPath = snapPath
+		extraFiles = []*os.File{seccompFile}
+	} else {
+		// Acquire an owned duplicate of SnapshotFD so we never close a caller-owned fd.
+		var snapFD int
+		if req.SnapshotFD > 0 {
+			dupFD, err := unix.FcntlInt(uintptr(req.SnapshotFD), unix.F_DUPFD_CLOEXEC, 0)
+			if err != nil {
+				return ExecResult{}, fmt.Errorf("%w: dup snapshot fd: %w", ErrInvalidRequest, err)
+			}
+			snapFD = dupFD
+		} else {
+			absSnap, err := filepath.Abs(req.SnapshotDir)
+			if err != nil {
+				return ExecResult{}, fmt.Errorf("resolve snapshot dir %q: %w", req.SnapshotDir, err)
+			}
+			fd, err := unix.Open(absSnap, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+			if err != nil {
+				return ExecResult{}, fmt.Errorf("%w: open snapshot dir %q: %w", ErrInvalidRequest, absSnap, err)
+			}
+			snapFD = fd
+		}
+		snapFile = os.NewFile(uintptr(snapFD), "rail-snapshot")
+		var closeSnapOnce sync.Once
+		closeSnap = func() { closeSnapOnce.Do(func() { _ = snapFile.Close() }) }
+		defer closeSnap()
+		snapshotFDArg = 3
+		seccompFDArg = 4
+		extraFiles = []*os.File{snapFile, seccompFile}
+	}
+
 	limits := req.Limits.withDefaults()
 	homeDir, _ := os.UserHomeDir()
-	bwrapArgs := buildBwrapArgs(homeDir, absCache, 3, 4, envMap, req.Argv)
+	argv, safePATH := resolveArgvAndPATH(req.Argv, DefaultSafePATH, snapPath, absCache, homeDir)
+	bwrapArgs := buildBwrapArgs(homeDir, absCache, snapshotFDArg, overlaySrcPath, seccompFDArg, safePATH, envMap, argv)
 
 	var cmd *exec.Cmd
 	if r.useCgroup {
@@ -261,7 +294,7 @@ func (r *bwrapRunner) ExecIsolated(ctx context.Context, req ExecRequest) (ExecRe
 	} else {
 		cmd = exec.Command(r.bwrapPath, bwrapArgs...)
 	}
-	cmd.ExtraFiles = []*os.File{snapFile, seccompFile}
+	cmd.ExtraFiles = extraFiles
 
 	maxOut := req.MaxOutputBytes
 	if maxOut <= 0 {
@@ -275,7 +308,42 @@ func (r *bwrapRunner) ExecIsolated(ctx context.Context, req ExecRequest) (ExecRe
 	return outcomeToExecResult(outcome, BackendBwrap), runErr
 }
 
-func buildBwrapArgs(homeDir, cacheDir string, snapshotFD, seccompFD int, env map[string]string, argv []string) []string {
+func (r *bwrapRunner) supportsTmpOverlay() bool {
+	r.overlayOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "rail-ov-probe-*")
+		if err != nil {
+			return
+		}
+		defer func() { _ = os.RemoveAll(dir) }()
+		pctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		args := []string{
+			"--unshare-user", "--unshare-ipc", "--unshare-pid", "--unshare-net", "--unshare-uts", "--unshare-cgroup-try",
+			"--disable-userns", "--cap-drop", "ALL",
+			"--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+		}
+		args = appendSysMountArgs(args)
+		args = append(args,
+			"--ro-bind", "/etc", "/etc",
+			"--overlay-src", dir,
+			"--tmp-overlay", "/workspace",
+			"--chdir", "/workspace",
+			"--", "/bin/sh", "-c", "touch .rail_ov_ok",
+		)
+		if err := exec.CommandContext(pctx, r.bwrapPath, args...).Run(); err != nil {
+			return
+		}
+		if _, err := os.Lstat(filepath.Join(dir, ".rail_ov_ok")); os.IsNotExist(err) {
+			r.overlayOK = true
+		}
+	})
+	return r.overlayOK
+}
+
+func buildBwrapArgs(homeDir, cacheDir string, snapshotFD int, overlaySrcPath string, seccompFD int, safePATH string, env map[string]string, argv []string) []string {
+	if safePATH == "" {
+		safePATH = DefaultSafePATH
+	}
 	args := []string{
 		"--unshare-user",
 		"--unshare-ipc",
@@ -304,11 +372,18 @@ func buildBwrapArgs(homeDir, cacheDir string, snapshotFD, seccompFD int, env map
 		}
 	}
 
+	args = append(args, "--bind", cacheDir, cacheDir)
+	if overlaySrcPath != "" {
+		args = append(args,
+			"--overlay-src", overlaySrcPath,
+			"--tmp-overlay", "/workspace",
+		)
+	} else {
+		args = append(args, "--ro-bind-fd", strconv.Itoa(snapshotFD), "/workspace")
+	}
 	args = append(args,
-		"--bind", cacheDir, cacheDir,
-		"--ro-bind-fd", strconv.Itoa(snapshotFD), "/workspace",
 		"--chdir", "/workspace",
-		"--setenv", "PATH", DefaultSafePATH,
+		"--setenv", "PATH", safePATH,
 		"--setenv", "HOME", homeDir,
 		"--setenv", "TMPDIR", "/tmp",
 		"--setenv", "XDG_CACHE_HOME", cacheDir,
@@ -322,6 +397,160 @@ func buildBwrapArgs(homeDir, cacheDir string, snapshotFD, seccompFD int, env map
 	args = append(args, "--")
 	args = append(args, argv...)
 	return args
+}
+
+// trustedHomeToolchainMarkers identifies well-known user toolchain directories
+// under $HOME (e.g., mise, asdf, cargo/rustup, nvm, pyenv, rbenv, java, go, uv).
+// Directories are appended AFTER DefaultSafePATH so system binaries always win.
+var trustedHomeToolchainMarkers = []string{
+	".local/share/mise",
+	".local/bin",
+	".asdf",
+	".cargo/bin",
+	".rustup",
+	".nvm",
+	".volta",
+	".fnm",
+	".bun/bin",
+	".deno/bin",
+	".pyenv",
+	".rbenv",
+	".sdkman",
+	".jenv",
+	".go/bin",
+	"go/bin",
+	".dotnet",
+	".ghcup/bin",
+	".opam",
+	".nix-profile/bin",
+	".juliaup/bin",
+	".zig",
+}
+
+// resolveArgvAndPATH keeps basePATH first as the security boundary while appending
+// trusted host toolchain directories under $HOME (so wrappers like `make`, `npm`,
+// `cargo`, and `gradle` find mise/asdf/rustup/nvm/java/go tools) and allowing bare
+// argv[0] executables outside snapshotDir, cacheDir, os.TempDir(), and /tmp.
+func resolveArgvAndPATH(argv []string, basePATH, snapshotDir, cacheDir, homeDir string) ([]string, string) {
+	blocked := []string{snapshotDir, cacheDir, os.TempDir(), "/tmp"}
+	safePATH := buildSafePATH(basePATH, os.Getenv("PATH"), homeDir, blocked)
+	return resolveArgvAndPATHWithBlocked(argv, safePATH, blocked)
+}
+
+func buildSafePATH(basePATH, hostPATH, homeDir string, blockedDirs []string) string {
+	if basePATH == "" {
+		basePATH = DefaultSafePATH
+	}
+	parts := filepath.SplitList(basePATH)
+	seen := make(map[string]bool, len(parts))
+	for _, p := range parts {
+		if p != "" {
+			seen[p] = true
+		}
+	}
+	if homeDir == "" || hostPATH == "" {
+		return basePATH
+	}
+	resolvedHome := canonicalPath(homeDir)
+	sensitive := sensitiveHostPaths(homeDir)
+	blocked := append(slices.Clone(blockedDirs), sensitive...)
+
+	for _, dir := range filepath.SplitList(hostPATH) {
+		if dir == "" || !filepath.IsAbs(dir) || strings.ContainsAny(dir, ":\x00") || seen[dir] {
+			continue
+		}
+		if !isTrustedHomeToolchainDir(resolvedHome, dir) {
+			continue
+		}
+		if isDirBlocked(dir, blocked) {
+			continue
+		}
+		fi, err := os.Stat(dir)
+		if err != nil || !fi.IsDir() || fi.Mode().Perm()&0o002 != 0 {
+			continue
+		}
+		seen[dir] = true
+		parts = append(parts, dir)
+	}
+	return strings.Join(parts, ":")
+}
+
+func isTrustedHomeToolchainDir(resolvedHome, dir string) bool {
+	if resolvedHome == "" || dir == "" {
+		return false
+	}
+	canon := canonicalPath(dir)
+	rel, err := filepath.Rel(resolvedHome, canon)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	relSlash := filepath.ToSlash(rel)
+	for _, marker := range trustedHomeToolchainMarkers {
+		if relSlash == marker || strings.HasPrefix(relSlash, marker+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func isDirBlocked(dir string, blockedDirs []string) bool {
+	canon := canonicalPath(dir)
+	for _, b := range blockedDirs {
+		if b == "" {
+			continue
+		}
+		if isPathWithin(b, dir) || isPathWithin(b, canon) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveArgvAndPATHWithBlocked(argv []string, basePATH string, blockedDirs []string) ([]string, string) {
+	if basePATH == "" {
+		basePATH = DefaultSafePATH
+	}
+	if len(argv) == 0 || argv[0] == "" || strings.ContainsRune(argv[0], '/') {
+		return argv, basePATH
+	}
+	if _, err := lookPathInPATH(argv[0], basePATH); err == nil {
+		return argv, basePATH
+	}
+	found, err := exec.LookPath(argv[0])
+	if err != nil {
+		return argv, basePATH
+	}
+	abs, err := filepath.Abs(found)
+	if err != nil || !filepath.IsAbs(abs) {
+		return argv, basePATH
+	}
+	if isDirBlocked(abs, blockedDirs) {
+		return argv, basePATH
+	}
+	fi, err := os.Stat(abs)
+	if err != nil || fi.IsDir() || fi.Mode().Perm()&0o111 == 0 {
+		return argv, basePATH
+	}
+	outArgv := slices.Clone(argv)
+	outArgv[0] = abs
+	extraDir := filepath.Dir(abs)
+	if strings.ContainsAny(extraDir, ":\x00") || slices.Contains(filepath.SplitList(basePATH), extraDir) {
+		return outArgv, basePATH
+	}
+	return outArgv, basePATH + ":" + extraDir
+}
+
+func isPathWithin(dir, target string) bool {
+	if dir == "" || target == "" {
+		return false
+	}
+	canonDir := canonicalPath(dir)
+	canonTarget := canonicalPath(target)
+	rel, err := filepath.Rel(canonDir, canonTarget)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 func appendSysMountArgs(args []string) []string {

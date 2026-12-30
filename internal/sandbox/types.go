@@ -100,6 +100,11 @@ type ExecRequest struct {
 	Env            map[string]string
 	Limits         Limits
 	MaxOutputBytes int
+	// WritableOverlay mounts /workspace as an ephemeral tmpfs-backed overlayfs
+	// over the immutable snapshot when supported (bwrap --overlay-src/--tmp-overlay).
+	// Snapshot bytes on the host are never modified and all writes are discarded on exit.
+	// Defaults to false (strict read-only --ro-bind-fd /workspace).
+	WritableOverlay bool
 }
 
 // ExecResult contains the outcome and bounded output streams of an isolated command.

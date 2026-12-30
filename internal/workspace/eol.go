@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
+	"io"
 	"path"
 	"slices"
 	"strings"
@@ -13,6 +15,9 @@ import (
 
 // DeletedDigest is the sentinel digest recorded for files that do not exist.
 const DeletedDigest = "<deleted>"
+
+// DirDigest is the sentinel digest recorded for directory entries (e.g., git submodules).
+const DirDigest = "<dir>"
 
 // LineEnding describes a file's detected line-ending style.
 type LineEnding string
@@ -92,6 +97,56 @@ func HashFiles(root *Root, relPaths []string) (map[string]string, error) {
 		}
 		sum := sha256.Sum256(data)
 		hashes[rel] = hex.EncodeToString(sum[:])
+	}
+	return hashes, nil
+}
+
+// HashMonitoredFiles computes deterministic digests for drift and protection
+// monitoring across arbitrary repositories without failing on legitimate tracked
+// symlinks, git submodule directories, or files larger than maxHashFileBytes.
+// Regular files are streamed directly through SHA-256 (identical hex digests to
+// HashFiles), missing paths record DeletedDigest, symlinks record
+// "symlink:<sha256(target)>" without traversal, and directories record DirDigest.
+func HashMonitoredFiles(root *Root, relPaths []string) (map[string]string, error) {
+	if root == nil {
+		return nil, fmt.Errorf("%w: nil root", ErrInvalidPath)
+	}
+	hashes := make(map[string]string, len(relPaths))
+	for _, rel := range relPaths {
+		if _, seen := hashes[rel]; seen {
+			continue
+		}
+		f, err := root.OpenRead(rel)
+		if err != nil {
+			switch {
+			case isNotFound(err):
+				hashes[rel] = DeletedDigest
+				continue
+			case errors.Is(err, ErrSymlinkEncountered):
+				target, lerr := root.ReadlinkRel(rel)
+				if lerr != nil {
+					return nil, fmt.Errorf("hash symlink %q: %w", rel, lerr)
+				}
+				sum := sha256.Sum256([]byte(target))
+				hashes[rel] = "symlink:" + hex.EncodeToString(sum[:])
+				continue
+			case errors.Is(err, ErrIsDir):
+				hashes[rel] = DirDigest
+				continue
+			default:
+				return nil, fmt.Errorf("hash %q: %w", rel, err)
+			}
+		}
+		h := sha256.New()
+		_, copyErr := io.Copy(h, f)
+		closeErr := f.Close()
+		if copyErr != nil {
+			return nil, fmt.Errorf("hash %q: %w", rel, copyErr)
+		}
+		if closeErr != nil {
+			return nil, fmt.Errorf("close %q: %w", rel, closeErr)
+		}
+		hashes[rel] = hex.EncodeToString(h.Sum(nil))
 	}
 	return hashes, nil
 }

@@ -1130,3 +1130,53 @@ func TestToolRouter_AuditFixRegressions(t *testing.T) {
 		t.Fatal("applyIndentDelta must reject tab delta on space-indented line")
 	}
 }
+
+func TestLoop_RedactCallbackScrubsBriefDiffs(t *testing.T) {
+	dir, sha, root := setupWorkerRepo(t, map[string]string{
+		"src.go": "package p\nvar Token = \"old\"\n",
+	})
+	step := plan.Step{ID: "s1", Objective: "update token", WritableGlobs: []string{"src.go"}, VerifyCmd: []string{"go", "test"}}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	v, _ := verifier.New(verifier.Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(_ context.Context, _ sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			return sandbox.ExecResult{ExitCode: 1, Stderr: "fail"}, nil
+		}},
+	})
+	router := &ToolRouter{WorktreeRoot: root, Policy: pe, Verifier: v}
+	_ = os.WriteFile(filepath.Join(dir, "src.go"), []byte("package p\nvar Token = \"LIVE_SECRET_XYZ\"\n"), 0o644)
+
+	client := &scriptedClient{
+		responses: []*inference.ChatResponse{
+			{ToolCalls: []inference.ToolCall{{ID: "v1", Type: "function", Function: inference.ToolCallFunction{Name: "verify", Arguments: `{"command_id":null,"timeout_sec":null}`}}}},
+			{ToolCalls: []inference.ToolCall{{ID: "b1", Type: "function", Function: inference.ToolCallFunction{Name: "blocked", Arguments: `{"reason":"other","evidence":"done","attempted":["v1"]}`}}}},
+		},
+	}
+	loop, err := NewLoop(Config{
+		Client:           client,
+		Router:           router,
+		Step:             step,
+		MaxFailedAttempt: 3,
+		InitialDiff:      "diff --git a/src.go b/src.go\n+INIT_SECRET_ABC\n",
+		Redact: func(s string) string {
+			s = strings.ReplaceAll(s, "INIT_SECRET_ABC", "[REDACTED]")
+			return strings.ReplaceAll(s, "LIVE_SECRET_XYZ", "[REDACTED]")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := loop.RunStep(context.Background())
+	if res.Outcome != verifier.OutcomeBlocked || len(client.calls) != 2 {
+		t.Fatalf("unexpected run result: outcome=%s calls=%d", res.Outcome, len(client.calls))
+	}
+	att1 := client.calls[0].Messages[1].Content
+	att2 := client.calls[1].Messages[1].Content
+	if strings.Contains(att1, "INIT_SECRET_ABC") || !strings.Contains(att1, "[REDACTED]") {
+		t.Fatalf("Attempt 1 brief did not redact InitialDiff:\n%s", att1)
+	}
+	if strings.Contains(att2, "LIVE_SECRET_XYZ") || !strings.Contains(att2, "[REDACTED]") {
+		t.Fatalf("Attempt 2 brief did not redact live currentDiff:\n%s", att2)
+	}
+}

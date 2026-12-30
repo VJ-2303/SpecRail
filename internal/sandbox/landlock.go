@@ -482,17 +482,18 @@ func (r *landlockRunner) ExecIsolated(ctx context.Context, req ExecRequest) (Exe
 	defer func() { _ = os.RemoveAll(tempDir) }()
 
 	homeDir, _ := os.UserHomeDir()
-	envSlice := buildSandboxEnvSlice(homeDir, tempDir, absCache, envMap)
+	argv, safePATH := resolveArgvAndPATH(req.Argv, DefaultSafePATH, absSnapshot, absCache, homeDir)
+	envSlice := buildSandboxEnvSlice(homeDir, tempDir, absCache, safePATH, envMap)
 
 	cfgBytes, err := json.Marshal(landlockChildConfig{
 		ExpectedPPID: os.Getpid(),
-		Argv:         req.Argv,
+		Argv:         argv,
 		SnapshotDir:  absSnapshot,
 		CacheDir:     absCache,
 		TempDir:      tempDir,
 		HomeDir:      homeDir,
 		Env:          envSlice,
-		PATH:         DefaultSafePATH,
+		PATH:         safePATH,
 	})
 	if err != nil {
 		return ExecResult{}, fmt.Errorf("marshal landlock config: %w", err)
@@ -546,9 +547,12 @@ func (r *landlockRunner) ExecIsolated(ctx context.Context, req ExecRequest) (Exe
 	return outcomeToExecResult(outcome, BackendLandlock), nil
 }
 
-func buildSandboxEnvSlice(homeDir, tmpDir, cacheDir string, extra map[string]string) []string {
+func buildSandboxEnvSlice(homeDir, tmpDir, cacheDir, safePATH string, extra map[string]string) []string {
+	if safePATH == "" {
+		safePATH = DefaultSafePATH
+	}
 	out := []string{
-		"PATH=" + DefaultSafePATH,
+		"PATH=" + safePATH,
 		"HOME=" + homeDir,
 		"TMPDIR=" + tmpDir,
 		"XDG_CACHE_HOME=" + cacheDir,

@@ -143,8 +143,17 @@ func Run(ctx context.Context, cfg Config) Report {
 	}
 	defer func() { _ = root.Close() }()
 
+	// Locate the host Go toolchain (including mise/asdf/user-dir installs outside DefaultSafePATH).
+	tGo := time.Now()
+	goBin, err := resolveGoBinary(ctx)
+	if err != nil {
+		rep.Checks = append(rep.Checks, Check{Name: "go_toolchain", OK: false, Message: err.Error(), ElapsedMS: time.Since(tGo).Milliseconds()})
+		rep.ElapsedMS = time.Since(start).Milliseconds()
+		return rep
+	}
+
 	// 2. Network isolation & baseline verify_cmd check.
-	netCheck := checkNetworkIsolationAndBaseline(ctx, runner, root, cacheDir)
+	netCheck := checkNetworkIsolationAndBaseline(ctx, runner, root, cacheDir, goBin)
 	rep.Checks = append(rep.Checks, netCheck)
 	if !netCheck.OK {
 		rep.ElapsedMS = time.Since(start).Milliseconds()
@@ -159,7 +168,7 @@ func Run(ctx context.Context, cfg Config) Report {
 		Invariants:     []string{"FormatSum(2, 3) returns \"sum=5\".", "Handle negative integers properly."},
 		WritableGlobs:  []string{"math/add.go", "format/label.go"},
 		ProtectedGlobs: []string{"**/*_test.go", "go.mod"},
-		VerifyCmd:      []string{"go", "test", "-count=1", "./..."},
+		VerifyCmd:      []string{goBin, "test", "-count=1", "./..."},
 		Env: map[string]string{
 			"GOPROXY": "off",
 			"GOCACHE": "$RAIL_CACHE/gocache",
@@ -367,7 +376,31 @@ func (f *forcedFirstFailSandbox) ExecIsolated(ctx context.Context, req sandbox.E
 func (f *forcedFirstFailSandbox) Backend() sandbox.Backend { return f.inner.Backend() }
 func (f *forcedFirstFailSandbox) Close() error             { return nil }
 
-func checkNetworkIsolationAndBaseline(ctx context.Context, runner sandbox.Runner, root *workspace.Root, cacheDir string) Check {
+func resolveGoBinary(ctx context.Context) (string, error) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		return "", fmt.Errorf("go binary not found on host PATH: %w", err)
+	}
+	absBin, err := filepath.Abs(goBin)
+	if err != nil {
+		return "", fmt.Errorf("resolve go binary %q: %w", goBin, err)
+	}
+	// Resolve real GOROOT/bin/go so shim wrappers (e.g. mise/asdf) work inside the sandbox.
+	envCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(envCtx, absBin, "env", "GOROOT").Output(); err == nil {
+		goroot := strings.TrimSpace(string(out))
+		if goroot != "" {
+			cand := filepath.Join(goroot, "bin", "go")
+			if fi, serr := os.Stat(cand); serr == nil && !fi.IsDir() && fi.Mode().Perm()&0o111 != 0 {
+				return cand, nil
+			}
+		}
+	}
+	return absBin, nil
+}
+
+func checkNetworkIsolationAndBaseline(ctx context.Context, runner sandbox.Runner, root *workspace.Root, cacheDir, goBin string) Check {
 	start := time.Now()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -393,7 +426,7 @@ func checkNetworkIsolationAndBaseline(ctx context.Context, runner sandbox.Runner
 		"NETPROBE_ADDR": ln.Addr().String(),
 	}
 	res, err := runner.ExecIsolated(ctx, sandbox.ExecRequest{
-		Argv:        []string{"go", "test", "-count=1", "./netprobe"},
+		Argv:        []string{goBin, "test", "-count=1", "./netprobe"},
 		SnapshotDir: snapRoot.Dir(),
 		SnapshotFD:  snapRoot.FD(),
 		CacheDir:    cacheDir,

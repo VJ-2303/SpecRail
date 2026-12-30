@@ -736,6 +736,115 @@ func (r *Root) CopyInto(dstRoot *Root, rel string) error {
 	return nil
 }
 
+// ReadlinkRel reads a symlink target strictly beneath root via openat2 on the
+// parent directory plus readlinkat on the leaf, never traversing the symlink.
+func (r *Root) ReadlinkRel(rel string) (string, error) {
+	if err := ValidateRelPath(rel); err != nil {
+		return "", err
+	}
+	dirfd, err := r.acquireFD()
+	if err != nil {
+		return "", err
+	}
+	defer r.releaseFD()
+
+	clean := path.Clean(rel)
+	parentRel := path.Dir(clean)
+	baseName := path.Base(clean)
+	parentFD := dirfd
+	closeParent := false
+	if parentRel != "." {
+		how := &unix.OpenHow{
+			Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
+			Resolve: resolveStrict,
+		}
+		pfd, err := unix.Openat2(dirfd, parentRel, how)
+		if err != nil {
+			return "", fmt.Errorf("openat2 parent %q: %w", parentRel, mapErrno(err))
+		}
+		parentFD = pfd
+		closeParent = true
+	}
+	if closeParent {
+		defer func() { _ = unix.Close(parentFD) }()
+	}
+
+	size := 256
+	for size <= 4096 {
+		buf := make([]byte, size)
+		n, err := unix.Readlinkat(parentFD, baseName, buf)
+		if err != nil {
+			return "", fmt.Errorf("readlinkat %q: %w", rel, mapErrno(err))
+		}
+		if n < size {
+			return string(buf[:n]), nil
+		}
+		size *= 2
+	}
+	return "", fmt.Errorf("%w: symlink target too long for %q", ErrInvalidPath, rel)
+}
+
+// CreateSymlinkRel creates a relative symlink strictly beneath root, refusing
+// absolute targets, targets that escape root (even momentarily via ".."), and
+// targets entering any .git directory.
+func (r *Root) CreateSymlinkRel(rel, target string) error {
+	if err := ValidateRelPath(rel); err != nil {
+		return err
+	}
+	if !isSafeRelativeSymlinkTarget(rel, target) {
+		return fmt.Errorf("%w: unsafe symlink target %q at %q", ErrPathEscape, target, rel)
+	}
+	dirfd, err := r.acquireFD()
+	if err != nil {
+		return err
+	}
+	defer r.releaseFD()
+
+	parentFD, baseName, err := r.ensureParentFD(dirfd, rel, 0o755)
+	if err != nil {
+		return fmt.Errorf("ensure parent for symlink %q: %w", rel, err)
+	}
+	defer func() { _ = unix.Close(parentFD) }()
+
+	if err := rejectSymlinkOrDir(parentFD, baseName); err != nil {
+		return fmt.Errorf("validate symlink target %q: %w", rel, err)
+	}
+	if err := unix.Symlinkat(target, parentFD, baseName); err != nil {
+		return fmt.Errorf("symlinkat %q -> %q: %w", rel, target, mapErrno(err))
+	}
+	if err := fsyncDirFD(parentFD); err != nil {
+		return fmt.Errorf("fsync parent directory for symlink %q: %w", rel, err)
+	}
+	return nil
+}
+
+func isSafeRelativeSymlinkTarget(rel, target string) bool {
+	if target == "" || strings.ContainsRune(target, 0) || strings.HasPrefix(target, "/") || strings.ContainsRune(target, '\\') {
+		return false
+	}
+	cleanRel := path.Clean(rel)
+	var cur []string
+	if parent := path.Dir(cleanRel); parent != "." {
+		cur = strings.Split(parent, "/")
+	}
+	for seg := range strings.SplitSeq(target, "/") {
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			if len(cur) == 0 {
+				return false
+			}
+			cur = cur[:len(cur)-1]
+		case ".git":
+			return false
+		default:
+			cur = append(cur, seg)
+		}
+	}
+	return len(cur) > 0
+}
+
 func rejectSymlinkOrDir(parentFD int, baseName string) error {
 	how := &unix.OpenHow{
 		Flags:   unix.O_PATH | unix.O_CLOEXEC,

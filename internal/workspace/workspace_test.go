@@ -2,8 +2,10 @@ package workspace
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -511,5 +513,109 @@ func TestRootSymlinkAndErrorHardening(t *testing.T) {
 	if l, err := AcquireLock(lockLink); err == nil {
 		_ = l.Release()
 		t.Fatalf("expected AcquireLock to refuse symlink lockPath")
+	}
+}
+
+func TestSymlinkAndHashMonitoredFiles(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	runGitCmd := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t",
+			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+	}
+	runGitCmd("init", "-b", "main")
+
+	if err := os.MkdirAll(filepath.Join(repoDir, ".agents", "skills", "s1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDir, ".claude", "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDir, "submod"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, ".agents", "skills", "s1", "SKILL.md"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../.agents/skills/s1", filepath.Join(repoDir, ".claude", "skills", "s1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/passwd", filepath.Join(repoDir, "abs_link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../outside", filepath.Join(repoDir, ".claude", "esc_link")); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd("add", ".agents", ".claude", "abs_link")
+	runGitCmd("commit", "-m", "symlinks")
+
+	root, err := OpenRoot(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	// ReadlinkRel reads target without traversing.
+	gotTarget, err := root.ReadlinkRel(".claude/skills/s1")
+	if err != nil || gotTarget != "../../.agents/skills/s1" {
+		t.Fatalf("ReadlinkRel got (%q, %v), want ../../.agents/skills/s1", gotTarget, err)
+	}
+
+	// CreateSymlinkRel accepts safe relative target and rejects escaping/absolute/.git targets.
+	if err := root.CreateSymlinkRel("ok/link", "../.agents/skills/s1"); err != nil {
+		t.Fatalf("CreateSymlinkRel safe failed: %v", err)
+	}
+	for _, tc := range []struct {
+		rel, target string
+	}{
+		{"bad1", "/etc/passwd"},
+		{"a/bad2", "../../etc/passwd"},
+		{"a/bad3", "../.git/config"},
+	} {
+		if err := root.CreateSymlinkRel(tc.rel, tc.target); !errors.Is(err, ErrPathEscape) {
+			t.Fatalf("CreateSymlinkRel(%q, %q) err = %v, want ErrPathEscape", tc.rel, tc.target, err)
+		}
+	}
+
+	// HashMonitoredFiles handles regular files, symlinks, dirs, and missing files.
+	mon, err := HashMonitoredFiles(root, []string{".agents/skills/s1/SKILL.md", ".claude/skills/s1", "submod", "missing.txt"})
+	if err != nil {
+		t.Fatalf("HashMonitoredFiles failed: %v", err)
+	}
+	strict, err := HashFiles(root, []string{".agents/skills/s1/SKILL.md"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mon[".agents/skills/s1/SKILL.md"] != strict[".agents/skills/s1/SKILL.md"] {
+		t.Fatalf("regular file digest mismatch: mon=%q strict=%q", mon[".agents/skills/s1/SKILL.md"], strict[".agents/skills/s1/SKILL.md"])
+	}
+	if !strings.HasPrefix(mon[".claude/skills/s1"], "symlink:") || mon["submod"] != DirDigest || mon["missing.txt"] != DeletedDigest {
+		t.Fatalf("unexpected monitored digests: %+v", mon)
+	}
+
+	// BuildSnapshot preserves safe relative symlink and skips abs/escaping symlinks.
+	snapDir := t.TempDir()
+	snapRoot, err := BuildSnapshot(ctx, root, snapDir, nil)
+	if err != nil {
+		t.Fatalf("BuildSnapshot failed on repo with symlinks: %v", err)
+	}
+	defer func() { _ = snapRoot.Close() }()
+
+	if st, err := snapRoot.ReadlinkRel(".claude/skills/s1"); err != nil || st != "../../.agents/skills/s1" {
+		t.Fatalf("snapshot missing safe symlink: (%q, %v)", st, err)
+	}
+	if _, err := os.Lstat(filepath.Join(snapDir, "abs_link")); !os.IsNotExist(err) {
+		t.Fatalf("snapshot must skip absolute symlink abs_link (err=%v)", err)
+	}
+	if _, err := os.Lstat(filepath.Join(snapDir, ".claude", "esc_link")); !os.IsNotExist(err) {
+		t.Fatalf("snapshot must skip escaping symlink esc_link (err=%v)", err)
 	}
 }

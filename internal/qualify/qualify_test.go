@@ -83,3 +83,17 @@ func TestRunNilClientReportsElapsedOnConfigCheck(t *testing.T) {
 		t.Fatalf("elapsed_ms must be set: %+v", rep)
 	}
 }
+
+func TestResolveGoBinary(t *testing.T) {
+	goBin, err := resolveGoBinary(context.Background())
+	if err != nil {
+		t.Fatalf("resolveGoBinary failed: %v", err)
+	}
+	if !strings.HasPrefix(goBin, "/") {
+		t.Fatalf("expected absolute go binary path, got %q", goBin)
+	}
+	fi, err := os.Stat(goBin)
+	if err != nil || fi.IsDir() || fi.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("resolved go binary %q is not executable: fi=%v err=%v", goBin, fi, err)
+	}
+}

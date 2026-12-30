@@ -264,6 +264,18 @@ func marshalBoundedJSONWithExit(v any, fallbackExit int, redactor *redact.Redact
 		if len(pkt.Invariants) > 2 {
 			pkt.Invariants = pkt.Invariants[:2]
 		}
+		if len(pkt.Interfaces) > 2 {
+			pkt.Interfaces = pkt.Interfaces[:2]
+		}
+		if len(pkt.WritableGlobs) > 4 {
+			pkt.WritableGlobs = pkt.WritableGlobs[:4]
+		}
+		if len(pkt.ProtectedGlobs) > 4 {
+			pkt.ProtectedGlobs = pkt.ProtectedGlobs[:4]
+		}
+		if len(pkt.OraclePaths) > 4 {
+			pkt.OraclePaths = pkt.OraclePaths[:4]
+		}
 		if len(pkt.AttemptLedger) > 2 {
 			pkt.AttemptLedger = pkt.AttemptLedger[len(pkt.AttemptLedger)-2:]
 		}

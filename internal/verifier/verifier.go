@@ -295,7 +295,7 @@ func (v *Verifier) RunGate(ctx context.Context, commandID string, timeoutOverrid
 	if err != nil {
 		return nil, err
 	}
-	preHashes, err := workspace.HashFiles(v.cfg.WorktreeRoot, trackedBefore)
+	preHashes, err := workspace.HashMonitoredFiles(v.cfg.WorktreeRoot, trackedBefore)
 	if err != nil {
 		return nil, fmt.Errorf("hash files before verification: %w", err)
 	}
@@ -347,7 +347,7 @@ func (v *Verifier) RunGate(ctx context.Context, commandID string, timeoutOverrid
 	if err != nil {
 		return nil, err
 	}
-	postHashes, err := workspace.HashFiles(v.cfg.WorktreeRoot, trackedAfter)
+	postHashes, err := workspace.HashMonitoredFiles(v.cfg.WorktreeRoot, trackedAfter)
 	if err != nil {
 		return nil, fmt.Errorf("hash files after verification: %w", err)
 	}
@@ -373,12 +373,13 @@ func (v *Verifier) runCommandWithControlProbe(
 	candHash string,
 ) (*GateResult, error) {
 	res, err := v.cfg.Sandbox.ExecIsolated(ctx, sandbox.ExecRequest{
-		Argv:        argv,
-		SnapshotDir: snapRoot.Dir(),
-		SnapshotFD:  snapRoot.FD(),
-		CacheDir:    v.cfg.CacheDir,
-		Env:         v.expandedEnv,
-		Limits:      limits,
+		Argv:            argv,
+		SnapshotDir:     snapRoot.Dir(),
+		SnapshotFD:      snapRoot.FD(),
+		CacheDir:        v.cfg.CacheDir,
+		Env:             v.expandedEnv,
+		Limits:          limits,
+		WritableOverlay: true,
 	})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -457,12 +458,13 @@ func (v *Verifier) runCommandWithControlProbe(
 
 	// Baseline passed -> rerun candidate once to detect flakiness.
 	rerun, rerunErr := v.cfg.Sandbox.ExecIsolated(ctx, sandbox.ExecRequest{
-		Argv:        argv,
-		SnapshotDir: snapRoot.Dir(),
-		SnapshotFD:  snapRoot.FD(),
-		CacheDir:    v.cfg.CacheDir,
-		Env:         v.expandedEnv,
-		Limits:      limits,
+		Argv:            argv,
+		SnapshotDir:     snapRoot.Dir(),
+		SnapshotFD:      snapRoot.FD(),
+		CacheDir:        v.cfg.CacheDir,
+		Env:             v.expandedEnv,
+		Limits:          limits,
+		WritableOverlay: true,
 	})
 	if rerunErr == nil && rerun.ExitCode == 0 && !rerun.TimedOut && !rerun.OOMKilled && rerun.Signal == "" {
 		out.Outcome = OutcomeFlaky
@@ -503,12 +505,13 @@ func (v *Verifier) RunControlProbe(ctx context.Context, argv []string, limits sa
 	}
 
 	return v.cfg.Sandbox.ExecIsolated(ctx, sandbox.ExecRequest{
-		Argv:        argv,
-		SnapshotDir: baseRoot.Dir(),
-		SnapshotFD:  baseRoot.FD(),
-		CacheDir:    v.cfg.CacheDir,
-		Env:         v.expandedEnv,
-		Limits:      limits,
+		Argv:            argv,
+		SnapshotDir:     baseRoot.Dir(),
+		SnapshotFD:      baseRoot.FD(),
+		CacheDir:        v.cfg.CacheDir,
+		Env:             v.expandedEnv,
+		Limits:          limits,
+		WritableOverlay: true,
 	})
 }
 
@@ -606,12 +609,13 @@ func (v *Verifier) execInSnapshot(ctx context.Context, argv []string, limits san
 		_ = os.RemoveAll(snapDir)
 	}()
 	return v.cfg.Sandbox.ExecIsolated(ctx, sandbox.ExecRequest{
-		Argv:        argv,
-		SnapshotDir: snapRoot.Dir(),
-		SnapshotFD:  snapRoot.FD(),
-		CacheDir:    v.cfg.CacheDir,
-		Env:         v.expandedEnv,
-		Limits:      limits,
+		Argv:            argv,
+		SnapshotDir:     snapRoot.Dir(),
+		SnapshotFD:      snapRoot.FD(),
+		CacheDir:        v.cfg.CacheDir,
+		Env:             v.expandedEnv,
+		Limits:          limits,
+		WritableOverlay: true,
 	})
 }
 
@@ -662,7 +666,7 @@ func (v *Verifier) hashProtectedAndOracle(ctx context.Context) (map[string]strin
 	}
 	slices.Sort(targets)
 	targets = slices.Compact(targets)
-	return workspace.HashFiles(v.cfg.WorktreeRoot, targets)
+	return workspace.HashMonitoredFiles(v.cfg.WorktreeRoot, targets)
 }
 
 func (v *Verifier) checkOracleIntegrity() error {

@@ -572,6 +572,44 @@ func TestRecoverStartup_RootCommitCorruptMissingAndMismatch(t *testing.T) {
 	}
 }
 
+func TestMarshalBoundedJSONTrimsNewEscalationLists(t *testing.T) {
+	red := redact.NewFromEnv()
+	makeItems := func(prefix string, n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = prefix + strings.Repeat("x", 180)
+		}
+		return out
+	}
+	pkt := EscalationPacket{
+		RunID:          "run_big",
+		StepID:         "s1",
+		PauseReason:    "max_attempts_exhausted",
+		ExitCode:       ExitPaused,
+		Objective:      "obj",
+		Interfaces:     makeItems("iface_", 20),
+		WritableGlobs:  makeItems("write_", 20),
+		ProtectedGlobs: makeItems("prot_", 20),
+		OraclePaths:    makeItems("oracle_", 20),
+		NextCmd:        "rail resume run_big",
+	}
+	raw, err := marshalBoundedJSONWithExit(pkt, ExitPaused, red)
+	if err != nil {
+		t.Fatalf("marshalBoundedJSONWithExit: %v", err)
+	}
+	if len(raw) > maxStdoutBytes {
+		t.Fatalf("output exceeded %d bytes: %d", maxStdoutBytes, len(raw))
+	}
+	var decoded EscalationPacket
+	if err := jsonv2.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("decode shrunk packet: %v", err)
+	}
+	if decoded.PauseReason != "max_attempts_exhausted" || len(decoded.Interfaces) != 2 || len(decoded.WritableGlobs) != 4 || len(decoded.ProtectedGlobs) != 4 || len(decoded.OraclePaths) != 4 {
+		t.Fatalf("expected trimmed escalation packet instead of truncated summary, got pause=%q if=%d w=%d p=%d o=%d raw=%s",
+			decoded.PauseReason, len(decoded.Interfaces), len(decoded.WritableGlobs), len(decoded.ProtectedGlobs), len(decoded.OraclePaths), string(raw))
+	}
+}
+
 func itoa64(v int64) string {
 	b, _ := jsonv2.Marshal(v)
 	return string(b)

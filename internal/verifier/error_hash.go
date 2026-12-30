@@ -12,13 +12,15 @@ import (
 )
 
 var (
-	reHexAddr    = regexp.MustCompile(`0x[0-9a-fA-F]{6,16}`)
-	reTimestamp  = regexp.MustCompile(`\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?`)
-	reTmpPath    = regexp.MustCompile(`/tmp/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*`)
-	reDuration   = regexp.MustCompile(`\b\d+(?:\.\d+)?(?:ns|µs|us|ms|s)\b`)
-	reGoroutine  = regexp.MustCompile(`\bgoroutine \d+\b`)
-	rePID        = regexp.MustCompile(`\b(?:pid|PID)[= ]\d+\b`)
-	reMultiSpace = regexp.MustCompile(`[ \t]+`)
+	reHexAddr      = regexp.MustCompile(`0x[0-9a-fA-F]{6,16}`)
+	reTimestamp    = regexp.MustCompile(`\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?`)
+	reTmpPath      = regexp.MustCompile(`/tmp/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*`)
+	reDuration     = regexp.MustCompile(`\b\d+(?:\.\d+)?(?:ns|µs|us|ms|s)\b`)
+	reNodeDuration = regexp.MustCompile(`\bduration_ms[: ]+\d+(?:\.\d+)?\b`)
+	reRubyRate     = regexp.MustCompile(`\b\d+(?:\.\d+)? (runs|assertions)/s\b`)
+	reGoroutine    = regexp.MustCompile(`\bgoroutine \d+\b`)
+	rePID          = regexp.MustCompile(`\b(?:pid|PID)[= ]\d+\b`)
+	reMultiSpace   = regexp.MustCompile(`[ \t]+`)
 )
 
 // NormalizeErrorOutput strips ANSI escapes and volatile runtime noise so
@@ -32,6 +34,8 @@ func NormalizeErrorOutput(output string) string {
 	s = reGoroutine.ReplaceAllString(s, "goroutine <N>")
 	s = rePID.ReplaceAllString(s, "pid=<N>")
 	s = reDuration.ReplaceAllString(s, "<DUR>")
+	s = reNodeDuration.ReplaceAllString(s, "duration_ms <DUR>")
+	s = reRubyRate.ReplaceAllString(s, "<N> $1/s")
 
 	lines := strings.Split(s, "\n")
 	out := make([]string, 0, len(lines))

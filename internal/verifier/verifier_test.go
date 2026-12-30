@@ -746,3 +746,17 @@ func TestControlProbeCancellation(t *testing.T) {
 		t.Fatalf("expected only initial sandbox call before cancel, calls=%d", calls)
 	}
 }
+
+func TestNormalizeErrorOutputMultiLanguage(t *testing.T) {
+	node1 := "not ok 1 - add\n  duration_ms 1.23456\n  expected: 5\n  actual: 0\n"
+	node2 := "not ok 1 - add\n  duration_ms 98.76543\n  expected: 5\n  actual: 0\n"
+	if h1, h2 := NormalizeErrorHash([]string{"node", "--test"}, node1), NormalizeErrorHash([]string{"node", "--test"}, node2); h1 != h2 {
+		t.Fatalf("node duration_ms should normalize identically: %s != %s", h1, h2)
+	}
+
+	ruby1 := "Finished in 0.001234s, 810.3728 runs/s, 810.3728 assertions/s.\n1 failures"
+	ruby2 := "Finished in 0.008812s, 113.4816 runs/s, 113.4816 assertions/s.\n1 failures"
+	if h1, h2 := NormalizeErrorHash([]string{"ruby", "test.rb"}, ruby1), NormalizeErrorHash([]string{"ruby", "test.rb"}, ruby2); h1 != h2 {
+		t.Fatalf("ruby minitest rate should normalize identically: %s != %s", h1, h2)
+	}
+}

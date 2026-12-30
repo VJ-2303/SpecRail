@@ -596,7 +596,7 @@ func (c *coordinator) checkProtectedHashesOnResume(
 		if excludePaths[path.Clean(rel)] {
 			continue
 		}
-		actual, herr := workspace.HashFiles(wtRoot, []string{rel})
+		actual, herr := workspace.HashMonitoredFiles(wtRoot, []string{rel})
 		if herr != nil {
 			mismatches = append(mismatches, fmt.Sprintf("%s (integrity error: %v)", rel, herr))
 			continue
@@ -964,6 +964,7 @@ func (c *coordinator) executeLoop(
 			FileList:           relevantFiles,
 			InitialErrorTail:   initialErrorTail,
 			InitialDiff:        initialDiff,
+			Redact:             c.redactor.RedactString,
 			Attempt1Effort:     inference.ReasoningEffort(c.cfg.Inference.Attempt1ReasoningEffort),
 			RetryEffort:        inference.ReasoningEffort(c.cfg.Inference.RetryReasoningEffort),
 			MaxFailedAttempt:   c.cfg.Budgets.MaxFailedAttempts,
@@ -1240,7 +1241,7 @@ func (c *coordinator) hashProtectedFiles(wtRoot *workspace.Root, allFiles []stri
 	}
 	slices.Sort(targets)
 	targets = slices.Compact(targets)
-	digests, err := workspace.HashFiles(wtRoot, targets)
+	digests, err := workspace.HashMonitoredFiles(wtRoot, targets)
 	if err != nil {
 		c.warnArtifact("hash protected files", err)
 		return nil

@@ -71,6 +71,7 @@ type Config struct {
 	PreserveThinking   bool
 	InitialErrorTail   string
 	InitialDiff        string
+	Redact             func(string) string
 	OnAttemptStart     func(attemptNum int, effort inference.ReasoningEffort)
 	OnUsage            func(attemptNum, turnNum int, usage inference.Usage, latency time.Duration)
 	OnAttemptFinish    func(rec AttemptRecord)
@@ -160,6 +161,9 @@ func (l *Loop) RunStep(ctx context.Context) StepResult {
 			if len(l.cfg.Router.ExcludePaths) > 0 {
 				initDiff = filterExcludedDiffSections(initDiff, l.cfg.Router.ExcludePaths)
 			}
+			if l.cfg.Redact != nil {
+				initDiff = l.cfg.Redact(initDiff)
+			}
 			brief = BuildStepBriefWithContext(l.cfg.Step, l.cfg.FileList, l.cfg.ContextItems, 200, l.cfg.InitialErrorTail, initDiff)
 		} else {
 			dir := l.cfg.Router.WorktreeRoot.Dir()
@@ -173,6 +177,9 @@ func (l *Loop) RunStep(ctx context.Context) StepResult {
 			}
 			if len(l.cfg.Router.ExcludePaths) > 0 {
 				currentDiff = filterExcludedDiffSections(currentDiff, l.cfg.Router.ExcludePaths)
+			}
+			if l.cfg.Redact != nil {
+				currentDiff = l.cfg.Redact(currentDiff)
 			}
 			currentDiff = truncateUTF8Prefix(strings.TrimSpace(currentDiff), maxBriefDiffBytes, "\n... [diff truncated]")
 			repeatedHash := ""

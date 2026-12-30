@@ -1047,3 +1047,128 @@ func TestEvictCacheLRUEdgeCasesAndHeadroomErrors(t *testing.T) {
 		t.Fatalf("file cacheDir headroom = %+v, want fail", c)
 	}
 }
+
+func TestResolveArgvAndPATH(t *testing.T) {
+	baseDir := t.TempDir()
+	toolDir := t.TempDir()
+	blockedDir := t.TempDir()
+
+	writeExec := func(dir, name string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	writeExec(baseDir, "sysbin")
+	customBin := writeExec(toolDir, "customtool")
+	writeExec(blockedDir, "blockedtool")
+	if err := os.Symlink(filepath.Join(blockedDir, "blockedtool"), filepath.Join(toolDir, "symblocked")); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PATH", toolDir+":"+blockedDir+":"+baseDir)
+
+	// Already in basePATH: untouched.
+	argv, gotPATH := resolveArgvAndPATHWithBlocked([]string{"sysbin", "-v"}, baseDir, []string{blockedDir})
+	if argv[0] != "sysbin" || gotPATH != baseDir {
+		t.Fatalf("sysbin: got argv=%v path=%q, want unchanged", argv, gotPATH)
+	}
+
+	// Explicit path containing '/': untouched.
+	explicit := "/usr/bin/env"
+	argv, gotPATH = resolveArgvAndPATHWithBlocked([]string{explicit, "true"}, baseDir, []string{blockedDir})
+	if argv[0] != explicit || gotPATH != baseDir {
+		t.Fatalf("explicit: got argv=%v path=%q, want unchanged", argv, gotPATH)
+	}
+
+	// Resolved outside basePATH and outside blockedDirs: rewritten to abs path, dir appended AFTER basePATH.
+	argv, gotPATH = resolveArgvAndPATHWithBlocked([]string{"customtool", "arg1"}, baseDir, []string{blockedDir})
+	if argv[0] != customBin || gotPATH != baseDir+":"+toolDir {
+		t.Fatalf("customtool: got argv=%v path=%q, want %q / %q", argv, gotPATH, customBin, baseDir+":"+toolDir)
+	}
+
+	// Resolved inside blockedDirs: refused.
+	argv, gotPATH = resolveArgvAndPATHWithBlocked([]string{"blockedtool"}, baseDir, []string{blockedDir})
+	if argv[0] != "blockedtool" || gotPATH != baseDir {
+		t.Fatalf("blockedtool: got argv=%v path=%q, want refused", argv, gotPATH)
+	}
+
+	// Symlink pointing into blockedDirs: refused.
+	argv, gotPATH = resolveArgvAndPATHWithBlocked([]string{"symblocked"}, baseDir, []string{blockedDir})
+	if argv[0] != "symblocked" || gotPATH != baseDir {
+		t.Fatalf("symblocked: got argv=%v path=%q, want refused", argv, gotPATH)
+	}
+}
+
+func TestBuildSafePATHAndTmpOverlay(t *testing.T) {
+	home := t.TempDir()
+	miseJava := filepath.Join(home, ".local", "share", "mise", "installs", "java", "17", "bin")
+	cargoBin := filepath.Join(home, ".cargo", "bin")
+	untrusted := filepath.Join(home, ".t3", "bin")
+	sshBin := filepath.Join(home, ".ssh", "bin")
+	worldWritable := filepath.Join(home, ".local", "bin")
+	blockedDir := filepath.Join(home, ".nvm", "v22", "bin")
+
+	for _, d := range []string{miseJava, cargoBin, untrusted, sshBin, worldWritable, blockedDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(worldWritable, 0o777); err != nil {
+		t.Fatal(err)
+	}
+
+	hostPATH := strings.Join([]string{untrusted, sshBin, worldWritable, blockedDir, miseJava, cargoBin}, ":")
+	got := buildSafePATH(DefaultSafePATH, hostPATH, home, []string{blockedDir})
+	if !strings.HasPrefix(got, DefaultSafePATH) {
+		t.Fatalf("safePATH must keep DefaultSafePATH first, got %q", got)
+	}
+	for _, want := range []string{miseJava, cargoBin} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("safePATH missing trusted toolchain dir %q: %q", want, got)
+		}
+	}
+	for _, forbid := range []string{untrusted, sshBin, worldWritable, blockedDir} {
+		if strings.Contains(got, forbid) {
+			t.Fatalf("safePATH must exclude %q: %q", forbid, got)
+		}
+	}
+
+	// Live bwrap check for WritableOverlay keeping snapshot untouched.
+	rep := ProbeEnv(context.Background(), t.TempDir(), 1<<30, nil)
+	if rep.SelectedBackend != BackendBwrap {
+		t.Skip("bwrap backend unavailable for tmp-overlay live test")
+	}
+	runner, err := NewBwrapRunner(rep.HasCgroupV2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = runner.Close() }()
+
+	snapDir := t.TempDir()
+	cacheDir := t.TempDir()
+	origFile := filepath.Join(snapDir, "src.txt")
+	if err := os.WriteFile(origFile, []byte("orig\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := runner.ExecIsolated(context.Background(), ExecRequest{
+		Argv:            []string{"sh", "-c", "echo edited > /workspace/src.txt && echo art > /workspace/build.out && cat /workspace/src.txt && cat /workspace/build.out"},
+		SnapshotDir:     snapDir,
+		CacheDir:        cacheDir,
+		WritableOverlay: true,
+	})
+	if err != nil {
+		t.Fatalf("WritableOverlay ExecIsolated error: %v", err)
+	}
+	if res.ExitCode != 0 || !strings.Contains(res.Stdout, "edited") || !strings.Contains(res.Stdout, "art") {
+		t.Fatalf("unexpected WritableOverlay result: %+v", res)
+	}
+	if data, _ := os.ReadFile(origFile); string(data) != "orig\n" {
+		t.Fatalf("host snapshot file was mutated: %q", string(data))
+	}
+	if _, err := os.Lstat(filepath.Join(snapDir, "build.out")); !os.IsNotExist(err) {
+		t.Fatalf("host snapshot gained overlay artifact build.out (err=%v)", err)
+	}
+}
