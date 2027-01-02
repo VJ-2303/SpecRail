@@ -126,6 +126,26 @@ const missingConfigHint = `schema_version = 1
 base_url = "http://127.0.0.1:8000/v1"
 model_id = "<your-model-id>"`
 
+// CheckOutsideRepo resolves symlinks on both path and repoRoot and returns
+// ErrConfigInsideRepo if path resolves inside repoRoot.
+func CheckOutsideRepo(path, repoRoot string) error {
+	if repoRoot == "" {
+		return nil
+	}
+	resolvedConfig, err := workspace.ResolveCanonicalPath(path)
+	if err != nil {
+		return fmt.Errorf("config: resolve path %q: %w", path, err)
+	}
+	resolvedRepo, err := workspace.ResolveCanonicalPath(repoRoot)
+	if err != nil {
+		return fmt.Errorf("config: resolve repo root %q: %w", repoRoot, err)
+	}
+	if isInside(resolvedRepo, resolvedConfig) {
+		return fmt.Errorf("%w: %q resolves to %q inside %q", ErrConfigInsideRepo, path, resolvedConfig, resolvedRepo)
+	}
+	return nil
+}
+
 // Load reads, strictly decodes, and validates config.toml at path. When
 // repoRoot is non-empty, Load resolves symlinks on both paths and refuses any
 // config that resolves inside the target repository with ErrConfigInsideRepo.
@@ -133,18 +153,8 @@ func Load(path, repoRoot string) (*Config, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("config: path is empty")
 	}
-	if repoRoot != "" {
-		resolvedConfig, err := workspace.ResolveCanonicalPath(path)
-		if err != nil {
-			return nil, fmt.Errorf("config: resolve path %q: %w", path, err)
-		}
-		resolvedRepo, err := workspace.ResolveCanonicalPath(repoRoot)
-		if err != nil {
-			return nil, fmt.Errorf("config: resolve repo root %q: %w", repoRoot, err)
-		}
-		if isInside(resolvedRepo, resolvedConfig) {
-			return nil, fmt.Errorf("%w: %q resolves to %q inside %q", ErrConfigInsideRepo, path, resolvedConfig, resolvedRepo)
-		}
+	if err := CheckOutsideRepo(path, repoRoot); err != nil {
+		return nil, err
 	}
 
 	data, err := os.ReadFile(path)
@@ -190,6 +200,9 @@ func formatDecodeError(path string, err error) error {
 	return fmt.Errorf("config: decode %q: %w", path, err)
 }
 
+// MaxDurationSeconds prevents int64 nanosecond overflow when converting seconds to time.Duration.
+const MaxDurationSeconds = 1<<31 - 1
+
 // Validate checks every field of Config and returns a *ValidationError
 // containing all failures at once.
 func (c *Config) Validate() error {
@@ -217,8 +230,8 @@ func (c *Config) Validate() error {
 	if inf.ContextWindow > 0 && inf.MaxOutputTokens > 0 && inf.MaxOutputTokens >= inf.ContextWindow {
 		errs = append(errs, fmt.Sprintf("inference.max_output_tokens: must be < context_window (%d), got %d", inf.ContextWindow, inf.MaxOutputTokens))
 	}
-	if inf.TimeoutS <= 0 {
-		errs = append(errs, fmt.Sprintf("inference.timeout_s: must be > 0, got %d", inf.TimeoutS))
+	if inf.TimeoutS <= 0 || inf.TimeoutS > MaxDurationSeconds {
+		errs = append(errs, fmt.Sprintf("inference.timeout_s: must be in [1, %d], got %d", MaxDurationSeconds, inf.TimeoutS))
 	}
 	if msg := validateEffort("inference.attempt1_reasoning_effort", inf.Attempt1ReasoningEffort); msg != "" {
 		errs = append(errs, msg)
@@ -240,8 +253,8 @@ func (c *Config) Validate() error {
 	if b.MaxFailedAttempts < 1 {
 		errs = append(errs, fmt.Sprintf("budgets.max_failed_attempts: must be >= 1, got %d", b.MaxFailedAttempts))
 	}
-	if b.StepActiveBudgetS < 1 {
-		errs = append(errs, fmt.Sprintf("budgets.step_active_budget_s: must be >= 1, got %d", b.StepActiveBudgetS))
+	if b.StepActiveBudgetS < 1 || b.StepActiveBudgetS > MaxDurationSeconds {
+		errs = append(errs, fmt.Sprintf("budgets.step_active_budget_s: must be in [1, %d], got %d", MaxDurationSeconds, b.StepActiveBudgetS))
 	}
 	if b.MaxIdleTurns < 1 {
 		errs = append(errs, fmt.Sprintf("budgets.max_idle_turns: must be >= 1, got %d", b.MaxIdleTurns))

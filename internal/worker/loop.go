@@ -171,7 +171,7 @@ func (l *Loop) RunStep(ctx context.Context) StepResult {
 		attemptNum:     max(l.cfg.StartingFailed, l.cfg.StartingAttemptNum),
 		idleResets:     l.cfg.StartingIdleResets,
 	}
-	if l.cfg.InitialErrorTail != "" && st.attemptNum > 0 {
+	if l.cfg.InitialErrorTail != "" {
 		st.lastErrTail = l.redactText(l.cfg.InitialErrorTail)
 	}
 	st.useInitialDiff = st.attemptNum > 0 && l.cfg.InitialDiff != ""
@@ -209,9 +209,9 @@ func (l *Loop) RunStep(ctx context.Context) StepResult {
 }
 
 func (l *Loop) buildAttemptBrief(ctx context.Context, st *stepState) string {
-	if st.attemptNum == 0 && st.lastErrTail == "" {
+	if st.attemptNum == 0 {
 		initDiff := l.sanitizeDiff(l.cfg.InitialDiff)
-		return BuildStepBriefWithContext(l.cfg.Step, l.cfg.FileList, l.cfg.ContextItems, defaultBriefMaxFiles, l.redactText(l.cfg.InitialErrorTail), initDiff)
+		return BuildStepBriefWithContext(l.cfg.Step, l.cfg.FileList, l.cfg.ContextItems, defaultBriefMaxFiles, st.lastErrTail, initDiff)
 	}
 	dir := l.cfg.Router.WorktreeRoot.Dir()
 	diffStat, dsErr := workspace.DiffStatVsHeadWithUntracked(ctx, dir, l.cfg.Router.isExcludedFromDiff)
@@ -222,16 +222,17 @@ func (l *Loop) buildAttemptBrief(ctx context.Context, st *stepState) string {
 	}
 	var currentDiff string
 	if st.useInitialDiff {
-		currentDiff = l.cfg.InitialDiff
+		currentDiff = l.sanitizeDiff(l.cfg.InitialDiff)
 		st.useInitialDiff = false
 	} else {
 		var dErr error
 		currentDiff, dErr = workspace.DiffVsHeadFiltered(ctx, dir, "", false, true, l.cfg.Router.isExcludedFromDiff)
 		if dErr != nil {
 			currentDiff = fmt.Sprintf("[diff unavailable: %v]", dErr)
+		} else {
+			currentDiff = l.redactText(currentDiff)
 		}
 	}
-	currentDiff = l.sanitizeDiff(currentDiff)
 	repeatedHash := ""
 	if st.errRepeatCount >= 2 {
 		repeatedHash = st.lastErrHash
@@ -389,15 +390,17 @@ func (l *Loop) runWarmSession(
 			return finishAndReturn(verifier.OutcomeInterrupted, verifier.PauseInterrupted, nil)
 		}
 
-		estNow := inference.EstimateMessagesTokens(*msgs, l.tools)
+		estNow := estimateWireMessagesTokens(*msgs, l.tools, preserve)
 		curTokens := estNow
 		if lastServerPrompt > 0 {
 			curTokens = lastServerPrompt + max(0, estNow-estAtLastServerUse)
 		}
-		masked, maskedIDs := MaskOldObservationsWithTarget(*msgs, curTokens, triggerBudget, targetBudget, defaultKeepTools)
+		masked, maskedIDs, changed := maskOldObservations(*msgs, curTokens, triggerBudget, targetBudget, defaultKeepTools, preserve)
 		if len(maskedIDs) > 0 {
 			evictSeenByIDs(seenReadCalls, maskedIDs)
-			// Force next turn to resync from server-reported prompt_tokens after masking.
+		}
+		if changed {
+			// Force next turn to resync from server-reported prompt_tokens after masking or reasoning eviction.
 			lastServerPrompt = 0
 		}
 		*msgs = masked
@@ -420,7 +423,7 @@ func (l *Loop) runWarmSession(
 		rec.TurnsUsed = attemptTurn
 		if resp.Usage.Source == inference.UsageSourceServer && resp.Usage.PromptTokens > 0 {
 			lastServerPrompt = resp.Usage.PromptTokens
-			estAtLastServerUse = inference.EstimateMessagesTokens(*msgs, l.tools)
+			estAtLastServerUse = estimateWireMessagesTokens(*msgs, l.tools, preserve)
 		}
 		if l.cfg.OnUsage != nil {
 			l.cfg.OnUsage(st.attemptNum, attemptTurn, resp.Usage, resp.Latency)
@@ -530,7 +533,7 @@ func (l *Loop) runWarmSession(
 		didExplore := false
 		var lastGate *verifier.GateResult
 		lastToolMsgIdx := -1
-
+		lastVerifyMsgIdx := -1
 		for _, tc := range resp.ToolCalls {
 			if tc.Function.Name == "verify" && editFailedInTurn {
 				*msgs = append(*msgs, inference.Message{
@@ -539,7 +542,7 @@ func (l *Loop) runWarmSession(
 					Name:       tc.Function.Name,
 					Content:    "skipped: an earlier edit in this turn failed; fix the edit before calling verify",
 				})
-				lastToolMsgIdx = len(*msgs) - 1
+				lastVerifyMsgIdx = len(*msgs) - 1
 				continue
 			}
 
@@ -553,8 +556,8 @@ func (l *Loop) runWarmSession(
 					pendingRegression = false
 					didProgress = true
 					evictSeenForEdit(seenReadCalls, out.EditedPath)
-					// Only discard a passing gate when a later edit in the same turn invalidates it.
-					if lastGate != nil && lastGate.Outcome == verifier.OutcomePassed {
+					// Discard a passing or no_change gate when a later edit in the same turn supersedes it.
+					if lastGate != nil && (lastGate.Outcome == verifier.OutcomePassed || lastGate.Outcome == verifier.OutcomeNoChange) {
 						lastGate = nil
 					}
 				} else {
@@ -593,6 +596,7 @@ func (l *Loop) runWarmSession(
 			}
 			if tc.Function.Name == "verify" && out.GateResult != nil {
 				lastGate = out.GateResult
+				lastVerifyMsgIdx = len(*msgs) - 1
 				unverifiedEdit = false
 				pendingRegression = false
 				didProgress = true
@@ -604,12 +608,18 @@ func (l *Loop) runWarmSession(
 				// Prevent verify_only or regression-only from bypassing full verification.
 				if len(l.cfg.Step.RegressionCmd) > 0 && !lastGate.RegressionRan {
 					pendingRegression = true
-					if lastToolMsgIdx >= 0 {
+					idleTurns++
+					if idleTurns >= l.cfg.MaxIdleTurns {
+						rec.GateResult = lastGate
+						rec.Hypothesis = "repeated non-full verify without running regression_cmd"
+						return l.finishResetOutcome(st, &rec, verifier.OutcomeReset, result)
+					}
+					if lastVerifyMsgIdx >= 0 {
 						note := "\n[note: verify_only passed, but regression_cmd is required for step completion. Call verify with command_id=null.]"
-						if len(l.cfg.Step.RegressionCmd) > 0 && slices.Equal(lastGate.CommandArgv, l.cfg.Step.RegressionCmd) {
+						if slices.Equal(lastGate.CommandArgv, l.cfg.Step.RegressionCmd) {
 							note = "\n[note: regression passed, but full verify (command_id=null) is required for step completion.]"
 						}
-						(*msgs)[lastToolMsgIdx].Content += note
+						(*msgs)[lastVerifyMsgIdx].Content += note
 					}
 					continue
 				}
@@ -742,4 +752,18 @@ func extractToolTargetPath(name, rawArgs string) string {
 		}
 	}
 	return ""
+}
+
+func estimateWireMessagesTokens(msgs []inference.Message, tools []inference.ToolDef, preserveThinking bool) int {
+	total := inference.EstimateMessagesTokens(msgs, tools)
+	if preserveThinking {
+		return total
+	}
+	var omittedBytes int
+	for _, m := range msgs {
+		if m.Role == "assistant" && m.ReasoningContent != "" {
+			omittedBytes += len(m.ReasoningContent)
+		}
+	}
+	return max(0, total-int(float64(omittedBytes)/3.5))
 }

@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 
+	"golang.org/x/sys/unix"
+
 	"rail/internal/plan"
 	"rail/internal/workspace"
 )
@@ -138,13 +140,22 @@ func extraROSystemDirsFrom(nixStore, opt string) []string {
 // skipped, or a symlinked toolchain outside /usr). It never exposes /, top-level
 // directories, world-writable directories, $HOME, sensitive XDG/credential paths,
 // or mutable sandbox directories.
-func execToolchainRODir(argv0, safePATH, homeDir string, blockedDirs []string) string {
-	baseRO := append([]string{"/usr", "/bin", "/lib", "/lib64", "/etc"}, extraROSystemDirs()...)
-	blocked := append(slices.Clone(blockedDirs), os.TempDir(), "/tmp", "/dev/shm")
-	return execToolchainRODirWithBase(argv0, safePATH, homeDir, blocked, baseRO)
+var splitSysMountDirs = []string{"/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32"}
+
+func baseROSystemDirs() []string {
+	dirs := make([]string, 0, len(splitSysMountDirs)+2)
+	dirs = append(dirs, "/usr", "/etc")
+	dirs = append(dirs, splitSysMountDirs...)
+	return append(dirs, extraROSystemDirs()...)
 }
 
-func execToolchainRODirWithBase(argv0, safePATH, homeDir string, blockedDirs, baseRODirs []string) string {
+func execToolchainRODir(argv0, safePATH, homeDir string, blockedDirs, maskedPaths []string) string {
+	baseRO := baseROSystemDirs()
+	blocked := append(slices.Clone(blockedDirs), os.TempDir(), "/tmp", "/dev/shm")
+	return execToolchainRODirWithBase(argv0, safePATH, homeDir, blocked, baseRO, maskedPaths)
+}
+
+func execToolchainRODirWithBase(argv0, safePATH, homeDir string, blockedDirs, baseRODirs, maskedPaths []string) string {
 	if argv0 == "" {
 		return ""
 	}
@@ -157,7 +168,7 @@ func execToolchainRODirWithBase(argv0, safePATH, homeDir string, blockedDirs, ba
 		return ""
 	}
 	fi, err := os.Stat(resolved)
-	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
+	if err != nil || !fi.Mode().IsRegular() || unix.Access(resolved, unix.X_OK) != nil {
 		return ""
 	}
 
@@ -173,16 +184,19 @@ func execToolchainRODirWithBase(argv0, safePATH, homeDir string, blockedDirs, ba
 		candidates = append(candidates, binDir)
 	}
 
-	disallowed := make([]string, 0, len(blockedDirs)+6)
+	if maskedPaths == nil {
+		maskedPaths = sensitiveHostPaths(homeDir)
+	}
+	disallowed := make([]string, 0, len(blockedDirs)+len(maskedPaths)+6)
 	for _, b := range blockedDirs {
 		if b != "" {
 			disallowed = append(disallowed, b)
 		}
 	}
-	if homeDir != "" {
+	if homeDir != "" && workspace.CanonicalPath(homeDir) != "/" {
 		disallowed = append(disallowed, homeDir)
 	}
-	disallowed = append(disallowed, sensitiveHostPaths(homeDir)...)
+	disallowed = append(disallowed, maskedPaths...)
 	disallowed = append(disallowed, "/etc", "/proc", "/sys", "/dev", "/run")
 
 	for _, cand := range candidates {
@@ -223,7 +237,7 @@ func appendSysMountArgs(args []string) []string {
 	args = append(args, "--ro-bind", "/usr", "/usr")
 	// Preserve symlink topology on merged-/usr distros (e.g. Arch/Omarchy, Debian)
 	// while still supporting split-/usr layouts cleanly.
-	for _, sysPath := range []string{"/bin", "/lib", "/lib64"} {
+	for _, sysPath := range splitSysMountDirs {
 		fi, err := os.Lstat(sysPath)
 		if err != nil {
 			continue
@@ -376,13 +390,17 @@ func isPathWithin(dir, target string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
+func isSafeHomeDir(homeDir string) bool {
+	return homeDir != "" && workspace.CanonicalPath(homeDir) != "/"
+}
+
 func lookPathInPATH(name, pathEnv string) (string, error) {
 	if strings.ContainsRune(name, '/') {
 		fi, err := os.Stat(name)
 		if err != nil {
 			return "", err
 		}
-		if fi.IsDir() || fi.Mode().Perm()&0o111 == 0 {
+		if fi.IsDir() || unix.Access(name, unix.X_OK) != nil {
 			return "", fmt.Errorf("%q is not executable", name)
 		}
 		return filepath.Abs(name)
@@ -393,7 +411,7 @@ func lookPathInPATH(name, pathEnv string) (string, error) {
 		}
 		candidate := filepath.Join(dir, name)
 		fi, err := os.Stat(candidate)
-		if err == nil && !fi.IsDir() && fi.Mode().Perm()&0o111 != 0 {
+		if err == nil && !fi.IsDir() && unix.Access(candidate, unix.X_OK) == nil {
 			return candidate, nil
 		}
 	}

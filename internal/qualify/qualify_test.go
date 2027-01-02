@@ -16,7 +16,7 @@ import (
 )
 
 func TestProtectionProbeAndFixtureRepo(t *testing.T) {
-	repoDir, _, err := createFixtureRepo()
+	repoDir, _, err := createFixtureRepo(context.Background())
 	if err != nil {
 		t.Fatalf("createFixtureRepo: %v", err)
 	}

@@ -36,6 +36,7 @@ type landlockChildConfig struct {
 	CacheDir         string   `json:"cache_dir"`
 	TempDir          string   `json:"temp_dir"`
 	HomeDir          string   `json:"home_dir"`
+	MaskedPaths      []string `json:"masked_paths,omitempty"`
 	Env              []string `json:"env"`
 	PATH             string   `json:"path"`
 }
@@ -142,8 +143,9 @@ func runLandlockChild() error {
 		return fmt.Errorf("%w: restrict (ABI v%d): %w", ErrLandlockFailed, abi, err)
 	}
 
-	// Block IPv4/IPv6 sockets via seccomp on kernels below Landlock ABI v10 (no UDP control).
-	filter, err := BuildSeccompFilter(abi < 10)
+	// Always block IPv4/IPv6 sockets via seccomp as well: Landlock network rules
+	// only cover TCP/UDP and leave MPTCP, RAW, ICMP, and SCTP unrestricted.
+	filter, err := BuildSeccompFilter(true)
 	if err != nil {
 		return err
 	}
@@ -192,14 +194,37 @@ func buildLandlockRules(cfg landlockChildConfig, abi int) []landlock.Rule {
 		}
 	}
 
-	for _, sysDir := range []string{"/usr", "/bin", "/lib", "/lib64", "/etc"} {
+	maskedPaths := cfg.MaskedPaths
+	if maskedPaths == nil {
+		maskedPaths = sensitiveHostPaths(cfg.HomeDir)
+	}
+	safeHome := isSafeHomeDir(cfg.HomeDir)
+
+	for _, sysDir := range []string{"/usr", "/etc"} {
+		addRODir(sysDir)
+	}
+	for _, sysDir := range splitSysMountDirs {
 		addRODir(sysDir)
 	}
 	for _, extraDir := range extraROSystemDirs() {
+		// Landlock cannot subtract denied subtrees beneath an allowed parent.
+		if safeHome && isPathWithin(extraDir, cfg.HomeDir) {
+			continue
+		}
+		containsMasked := false
+		for _, m := range maskedPaths {
+			if m != "" && isPathWithin(extraDir, m) {
+				containsMasked = true
+				break
+			}
+		}
+		if containsMasked {
+			continue
+		}
 		addRODir(extraDir)
 	}
 	if len(cfg.Argv) > 0 {
-		if tcDir := execToolchainRODir(cfg.Argv[0], cfg.PATH, cfg.HomeDir, []string{cfg.SnapshotDir, cfg.CacheDir, cfg.TempDir}); tcDir != "" {
+		if tcDir := execToolchainRODir(cfg.Argv[0], cfg.PATH, cfg.HomeDir, []string{cfg.SnapshotDir, cfg.CacheDir, cfg.TempDir}, maskedPaths); tcDir != "" {
 			addRODir(tcDir)
 		}
 	}
@@ -226,8 +251,8 @@ func buildLandlockRules(cfg landlockChildConfig, abi int) []landlock.Rule {
 		addRODir(cfg.SnapshotDir)
 	}
 
-	if cfg.HomeDir != "" {
-		homeDirs, homeFiles := homeSafeEntries(cfg.HomeDir)
+	if safeHome {
+		homeDirs, homeFiles := homeSafeEntriesWithMasked(cfg.HomeDir, maskedPaths)
 		for _, d := range homeDirs {
 			roDirSet[d] = true
 		}
@@ -288,11 +313,14 @@ func buildLandlockRules(cfg landlockChildConfig, abi int) []landlock.Rule {
 // contain masked descendants (e.g. ~/.local, ~/.config, or ~/dotfiles when ~/.config
 // symlinks into ~/dotfiles/.config) are traversed recursively rather than granted broadly.
 func homeSafeEntries(home string) (roDirs, roFiles []string) {
-	if home == "" {
+	return homeSafeEntriesWithMasked(home, sensitiveHostPaths(home))
+}
+
+func homeSafeEntriesWithMasked(home string, maskedPaths []string) (roDirs, roFiles []string) {
+	if !isSafeHomeDir(home) {
 		return nil, nil
 	}
 	resolvedHome := workspace.CanonicalPath(home)
-	maskedPaths := sensitiveHostPaths(home)
 	sep := string(filepath.Separator)
 
 	isMasked := func(p string) bool {
@@ -458,6 +486,7 @@ func (r *landlockRunner) ExecIsolated(ctx context.Context, req ExecRequest) (Exe
 	}
 
 	homeDir, _ := os.UserHomeDir()
+	maskedPaths := sensitiveHostPaths(homeDir)
 	argv, safePATH := resolveArgvAndPATH(req.Argv, DefaultSafePATH, absSnapshot, absCache, homeDir)
 	envSlice := buildSandboxEnvSlice(homeDir, tempDir, absCache, safePATH, envMap)
 
@@ -469,6 +498,7 @@ func (r *landlockRunner) ExecIsolated(ctx context.Context, req ExecRequest) (Exe
 		CacheDir:         absCache,
 		TempDir:          tempDir,
 		HomeDir:          homeDir,
+		MaskedPaths:      maskedPaths,
 		Env:              envSlice,
 		PATH:             safePATH,
 	})

@@ -193,15 +193,14 @@ func TestRecoverStartup_RepoScopedIsolation(t *testing.T) {
 
 func TestPlanContainsSecretRejected(t *testing.T) {
 	red := redact.New([]string{"CUSTOM_API_KEY=secretvalue12345"})
+	coord := &coordinator{cfg: config.Default(), redactor: red}
 	raw := []byte(`{"schema_version":1,"goal":"use secretvalue12345"}`)
-	has, err := planContainsSecret(raw, red)
-	if err != nil || !has {
-		t.Fatalf("expected secret detection true, got has=%v err=%v", has, err)
+	if errs := coord.validatePlanSecretsAndEnv(raw, &plan.Plan{}); len(errs) == 0 || !strings.Contains(errs[0], "secret_in_plan") {
+		t.Fatalf("expected secret_in_plan error, got %v", errs)
 	}
 	clean := []byte(`{"schema_version":1,"goal":"add middleware"}`)
-	has, err = planContainsSecret(clean, red)
-	if err != nil || has {
-		t.Fatalf("expected clean plan false, got has=%v err=%v", has, err)
+	if errs := coord.validatePlanSecretsAndEnv(clean, &plan.Plan{}); len(errs) != 0 {
+		t.Fatalf("expected clean plan accepted, got %v", errs)
 	}
 }
 
@@ -252,18 +251,19 @@ func TestSeedStepStates_CarriesForwardBudgetsOnSameHash(t *testing.T) {
 		VerifyCmd:     []string{"go", "test"},
 	}
 	p := &plan.Plan{SchemaVersion: 1, RequestID: "r1", BaseCommit: strings.Repeat("a", 40), Goal: "g", Steps: []plan.Step{step}}
-	if err := db.CreateRun(context.Background(), store.Run{
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev1, err := db.CreateRunWithPlan(context.Background(), store.Run{
 		RunID: "run_carry", RequestID: "r1", PlanDigest: "d", RepoRoot: tmp,
 		BranchName: "rail/run_carry", BaseCommit: p.BaseCommit, CurrentCommit: p.BaseCommit, Status: store.RunStatusPaused,
-	}); err != nil {
+	}, 1, "{}", func(rid int64) ([]store.StepState, error) {
+		return buildStepStates("run_carry", rid, p, 0, nil)
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	ah, _ := plan.ComputeAssignmentHash(step)
-	rev1, _ := db.InsertPlanRevision(context.Background(), "run_carry", 1, "{}")
-	coord := &coordinator{db: db, redactor: redact.New(nil), stderr: &bytes.Buffer{}}
-	if err := coord.seedStepStates(context.Background(), "run_carry", rev1, p, 0, nil); err != nil {
-		t.Fatal(err)
-	}
 	prevStates, _ := db.ListStepStatesForRevision(context.Background(), "run_carry", rev1)
 	if len(prevStates) != 1 {
 		t.Fatalf("expected 1 step state, got %d", len(prevStates))
@@ -282,8 +282,10 @@ func TestSeedStepStates_CarriesForwardBudgetsOnSameHash(t *testing.T) {
 
 	// Rename step.ID cosmetically -> same assignment_hash -> budgets, error hash, and protected hashes carried forward.
 	p.Steps[0].ID = "cosmetic-rename"
-	rev2, _ := db.InsertPlanRevision(context.Background(), "run_carry", 2, "{}")
-	if err := coord.seedStepStates(context.Background(), "run_carry", rev2, p, 0, carry); err != nil {
+	rev2, err := db.ApplyPlanRevision(context.Background(), "run_carry", 2, "{}", 0, p.BaseCommit, func(rid int64) ([]store.StepState, error) {
+		return buildStepStates("run_carry", rid, p, 0, carry)
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	nextStates, _ := db.ListStepStatesForRevision(context.Background(), "run_carry", rev2)
@@ -295,6 +297,24 @@ func TestSeedStepStates_CarriesForwardBudgetsOnSameHash(t *testing.T) {
 	}
 	if nextStates[0].ProtectedHashesJSON == nil || *nextStates[0].ProtectedHashesJSON != `{"a.go":"abc"}` {
 		t.Fatalf("expected ProtectedHashesJSON carried forward, got %+v", nextStates[0].ProtectedHashesJSON)
+	}
+
+	// parseGitVersion handles distro version strings cleanly.
+	if maj, minV, ok := parseGitVersion("git version 2.25.1"); !ok || maj != 2 || minV != 25 {
+		t.Fatalf("unexpected parseGitVersion: %d.%d ok=%v", maj, minV, ok)
+	}
+	if maj, minV, ok := parseGitVersion("git version 2.49.0.windows.1"); !ok || maj != 2 || minV != 49 {
+		t.Fatalf("unexpected parseGitVersion distro: %d.%d ok=%v", maj, minV, ok)
+	}
+
+	// readDiffPage streams exact line counts and pages.
+	diffFile := filepath.Join(tmp, "sample.diff")
+	if err := os.WriteFile(diffFile, []byte("l1\nl2\nl3\nl4\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lines, tot, err := readDiffPage(diffFile, 2, 2)
+	if err != nil || tot != 5 || len(lines) != 2 || lines[0] != "l3" || lines[1] != "l4" {
+		t.Fatalf("unexpected readDiffPage: lines=%q tot=%d err=%v", lines, tot, err)
 	}
 }
 

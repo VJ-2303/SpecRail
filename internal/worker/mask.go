@@ -26,8 +26,13 @@ func MaskOldObservations(msgs []inference.Message, tools []inference.ToolDef, so
 // updated messages and the tool_call_ids that were masked so callers can evict
 // only those entries from duplicate-read tracking without breaking unrelated hits.
 func MaskOldObservationsWithTarget(msgs []inference.Message, currentTokens, triggerTokens, targetTokens, keepRecent int) ([]inference.Message, []string) {
+	out, maskedIDs, _ := maskOldObservations(msgs, currentTokens, triggerTokens, targetTokens, keepRecent, true)
+	return out, maskedIDs
+}
+
+func maskOldObservations(msgs []inference.Message, currentTokens, triggerTokens, targetTokens, keepRecent int, includeReasoning bool) ([]inference.Message, []string, bool) {
 	if triggerTokens <= 0 || currentTokens <= triggerTokens {
-		return msgs, nil
+		return msgs, nil, false
 	}
 	if keepRecent < 1 {
 		keepRecent = 3
@@ -40,7 +45,7 @@ func MaskOldObservationsWithTarget(msgs []inference.Message, currentTokens, trig
 		}
 	}
 	if len(toolIndices) <= keepRecent {
-		return msgs, nil
+		return msgs, nil, false
 	}
 
 	cutoff := len(toolIndices) - keepRecent
@@ -84,7 +89,7 @@ func MaskOldObservationsWithTarget(msgs []inference.Message, currentTokens, trig
 	}
 	maskToolAt := func(idx int) bool {
 		m := msgs[idx]
-		if len(m.Content) <= 160 || strings.HasPrefix(m.Content, "[masked ") {
+		if len(m.Content) <= 160 || (strings.HasPrefix(m.Content, "[masked ") && strings.HasSuffix(m.Content, " — re-read if needed]")) {
 			return false
 		}
 		tc := callsByID[m.ToolCallID]
@@ -109,9 +114,14 @@ func MaskOldObservationsWithTarget(msgs []inference.Message, currentTokens, trig
 		return true
 	}
 
+	goal := targetTokens
+	if goal <= 0 {
+		goal = triggerTokens
+	}
+
 	// Pass 1: mask old bulky non-pinned tool outputs oldest-first.
 	for _, idx := range toolIndices[:cutoff] {
-		if targetTokens > 0 && est <= targetTokens {
+		if est <= goal {
 			break
 		}
 		if idx == latestVerifyIdx {
@@ -120,16 +130,12 @@ func MaskOldObservationsWithTarget(msgs []inference.Message, currentTokens, trig
 		maskToolAt(idx)
 	}
 
-	// Pass 2: if still above budget (targetTokens, or triggerTokens when targetTokens == 0),
+	// Pass 2: if still above goal and reasoning is sent on the wire,
 	// clear old assistant ReasoningContent strictly before cutoffMsgIdx oldest-first
 	// before touching the pinned latest verify output.
-	reasonGoal := targetTokens
-	if reasonGoal <= 0 {
-		reasonGoal = triggerTokens
-	}
-	if est > reasonGoal {
+	if includeReasoning && est > goal {
 		for i := range cutoffMsgIdx {
-			if est <= reasonGoal {
+			if est <= goal {
 				break
 			}
 			if msgs[i].Role != "assistant" || msgs[i].ReasoningContent == "" {
@@ -148,9 +154,9 @@ func MaskOldObservationsWithTarget(msgs []inference.Message, currentTokens, trig
 	}
 
 	if out == nil {
-		return msgs, nil
+		return msgs, nil, false
 	}
-	return out, maskedIDs
+	return out, maskedIDs, true
 }
 
 func formatMaskedLabel(name, rawArgs, content string) string {

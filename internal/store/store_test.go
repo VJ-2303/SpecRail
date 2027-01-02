@@ -370,7 +370,7 @@ func TestRunCRUDAndActiveIndex(t *testing.T) {
 		testRun("list-3", "lreq-3", "/repos/list3"),
 	}
 	for i, r := range ordered {
-		r.CreatedAt = []string{"2027-01-01T00:00:01Z", "2027-01-01T00:00:02Z", "2027-01-01T00:00:03Z"}[i]
+		r.CreatedAt = []string{"2099-01-01T00:00:01.000000000Z", "2099-01-01T00:00:02.000000000Z", "2099-01-01T00:00:03.000000000Z"}[i]
 		r.UpdatedAt = r.CreatedAt
 		if err := s.CreateRun(ctx, r); err != nil {
 			t.Fatalf("CreateRun %s: %v", r.RunID, err)

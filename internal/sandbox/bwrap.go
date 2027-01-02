@@ -42,8 +42,8 @@ type bwrapRunner struct {
 	systemdRunPath string
 	useCgroup      bool
 	reaper         *reaper
-	overlayOnce    sync.Once
-	overlayOK      bool
+	overlayMu      sync.Mutex
+	overlayByDev   map[uint64]bool
 }
 
 // NewBwrapRunner constructs a bubblewrap + seccomp-bpf Runner, optionally wrapped in
@@ -108,10 +108,16 @@ func (r *bwrapRunner) ExecIsolated(ctx context.Context, req ExecRequest) (ExecRe
 			return ExecResult{}, fmt.Errorf("%w: resolve snapshot fd: %w", ErrInvalidRequest, rerr)
 		}
 		snapPath = resolved
+	} else if snapPath != "" {
+		absSnap, aerr := filepath.Abs(snapPath)
+		if aerr != nil {
+			return ExecResult{}, fmt.Errorf("resolve snapshot dir %q: %w", snapPath, aerr)
+		}
+		snapPath = absSnap
 	}
 	useOverlay := false
 	if req.WritableOverlay && snapPath != "" && !strings.ContainsRune(snapPath, ':') {
-		if fi, serr := os.Stat(snapPath); serr == nil && fi.IsDir() && r.supportsTmpOverlay() {
+		if fi, serr := os.Stat(snapPath); serr == nil && fi.IsDir() && r.supportsTmpOverlay(snapPath) {
 			useOverlay = true
 		}
 	}
@@ -169,8 +175,9 @@ func (r *bwrapRunner) ExecIsolated(ctx context.Context, req ExecRequest) (ExecRe
 
 	limits := req.Limits.withDefaults()
 	homeDir, _ := os.UserHomeDir()
+	maskedPaths := sensitiveHostPaths(homeDir)
 	argv, safePATH := resolveArgvAndPATH(req.Argv, DefaultSafePATH, snapPath, absCache, homeDir)
-	extraToolchainDir := execToolchainRODir(argv[0], safePATH, homeDir, []string{snapPath, absCache})
+	extraToolchainDir := execToolchainRODir(argv[0], safePATH, homeDir, []string{snapPath, absCache}, maskedPaths)
 	bwrapArgs := buildBwrapArgs(homeDir, absCache, snapshotFDArg, overlaySrcPath, seccompFDArg, safePATH, extraToolchainDir, envMap, argv)
 
 	var cmd *exec.Cmd
@@ -201,12 +208,26 @@ func (r *bwrapRunner) ExecIsolated(ctx context.Context, req ExecRequest) (ExecRe
 	return outcomeToExecResult(outcome, BackendBwrap), runErr
 }
 
-func (r *bwrapRunner) supportsTmpOverlay() bool {
-	r.overlayOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "rail-ov-probe-*")
-		if err != nil {
-			return
+func (r *bwrapRunner) supportsTmpOverlay(snapPath string) bool {
+	probeParent := filepath.Dir(snapPath)
+	var st unix.Stat_t
+	if err := unix.Stat(probeParent, &st); err != nil {
+		probeParent = ""
+	}
+	dev := st.Dev
+
+	r.overlayMu.Lock()
+	if r.overlayByDev != nil {
+		if ok, cached := r.overlayByDev[dev]; cached {
+			r.overlayMu.Unlock()
+			return ok
 		}
+	}
+	r.overlayMu.Unlock()
+
+	ok := false
+	dir, err := os.MkdirTemp(probeParent, "rail-ov-probe-*")
+	if err == nil {
 		defer func() { _ = os.RemoveAll(dir) }()
 		pctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -221,14 +242,20 @@ func (r *bwrapRunner) supportsTmpOverlay() bool {
 			"--chdir", "/workspace",
 			"--", "/bin/sh", "-c", "touch .rail_ov_ok",
 		)
-		if err := exec.CommandContext(pctx, r.bwrapPath, args...).Run(); err != nil {
-			return
+		if err := exec.CommandContext(pctx, r.bwrapPath, args...).Run(); err == nil {
+			if _, err := os.Lstat(filepath.Join(dir, ".rail_ov_ok")); os.IsNotExist(err) {
+				ok = true
+			}
 		}
-		if _, err := os.Lstat(filepath.Join(dir, ".rail_ov_ok")); os.IsNotExist(err) {
-			r.overlayOK = true
-		}
-	})
-	return r.overlayOK
+	}
+
+	r.overlayMu.Lock()
+	if r.overlayByDev == nil {
+		r.overlayByDev = make(map[uint64]bool)
+	}
+	r.overlayByDev[dev] = ok
+	r.overlayMu.Unlock()
+	return ok
 }
 
 func buildBwrapArgs(homeDir, cacheDir string, snapshotFD int, overlaySrcPath string, seccompFD int, safePATH string, extraToolchainDir string, env map[string]string, argv []string) []string {
@@ -248,7 +275,7 @@ func buildBwrapArgs(homeDir, cacheDir string, snapshotFD int, overlaySrcPath str
 	}
 	args = append(args, "--ro-bind", "/etc", "/etc")
 
-	if homeDir != "" {
+	if isSafeHomeDir(homeDir) {
 		if fi, err := os.Stat(homeDir); err == nil && fi.IsDir() {
 			args = append(args, "--ro-bind", homeDir, homeDir)
 			args = append(args, credentialMaskArgs(homeDir)...)

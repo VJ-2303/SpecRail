@@ -169,8 +169,8 @@ func dirUsageAndLastAccess(dir string) (size int64, lastUsed time.Time) {
 		if st.Mode&unix.S_IFMT == unix.S_IFREG {
 			size += st.Size
 		}
-		atim := time.Unix(st.Atim.Sec, st.Atim.Nsec)
-		mtim := time.Unix(st.Mtim.Sec, st.Mtim.Nsec)
+		atim := time.Unix(int64(st.Atim.Sec), int64(st.Atim.Nsec))
+		mtim := time.Unix(int64(st.Mtim.Sec), int64(st.Mtim.Nsec))
 		ts := mtim
 		if atim.After(ts) {
 			ts = atim

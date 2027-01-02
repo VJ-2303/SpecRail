@@ -115,7 +115,7 @@ func Open(dbPath string) (*Store, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	writer, err := openPool(buildDSN(absPath, true), 1)
+	writer, err := openPool(buildDSN(absPath), 1)
 	if err != nil {
 		return nil, fmt.Errorf("store: open writer: %w", err)
 	}
@@ -143,7 +143,7 @@ func Open(dbPath string) (*Store, error) {
 		return nil, err
 	}
 
-	reader, err := openPool(buildDSN(absPath, false), 4)
+	reader, err := openPool(buildReadOnlyDSN(absPath), 4)
 	if err != nil {
 		return nil, fmt.Errorf("store: open reader: %w", err)
 	}
@@ -156,6 +156,37 @@ func Open(dbPath string) (*Store, error) {
 	}
 
 	ok = true
+	return s, nil
+}
+
+// OpenReadOnly opens an existing SQLite database strictly read-only without
+// creating directories, modifying WAL mode, or running migrations.
+func OpenReadOnly(dbPath string) (*Store, error) {
+	if dbPath == ":memory:" || strings.HasPrefix(dbPath, "file::memory:") {
+		return nil, errors.New("store: in-memory databases are not supported; provide a file path")
+	}
+	if err := enableOFDLocking(); err != nil {
+		return nil, err
+	}
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("store: resolve database path %q: %w", dbPath, err)
+	}
+	reader, err := openPool(buildReadOnlyDSN(absPath), 2)
+	if err != nil {
+		return nil, fmt.Errorf("store: open read-only: %w", err)
+	}
+	s := &Store{reader: reader}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := reader.PingContext(ctx); err != nil {
+		_ = s.Close()
+		return nil, fmt.Errorf("store: ping read-only: %w", err)
+	}
+	if err := reader.QueryRowContext(ctx, "SELECT sqlite_version()").Scan(&s.ver); err != nil {
+		_ = s.Close()
+		return nil, fmt.Errorf("store: query sqlite_version: %w", err)
+	}
 	return s, nil
 }
 
@@ -189,16 +220,26 @@ func openPool(dsn string, maxConns int) (*sql.DB, error) {
 	return db, nil
 }
 
-func buildDSN(absPath string, writer bool) string {
+func buildDSN(absPath string) string {
 	q := url.Values{}
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "foreign_keys(ON)")
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Add("_pragma", "temp_store(MEMORY)")
-	if writer {
-		q.Set("_txlock", "immediate")
-	}
+	q.Set("_txlock", "immediate")
+	u := url.URL{Scheme: "file", Path: absPath, RawQuery: q.Encode()}
+	return u.String()
+}
+
+func buildReadOnlyDSN(absPath string) string {
+	q := url.Values{}
+	q.Set("mode", "ro")
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "foreign_keys(ON)")
+	q.Add("_pragma", "synchronous(NORMAL)")
+	q.Add("_pragma", "query_only(ON)")
+	q.Add("_pragma", "temp_store(MEMORY)")
 	u := url.URL{Scheme: "file", Path: absPath, RawQuery: q.Encode()}
 	return u.String()
 }
@@ -371,8 +412,9 @@ func (s *Store) Close() error {
 	return s.closeErr
 }
 
+// Fixed-width 9 fractional digits preserve chronological lexicographical ordering in SQLite.
 func nowUTC() string {
-	return time.Now().UTC().Format(time.RFC3339Nano)
+	return time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z")
 }
 
 func checkRowsAffected(res sql.Result, op string) error {

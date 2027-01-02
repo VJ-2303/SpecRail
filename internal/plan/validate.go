@@ -585,6 +585,12 @@ func shellHasCommandString(rest []string) bool {
 		if arg == "--" {
 			return false
 		}
+		if strings.HasPrefix(arg, "+") {
+			if arg == "+o" || arg == "+O" {
+				i++
+			}
+			continue
+		}
 		if arg == "-" || !strings.HasPrefix(arg, "-") {
 			return false
 		}

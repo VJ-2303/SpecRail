@@ -34,16 +34,21 @@ var (
 	reHeredocStart = regexp.MustCompile("<<-?[ \t]*['\"]?[A-Za-z_]\\w*")
 )
 
-func findAllOccurrences(haystack, needle string) []int {
+const maxSearchReportMatches = 32
+
+func findAllOccurrences(haystack, needle string) ([]int, bool) {
 	if needle == "" {
-		return nil
+		return nil, false
 	}
 	var out []int
 	off := 0
 	for {
 		idx := strings.Index(haystack[off:], needle)
 		if idx < 0 {
-			return out
+			return out, false
+		}
+		if len(out) >= maxSearchReportMatches {
+			return out, true
 		}
 		out = append(out, off+idx)
 		off += idx + 1
@@ -52,6 +57,21 @@ func findAllOccurrences(haystack, needle string) []int {
 
 func lineNumberAt(s string, byteIdx int) int {
 	return 1 + strings.Count(s[:byteIdx], "\n")
+}
+
+// lineNumbersForOffsets maps sorted byte offsets to 1-based line numbers in one forward pass.
+func lineNumbersForOffsets(s string, offsets []int) []int {
+	lines := make([]int, len(offsets))
+	pos := 0
+	line := 1
+	for i, off := range offsets {
+		if off > pos {
+			line += strings.Count(s[pos:off], "\n")
+			pos = off
+		}
+		lines[i] = line
+	}
+	return lines
 }
 
 type indexedLine struct {
@@ -93,6 +113,10 @@ func splitIndexedLines(s string) []indexedLine {
 }
 
 func stripReadLinePrefixes(s string) (string, bool) {
+	return stripReadLinePrefixesMin(s, 2)
+}
+
+func stripReadLinePrefixesMin(s string, minLines int) (string, bool) {
 	lines := strings.Split(s, "\n")
 	stripped := make([]string, len(lines))
 	matchedCount := 0
@@ -108,9 +132,9 @@ func stripReadLinePrefixes(s string) (string, bool) {
 		matchedCount++
 		stripped[i] = line[loc[1]:]
 	}
-	// Require at least 2 prefixed non-empty lines to avoid accidentally stripping
-	// legitimate single-line pipe expressions (e.g., "1|2").
-	if matchedCount < 2 {
+	// Require at least minLines prefixed non-empty lines (2 by default to avoid
+	// stripping legitimate single-line pipe expressions like "1|2").
+	if matchedCount < minLines {
 		return s, false
 	}
 	out := strings.Join(stripped, "\n")
@@ -249,12 +273,27 @@ func hasUnsafeIndentDelimiter(s string) bool {
 		reHeredocStart.MatchString(s)
 }
 
-func applyIndentDelta(newText string, mode int, delta string) (string, bool) {
+func hasUnsafeIndentContext(fileLines []indexedLine, mIdx int, newText string) bool {
+	if hasUnsafeIndentDelimiter(newText) {
+		return true
+	}
+	var backticks, tripleDouble, tripleSingle int
+	for i := range mIdx {
+		c := fileLines[i].content
+		backticks += strings.Count(c, "`")
+		tripleDouble += strings.Count(c, `"""`)
+		tripleSingle += strings.Count(c, `'''`)
+	}
+	return backticks%2 != 0 || tripleDouble%2 != 0 || tripleSingle%2 != 0
+}
+
+func applyIndentDelta(fileLines []indexedLine, mIdx int, newText string, mode int, delta string) (string, bool) {
 	if newText == "" || mode == 0 || delta == "" {
 		return newText, true
 	}
-	// Never rewrite indentation inside multiline raw/triple-quoted/heredoc literals.
-	if hasUnsafeIndentDelimiter(newText) {
+	// Never rewrite indentation inside multiline raw/triple-quoted/heredoc literals
+	// (either introduced in newText or already open before mIdx).
+	if hasUnsafeIndentContext(fileLines, mIdx, newText) {
 		return "", false
 	}
 	deltaHasTab := strings.ContainsRune(delta, '\t')
@@ -403,7 +442,7 @@ func nearestLineHint(fileLines []indexedLine, needle string) string {
 	if win > maxNearestHintWin {
 		return ""
 	}
-	needleNorm := strings.TrimSpace(strings.Join(needleLines, "\n"))
+	needleNorm := strings.TrimSpace(needle)
 	if needleNorm == "" {
 		return ""
 	}
@@ -412,9 +451,12 @@ func nearestLineHint(fileLines []indexedLine, needle string) string {
 		return ""
 	}
 
+	const maxHintLineBytes = 4096
 	lineToks := make([][]string, len(fileLines))
 	for i, fl := range fileLines {
-		lineToks[i] = reSimilarityToken.FindAllString(strings.TrimSpace(fl.content), -1)
+		if len(fl.content) <= maxHintLineBytes {
+			lineToks[i] = reSimilarityToken.FindAllString(fl.content, -1)
+		}
 	}
 
 	winCounts := make(map[string]int, len(needleTokens)*2)

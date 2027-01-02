@@ -709,4 +709,7 @@ func TestParseAndValidateRejectsTrailingTokens(t *testing.T) {
 	if _, ve := ParseAndValidate([]byte(dup)); ve == nil {
 		t.Error("ParseAndValidate accepted duplicate goal key in full plan")
 	}
+	if !shellHasCommandString([]string{"sh", "+o", "errexit", "-c", "echo hi"}) {
+		t.Error("shellHasCommandString missed -c after POSIX +o option")
+	}
 }

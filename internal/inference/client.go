@@ -163,15 +163,18 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		return nil, fmt.Errorf("invalid retry_reasoning_effort %q", cfg.RetryEffort)
 	}
 
-	endpoint := strings.TrimRight(u.String(), "/") + "/chat/completions"
+	u.Path = strings.TrimRight(u.Path, "/") + "/chat/completions"
+	endpoint := u.String()
 	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 
 	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
 		DisableKeepAlives:     true, // ensure every request owns a dedicated socket safe to SHUT_RDWR
+		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: cfg.Timeout,
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 	}
-	dialTracked := func(ctx context.Context, network, addr string) (net.Conn, error) {
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		conn, err := dialer.DialContext(ctx, network, addr)
 		if err != nil {
 			return nil, err
@@ -180,27 +183,6 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 			tracker.add(conn)
 		}
 		return conn, nil
-	}
-	tr.DialContext = dialTracked
-	tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		raw, err := dialTracked(ctx, network, addr)
-		if err != nil {
-			return nil, err
-		}
-		host, _, err := net.SplitHostPort(addr)
-		if err != nil {
-			host = addr
-		}
-		tlsCfg := tr.TLSClientConfig.Clone()
-		if tlsCfg.ServerName == "" {
-			tlsCfg.ServerName = host
-		}
-		tlsConn := tls.Client(raw, tlsCfg)
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			shutdownAndClose(raw)
-			return nil, err
-		}
-		return tlsConn, nil
 	}
 
 	return &Client{
@@ -320,7 +302,7 @@ func (c *Client) StreamChat(ctx context.Context, req ChatRequest) (*ChatResponse
 	if err != nil {
 		return nil, err
 	}
-	promptEst := EstimateTokens(string(payload))
+	promptEst := estimateTokenCount(len(payload))
 
 	reqCtx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
 	defer cancel()
@@ -328,22 +310,15 @@ func (c *Client) StreamChat(ctx context.Context, req ChatRequest) (*ChatResponse
 	tracker := &connTracker{}
 	reqCtx = context.WithValue(reqCtx, connTrackerKey{}, tracker)
 
-	stopWatch := make(chan struct{})
+	stop := context.AfterFunc(reqCtx, tracker.cancel)
 	defer func() {
-		close(stopWatch)
+		stop()
 		tracker.clear()
-	}()
-	go func() {
-		select {
-		case <-reqCtx.Done():
-			tracker.cancel()
-		case <-stopWatch:
-		}
 	}()
 
 	start := time.Now()
 	for attempt := 0; ; attempt++ {
-		out, retryDelay, retryable, err := c.doStreamAttempt(reqCtx, payload, promptEst, req.OnDelta)
+		out, retryDelay, hasRetryAfter, retryable, err := c.doStreamAttempt(reqCtx, payload, promptEst, req.OnDelta)
 		if err == nil {
 			out.Latency = time.Since(start)
 			return out, nil
@@ -351,7 +326,7 @@ func (c *Client) StreamChat(ctx context.Context, req ChatRequest) (*ChatResponse
 		if !retryable || attempt >= maxStreamRetries || reqCtx.Err() != nil {
 			return nil, err
 		}
-		if retryDelay <= 0 {
+		if !hasRetryAfter {
 			retryDelay = retryBackoffs[attempt]
 		}
 		if waitErr := waitRetryDelay(reqCtx, retryDelay); waitErr != nil {
@@ -361,10 +336,10 @@ func (c *Client) StreamChat(ctx context.Context, req ChatRequest) (*ChatResponse
 	}
 }
 
-func (c *Client) doStreamAttempt(reqCtx context.Context, payload []byte, promptEst int, onDelta func(StreamDelta)) (out *ChatResponse, retryDelay time.Duration, retryable bool, err error) {
+func (c *Client) doStreamAttempt(reqCtx context.Context, payload []byte, promptEst int, onDelta func(StreamDelta)) (out *ChatResponse, retryDelay time.Duration, hasRetryAfter bool, retryable bool, err error) {
 	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return nil, 0, false, fmt.Errorf("build inference request: %w", err)
+		return nil, 0, false, false, fmt.Errorf("build inference request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream")
@@ -375,9 +350,9 @@ func (c *Client) doStreamAttempt(reqCtx context.Context, payload []byte, promptE
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
 		if reqCtx.Err() != nil {
-			return nil, 0, false, fmt.Errorf("inference stream cancelled: %w", reqCtx.Err())
+			return nil, 0, false, false, fmt.Errorf("inference stream cancelled: %w", reqCtx.Err())
 		}
-		return nil, 0, isTransientTransportError(err), fmt.Errorf("send inference request: %s", redactSecret(err.Error(), c.cfg.APIKey))
+		return nil, 0, false, isTransientTransportError(err), fmt.Errorf("send inference request: %s", redactSecret(err.Error(), c.cfg.APIKey))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -399,11 +374,11 @@ func (c *Client) doStreamAttempt(reqCtx context.Context, payload []byte, promptE
 		}
 		if isRetryableStatus(resp.StatusCode) {
 			if d, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
-				return nil, d, true, apiErr
+				return nil, d, true, true, apiErr
 			}
-			return nil, 0, true, apiErr
+			return nil, 0, false, true, apiErr
 		}
-		return nil, 0, false, apiErr
+		return nil, 0, false, false, apiErr
 	}
 
 	sawDelta := false
@@ -416,12 +391,12 @@ func (c *Client) doStreamAttempt(reqCtx context.Context, payload []byte, promptE
 	out, err = parseSSEStream(resp.Body, promptEst, wrappedOnDelta)
 	if err != nil {
 		if reqCtx.Err() != nil {
-			return nil, 0, false, fmt.Errorf("inference stream cancelled: %w", reqCtx.Err())
+			return nil, 0, false, false, fmt.Errorf("inference stream cancelled: %w", reqCtx.Err())
 		}
 		canRetry := !sawDelta && isTransientTransportError(err)
-		return nil, 0, canRetry, fmt.Errorf("%s", redactSecret(err.Error(), c.cfg.APIKey))
+		return nil, 0, false, canRetry, fmt.Errorf("%s", redactSecret(err.Error(), c.cfg.APIKey))
 	}
-	return out, 0, false, nil
+	return out, 0, false, false, nil
 }
 
 func isRetryableStatus(code int) bool {

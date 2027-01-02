@@ -233,9 +233,13 @@ func probeBwrapLive(ctx context.Context, bwrapPath string, versionOK bool) (chec
 			Message: "skipped because bwrap version/flags check did not pass",
 		}, false, false
 	}
-	trueBin := "/bin/true"
-	if _, err := os.Stat(trueBin); err != nil {
-		trueBin = "/usr/bin/true"
+	probeCmd := []string{"/bin/true"}
+	if _, err := os.Stat(probeCmd[0]); err != nil {
+		if _, err := os.Stat("/usr/bin/true"); err == nil {
+			probeCmd = []string{"/usr/bin/true"}
+		} else {
+			probeCmd = []string{"/bin/sh", "-c", ":"}
+		}
 	}
 
 	probeDir, err := os.MkdirTemp("", "rail-bwrap-probe-*")
@@ -276,10 +280,11 @@ func probeBwrapLive(ctx context.Context, bwrapPath string, versionOK bool) (chec
 	args = append(args,
 		"--ro-bind-fd", "3", "/workspace",
 		"--add-seccomp-fd", "4",
-		trueBin,
 	)
+	args = append(args, probeCmd...)
 
 	cmd := exec.CommandContext(ctx, bwrapPath, args...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	cmd.ExtraFiles = []*os.File{probeFile, seccompFile}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -316,7 +321,7 @@ func probeBwrapLive(ctx context.Context, bwrapPath string, versionOK bool) (chec
 func probeLandlockAndSeccomp(bwrapOK, appArmorBlocked bool) (check ProbeCheck, abi int, ok bool) {
 	abi, abiErr := ProbeLandlockABI()
 	var seccompErr error
-	if f, err := BuildSeccompFilter(abi > 0 && abi < 10); err != nil {
+	if f, err := BuildSeccompFilter(true); err != nil {
 		seccompErr = err
 	} else {
 		f.Release()
@@ -438,7 +443,7 @@ func probeCgroupV2(ctx context.Context) (ProbeCheck, bool) {
 			Message: "systemd-run not found; cgroup v2 scope limits unavailable",
 		}, false
 	}
-	args := systemdScopeArgs([]string{"CPUQuota=100%", "MemoryMax=256M", "TasksMax=64"}, "true")
+	args := systemdScopeArgs([]string{"CPUQuota=100%", "MemoryHigh=192M", "MemoryMax=256M", "MemorySwapMax=0", "TasksMax=64"}, "true")
 	out, err := exec.CommandContext(ctx, systemdRun, args...).CombinedOutput()
 	if err != nil {
 		return ProbeCheck{

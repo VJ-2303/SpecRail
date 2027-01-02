@@ -305,9 +305,11 @@ func (s *Store) CompleteStepCommit(ctx context.Context, runID, stepPK, acceptedC
 			SET active_step_index = ?, current_commit = ?, pending_commit_json = NULL,
 			    status = CASE WHEN ? THEN ? ELSE status END,
 			    exit_code = CASE WHEN ? THEN 0 ELSE exit_code END,
+			    pause_reason = CASE WHEN ? THEN NULL ELSE pause_reason END,
+			    pause_summary = CASE WHEN ? THEN NULL ELSE pause_summary END,
 			    updated_at = ?
 			WHERE run_id = ?`,
-			nextStepIndex, acceptedCommit, runSucceeded, RunStatusSucceeded, runSucceeded, now, runID,
+			nextStepIndex, acceptedCommit, runSucceeded, RunStatusSucceeded, runSucceeded, runSucceeded, runSucceeded, now, runID,
 		)
 		if err != nil {
 			return fmt.Errorf("update run commit state: %w", err)

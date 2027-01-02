@@ -77,7 +77,7 @@ func (w *artifactWriter) writeAttemptFiles(stepIdx, revNum, attemptNum int, diff
 		return diffPath, "", err
 	}
 	safeReport := w.redactor.RedactBytes(rawReport)
-	if err := os.WriteFile(reportPath, append(safeReport, '\n'), 0o600); err != nil {
+	if err := writeFileAtomic(reportPath, append(safeReport, '\n'), 0o600); err != nil {
 		return diffPath, "", err
 	}
 	return diffPath, reportPath, nil
@@ -93,7 +93,7 @@ func (w *artifactWriter) writeConversation(messages any) error {
 	}
 	safe := w.redactor.RedactBytes(raw)
 	p := filepath.Join(w.runDir, "conversation.json")
-	return os.WriteFile(p, append(safe, '\n'), 0o600)
+	return writeFileAtomic(p, append(safe, '\n'), 0o600)
 }
 
 func (w *artifactWriter) writeResetArchive(revNum int, diffText string) (string, error) {
@@ -101,9 +101,43 @@ func (w *artifactWriter) writeResetArchive(revNum int, diffText string) (string,
 	defer w.mu.Unlock()
 
 	p := filepath.Join(w.runDir, "archives", fmt.Sprintf("rev-%d-reset.diff", revNum))
+	// Preserve any non-empty archive captured before an earlier crash/retry reset the worktree.
+	if fi, err := os.Stat(p); err == nil && fi.Size() > 0 {
+		return p, nil
+	}
 	redacted := w.redactor.RedactString(diffText)
-	if err := os.WriteFile(p, []byte(redacted), 0o600); err != nil {
+	if err := writeFileAtomic(p, []byte(redacted), 0o600); err != nil {
 		return "", err
 	}
 	return p, nil
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".rail-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

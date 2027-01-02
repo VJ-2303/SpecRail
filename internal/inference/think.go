@@ -32,7 +32,11 @@ func (s *thinkTagSplitter) Feed(chunk string) (content, reasoning string) {
 			}
 			hold := partialTagSuffixLen(s.pending, thinkOpenTag)
 			cBuf.WriteString(s.pending[:len(s.pending)-hold])
-			s.pending = s.pending[len(s.pending)-hold:]
+			if hold > 0 {
+				s.pending = strings.Clone(s.pending[len(s.pending)-hold:])
+			} else {
+				s.pending = ""
+			}
 			break
 		}
 
@@ -45,7 +49,11 @@ func (s *thinkTagSplitter) Feed(chunk string) (content, reasoning string) {
 		}
 		hold := partialTagSuffixLen(s.pending, thinkCloseTag)
 		rBuf.WriteString(s.pending[:len(s.pending)-hold])
-		s.pending = s.pending[len(s.pending)-hold:]
+		if hold > 0 {
+			s.pending = strings.Clone(s.pending[len(s.pending)-hold:])
+		} else {
+			s.pending = ""
+		}
 		break
 	}
 	return cBuf.String(), rBuf.String()

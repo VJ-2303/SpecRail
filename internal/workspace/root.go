@@ -262,7 +262,7 @@ func statToFileInfo(st unix.Stat_t) FileInfo {
 	return FileInfo{
 		Size:      st.Size,
 		Mode:      mode,
-		ModTime:   time.Unix(st.Mtim.Sec, st.Mtim.Nsec),
+		ModTime:   time.Unix(int64(st.Mtim.Sec), int64(st.Mtim.Nsec)),
 		IsDir:     ftype == unix.S_IFDIR,
 		IsRegular: ftype == unix.S_IFREG,
 	}

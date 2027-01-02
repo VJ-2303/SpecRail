@@ -869,4 +869,33 @@ func TestParseSSEStream_TimingsCacheNWithoutUsage(t *testing.T) {
 	if resp.Usage.CachedTokens != 42 || resp.Usage.Source != UsageSourceEstimated {
 		t.Fatalf("expected CachedTokens=42 with estimated source, got %+v", resp.Usage)
 	}
+
+	// Mid-event EOF without blank-line terminator returns io.ErrUnexpectedEOF.
+	truncated := `data: {"choices":[{"index":0,"delta":{"content":"cut"}}]}`
+	if _, err := parseSSEStream(strings.NewReader(truncated), 10, nil); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected ErrUnexpectedEOF on unterminated SSE event, got %v", err)
+	}
+
+	// Trailing zero usage chunk must not overwrite prior non-zero server counts.
+	twoUsage := strings.Join([]string{
+		`data: {"choices":[{"index":0,"delta":{"content":"ok"}}],"usage":{"prompt_tokens":80,"completion_tokens":15}}`,
+		`data: {"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0}}`,
+		`data: [DONE]`,
+	}, "\n\n")
+	respTwo, err := parseSSEStream(strings.NewReader(twoUsage), 10, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if respTwo.Usage.PromptTokens != 80 || respTwo.Usage.CompletionTokens != 15 || respTwo.Usage.Source != UsageSourceServer {
+		t.Fatalf("zero trailing usage overwrote real counts: %+v", respTwo.Usage)
+	}
+
+	// Query parameters on BaseURL must survive endpoint construction.
+	qc, err := NewClient(ClientConfig{BaseURL: "https://example.com/openai?api-version=2026-01", ModelID: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if qc.endpoint != "https://example.com/openai/chat/completions?api-version=2026-01" {
+		t.Fatalf("unexpected endpoint with query string: %q", qc.endpoint)
+	}
 }

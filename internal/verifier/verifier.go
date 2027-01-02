@@ -63,12 +63,17 @@ func OracleDigests(oracles []plan.OracleTest) map[string]string {
 // openat2 after verifying none would overwrite a tracked file or .git path.
 // Existing untracked files with matching bytes are accepted idempotently.
 func (v *Verifier) MaterializeOracleTests(ctx context.Context) (map[string]string, error) {
+	_, hashes, err := v.materializeOracleTestsWithList(ctx)
+	return hashes, err
+}
+
+func (v *Verifier) materializeOracleTestsWithList(ctx context.Context) ([]string, map[string]string, error) {
 	if len(v.cfg.Step.OracleTests) == 0 {
-		return map[string]string{}, nil
+		return nil, map[string]string{}, nil
 	}
 	paths := v.cfg.Policy.OraclePaths()
 	if err := workspace.CheckOraclePathSafety(ctx, v.cfg.WorktreeRoot.Dir(), paths); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	for _, ot := range v.cfg.Step.OracleTests {
@@ -82,22 +87,30 @@ func (v *Verifier) MaterializeOracleTests(ctx context.Context) (map[string]strin
 			if hex.EncodeToString(sum[:]) == wantDigest {
 				continue
 			}
-			return nil, fmt.Errorf("%w: existing untracked file %s conflicts with oracle test", workspace.ErrOracleOverwrite, clean)
+			return nil, nil, fmt.Errorf("%w: existing untracked file %s conflicts with oracle test", workspace.ErrOracleOverwrite, clean)
 		} else if !errors.Is(err, workspace.ErrNotFound) {
 			if errors.Is(err, workspace.ErrOutputTooLarge) ||
 				errors.Is(err, workspace.ErrIsDir) ||
 				errors.Is(err, workspace.ErrSymlinkEncountered) {
-				return nil, fmt.Errorf("%w: existing oracle path %s conflicts: %v", workspace.ErrOracleOverwrite, clean, err)
+				return nil, nil, fmt.Errorf("%w: existing oracle path %s conflicts: %v", workspace.ErrOracleOverwrite, clean, err)
 			}
-			return nil, fmt.Errorf("inspect oracle path %s: %w", clean, err)
+			return nil, nil, fmt.Errorf("inspect oracle path %s: %w", clean, err)
 		}
 
 		if err := v.cfg.WorktreeRoot.WriteFileAtomic(clean, wantBytes, 0o644); err != nil {
-			return nil, fmt.Errorf("write oracle test %s: %w", clean, err)
+			return nil, nil, fmt.Errorf("write oracle test %s: %w", clean, err)
 		}
 	}
 
-	return v.hashProtectedAndOracle(ctx)
+	files, err := workspace.ListFilesNul(ctx, v.cfg.WorktreeRoot.Dir())
+	if err != nil {
+		return nil, nil, err
+	}
+	hashes, err := HashProtectedFiles(v.cfg.WorktreeRoot, files, v.cfg.Policy, v.cfg.ExcludePaths, paths)
+	if err != nil {
+		return nil, nil, err
+	}
+	return files, hashes, nil
 }
 
 // RunPreEdit implements the Pre-Edit Red-before-Green gate when oracle_tests exist.
@@ -105,7 +118,7 @@ func (v *Verifier) MaterializeOracleTests(ctx context.Context) (map[string]strin
 // with pre_edit_already_passed at zero worker cost.
 func (v *Verifier) RunPreEdit(ctx context.Context) (*GateResult, error) {
 	start := time.Now()
-	protectedHashes, err := v.MaterializeOracleTests(ctx)
+	files, protectedHashes, err := v.materializeOracleTestsWithList(ctx)
 	if err != nil {
 		if errors.Is(err, workspace.ErrOracleOverwrite) {
 			return &GateResult{
@@ -131,7 +144,15 @@ func (v *Verifier) RunPreEdit(ctx context.Context) (*GateResult, error) {
 		}, nil
 	}
 
-	res, snapErr := v.execInSnapshot(ctx, v.cfg.Step.VerifyCmd, v.cfg.Limits)
+	snapDir, snapRoot, err := v.buildTempSnapshotFromList(ctx, files)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = snapRoot.Close()
+		_ = os.RemoveAll(snapDir)
+	}()
+	res, snapErr := v.execInSnapshotRoot(ctx, snapRoot, v.cfg.Step.VerifyCmd, v.cfg.Limits)
 	if snapErr != nil {
 		return nil, snapErr
 	}
@@ -340,7 +361,7 @@ func (v *Verifier) RunGate(ctx context.Context, commandID string, timeoutOverrid
 		_ = os.RemoveAll(snapDir)
 	}()
 
-	gateOut, err := v.runCommandWithControlProbe(ctx, snapRoot, primaryCmd, limits, effectiveChanged, candHash)
+	gateOut, err := v.runCommandWithControlProbe(ctx, snapRoot, trackedBefore, !runRegressionOnly, primaryCmd, limits, effectiveChanged, candHash)
 	if err != nil {
 		if gateOut != nil {
 			gateOut.Duration = time.Since(start)
@@ -352,7 +373,20 @@ func (v *Verifier) RunGate(ctx context.Context, commandID string, timeoutOverrid
 
 	if gateOut.Outcome == OutcomePassed && runRegressionAfter {
 		gateOut.RegressionRan = true
-		regOut, err := v.runCommandWithControlProbe(ctx, snapRoot, v.cfg.Step.RegressionCmd, limits, effectiveChanged, candHash)
+		regSnapRoot := snapRoot
+		if v.cfg.Sandbox.Backend() == sandbox.BackendLandlock {
+			// Landlock mounts DisposableSnapshot read-write; rebuild so regression_cmd never sees verify_cmd mutations.
+			regDir, rRoot, snapErr := v.buildTempSnapshotFromList(ctx, trackedBefore)
+			if snapErr != nil {
+				return nil, snapErr
+			}
+			defer func() {
+				_ = rRoot.Close()
+				_ = os.RemoveAll(regDir)
+			}()
+			regSnapRoot = rRoot
+		}
+		regOut, err := v.runCommandWithControlProbe(ctx, regSnapRoot, trackedBefore, false, v.cfg.Step.RegressionCmd, limits, effectiveChanged, candHash)
 		if err != nil {
 			if regOut != nil {
 				regOut.RegressionRan = true
@@ -378,6 +412,8 @@ func (v *Verifier) RunGate(ctx context.Context, commandID string, timeoutOverrid
 func (v *Verifier) runCommandWithControlProbe(
 	ctx context.Context,
 	snapRoot *workspace.Root,
+	trackedBefore []string,
+	isVerifyCmd bool,
 	argv []string,
 	limits sandbox.Limits,
 	changed []string,
@@ -451,7 +487,10 @@ func (v *Verifier) runCommandWithControlProbe(
 		out.ControlProbeNote = "baseline control probe error: " + baseErr.Error()
 		return out, nil
 	}
-	if isAbnormalResult(baseRes) || baseRes.ExitCode != 0 {
+	// With oracle_tests materialized on the baseline tree, verify_cmd is expected
+	// to exit non-zero (Red-before-Green); treat only abnormal exits as broken baseline.
+	expectBaselineRed := isVerifyCmd && len(v.cfg.Step.OracleTests) > 0
+	if isAbnormalResult(baseRes) || (!expectBaselineRed && baseRes.ExitCode != 0) {
 		out.Outcome = OutcomeInfraError
 		out.PauseReason = PauseInfraUnavailable
 		out.ControlProbeNote = fmt.Sprintf("baseline also failed (exit=%d timed_out=%v oom=%v sig=%s)", baseRes.ExitCode, baseRes.TimedOut, baseRes.OOMKilled, baseRes.Signal)
@@ -459,7 +498,26 @@ func (v *Verifier) runCommandWithControlProbe(
 	}
 
 	// Baseline passed -> rerun candidate once to detect flakiness.
-	rerun, rerunErr := v.execInSnapshotRoot(ctx, snapRoot, argv, limits)
+	rerunRoot := snapRoot
+	if v.cfg.Sandbox.Backend() == sandbox.BackendLandlock {
+		rDir, rRoot, snapErr := v.buildTempSnapshotFromList(ctx, trackedBefore)
+		if snapErr != nil {
+			if ctx.Err() != nil {
+				out.Outcome = OutcomeInterrupted
+				return out, ctx.Err()
+			}
+			out.Outcome = OutcomeInfraError
+			out.PauseReason = PauseInfraUnavailable
+			out.ControlProbeNote = "candidate rerun snapshot error: " + snapErr.Error()
+			return out, nil
+		}
+		defer func() {
+			_ = rRoot.Close()
+			_ = os.RemoveAll(rDir)
+		}()
+		rerunRoot = rRoot
+	}
+	rerun, rerunErr := v.execInSnapshotRoot(ctx, rerunRoot, argv, limits)
 	if rerunErr != nil {
 		if ctx.Err() != nil {
 			out.Outcome = OutcomeInterrupted
@@ -528,19 +586,6 @@ func isAbnormalResult(res sandbox.ExecResult) bool {
 	return res.TimedOut || res.OOMKilled || res.Signal != ""
 }
 
-func (v *Verifier) buildTempSnapshot(ctx context.Context) (string, *workspace.Root, error) {
-	snapDir, err := os.MkdirTemp("", "rail-snapshot-*")
-	if err != nil {
-		return "", nil, fmt.Errorf("create snapshot temp dir: %w", err)
-	}
-	snapRoot, err := workspace.BuildSnapshot(ctx, v.cfg.WorktreeRoot, snapDir, v.cfg.ExcludePaths)
-	if err != nil {
-		_ = os.RemoveAll(snapDir)
-		return "", nil, fmt.Errorf("build immutable snapshot: %w", err)
-	}
-	return snapDir, snapRoot, nil
-}
-
 func (v *Verifier) buildTempSnapshotFromList(ctx context.Context, files []string) (string, *workspace.Root, error) {
 	snapDir, err := os.MkdirTemp("", "rail-snapshot-*")
 	if err != nil {
@@ -552,18 +597,6 @@ func (v *Verifier) buildTempSnapshotFromList(ctx context.Context, files []string
 		return "", nil, fmt.Errorf("build immutable snapshot: %w", err)
 	}
 	return snapDir, snapRoot, nil
-}
-
-func (v *Verifier) execInSnapshot(ctx context.Context, argv []string, limits sandbox.Limits) (sandbox.ExecResult, error) {
-	snapDir, snapRoot, err := v.buildTempSnapshot(ctx)
-	if err != nil {
-		return sandbox.ExecResult{}, err
-	}
-	defer func() {
-		_ = snapRoot.Close()
-		_ = os.RemoveAll(snapDir)
-	}()
-	return v.execInSnapshotRoot(ctx, snapRoot, argv, limits)
 }
 
 func (v *Verifier) allMonitoredPaths(ctx context.Context, extra []string) ([]string, error) {
@@ -591,14 +624,6 @@ func (v *Verifier) allMonitoredPaths(ctx context.Context, extra []string) ([]str
 	}
 	slices.Sort(out)
 	return out, nil
-}
-
-func (v *Verifier) hashProtectedAndOracle(ctx context.Context) (map[string]string, error) {
-	files, err := workspace.ListFilesNul(ctx, v.cfg.WorktreeRoot.Dir())
-	if err != nil {
-		return nil, err
-	}
-	return HashProtectedFiles(v.cfg.WorktreeRoot, files, v.cfg.Policy, v.cfg.ExcludePaths, v.cfg.Policy.OraclePaths())
 }
 
 // CandidateCacheCmd builds the canonical command slice hashed into candidate_hash

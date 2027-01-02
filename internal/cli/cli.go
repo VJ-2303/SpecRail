@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
@@ -292,12 +293,47 @@ func probeHostTools() sandbox.ProbeCheck {
 			Detail:  strings.Join(found, ", "),
 		}
 	}
+	// git --end-of-options requires >= 2.24; --pathspec-from-file/--pathspec-file-nul require >= 2.25.
+	verOut, err := exec.Command("git", "--version").Output()
+	if err != nil {
+		return sandbox.ProbeCheck{
+			Name:    "host_tools",
+			Status:  sandbox.StatusFail,
+			Message: "failed to query git version: " + err.Error(),
+			Detail:  strings.Join(found, ", "),
+		}
+	}
+	maj, minV, ok := parseGitVersion(string(verOut))
+	if !ok || (maj < 2 || (maj == 2 && minV < 25)) {
+		return sandbox.ProbeCheck{
+			Name:    "host_tools",
+			Status:  sandbox.StatusFail,
+			Message: fmt.Sprintf("git >= 2.25 required (got %q)", strings.TrimSpace(string(verOut))),
+			Detail:  strings.Join(found, ", "),
+		}
+	}
 	return sandbox.ProbeCheck{
 		Name:    "host_tools",
 		Status:  sandbox.StatusPass,
-		Message: "git and rg available",
+		Message: fmt.Sprintf("git %d.%d and rg available", maj, minV),
 		Detail:  strings.Join(found, ", "),
 	}
+}
+
+func parseGitVersion(s string) (maj, minV int, ok bool) {
+	fields := strings.Fields(s)
+	for _, f := range fields {
+		if len(f) == 0 || f[0] < '0' || f[0] > '9' {
+			continue
+		}
+		parts := strings.Split(f, ".")
+		if len(parts) >= 2 {
+			if _, err := fmt.Sscanf(parts[0]+"."+parts[1], "%d.%d", &maj, &minV); err == nil {
+				return maj, minV, true
+			}
+		}
+	}
+	return 0, 0, false
 }
 
 func probeConfigFile(cfgPath string, cfgErr error) sandbox.ProbeCheck {
@@ -317,22 +353,47 @@ func probeConfigFile(cfgPath string, cfgErr error) sandbox.ProbeCheck {
 }
 
 func probeSQLiteVersion() sandbox.ProbeCheck {
-	tmp, err := os.MkdirTemp("", "rail-sqlite-probe-*")
+	stateDir, err := config.StateDir()
 	if err != nil {
 		return sandbox.ProbeCheck{
 			Name:    "sqlite_version",
 			Status:  sandbox.StatusFail,
-			Message: "create temp dir: " + err.Error(),
+			Message: "resolve state dir: " + err.Error(),
+		}
+	}
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return sandbox.ProbeCheck{
+			Name:    "sqlite_version",
+			Status:  sandbox.StatusFail,
+			Message: "create state dir: " + err.Error(),
+		}
+	}
+	tmp, err := os.MkdirTemp(stateDir, ".rail-sqlite-probe-*")
+	if err != nil {
+		return sandbox.ProbeCheck{
+			Name:    "sqlite_version",
+			Status:  sandbox.StatusFail,
+			Message: "create probe dir in state dir: " + err.Error(),
 		}
 	}
 	defer func() { _ = os.RemoveAll(tmp) }()
+	if root, rerr := workspace.OpenRoot(tmp); rerr != nil {
+		return sandbox.ProbeCheck{
+			Name:    "sqlite_version",
+			Status:  sandbox.StatusFail,
+			Message: "openat2 failed on state dir: " + rerr.Error(),
+			Detail:  stateDir,
+		}
+	} else {
+		_ = root.Close()
+	}
 	db, err := store.Open(filepath.Join(tmp, "probe.db"))
 	if err != nil {
 		return sandbox.ProbeCheck{
 			Name:    "sqlite_version",
 			Status:  sandbox.StatusFail,
 			Message: err.Error(),
-			Detail:  "required >= " + store.MinSQLiteVersion,
+			Detail:  "required >= " + store.MinSQLiteVersion + " (" + stateDir + ")",
 		}
 	}
 	ver := db.SQLiteVersion()
@@ -340,7 +401,7 @@ func probeSQLiteVersion() sandbox.ProbeCheck {
 	return sandbox.ProbeCheck{
 		Name:    "sqlite_version",
 		Status:  sandbox.StatusPass,
-		Message: fmt.Sprintf("sqlite %s (>= %s)", ver, store.MinSQLiteVersion),
+		Message: fmt.Sprintf("sqlite %s (>= %s) + WAL/openat2 ok in state dir", ver, store.MinSQLiteVersion),
 	}
 }
 
@@ -474,8 +535,8 @@ func runResumeCmd(sigCtx context.Context, cmd ResumeCmd, stdout, stderr io.Write
 	if cmd.WallBudget <= 0 {
 		return emitResult(cmd.JSON, ExitInvalidPlan, RunSummary{Status: "invalid_plan", ExitCode: ExitInvalidPlan, Errors: []string{"--wall-budget must be > 0"}}, baseRedactor, stdout, stderr)
 	}
-	if cmd.ExtendBudget < 0 || math.IsNaN(cmd.ExtendBudget) || math.IsInf(cmd.ExtendBudget, 0) {
-		return emitResult(cmd.JSON, ExitInvalidPlan, RunSummary{Status: "invalid_plan", ExitCode: ExitInvalidPlan, Errors: []string{"--extend-budget must be a finite number >= 0"}}, baseRedactor, stdout, stderr)
+	if cmd.ExtendBudget < 0 || math.IsNaN(cmd.ExtendBudget) || math.IsInf(cmd.ExtendBudget, 0) || cmd.ExtendBudget > float64(config.MaxDurationSeconds) {
+		return emitResult(cmd.JSON, ExitInvalidPlan, RunSummary{Status: "invalid_plan", ExitCode: ExitInvalidPlan, Errors: []string{fmt.Sprintf("--extend-budget must be a finite number in [0, %d]", config.MaxDurationSeconds)}}, baseRedactor, stdout, stderr)
 	}
 	coord, _, err := openCoordinatorForCWD(sigCtx, stderr)
 	if err != nil {
@@ -622,7 +683,7 @@ func runInspect(ctx context.Context, cmd InspectCmd, stdout, stderr io.Writer) i
 		}
 		return emitResult(cmd.JSON, ExitInfra, RunSummary{Status: "infra_error", ExitCode: ExitInfra, Message: statErr.Error()}, redactor, stdout, stderr)
 	}
-	db, err := store.Open(dbPath)
+	db, err := store.OpenReadOnly(dbPath)
 	if err != nil {
 		return emitResult(cmd.JSON, ExitInfra, RunSummary{Status: "infra_error", ExitCode: ExitInfra, Message: err.Error()}, redactor, stdout, stderr)
 	}
@@ -769,22 +830,26 @@ func runInspect(ctx context.Context, cmd InspectCmd, stdout, stderr io.Writer) i
 		selectedAttempt = target.AttemptNum
 		selectedOutcome = target.Outcome
 		if target.DiffPath != nil && *target.DiffPath != "" {
-			if raw, rerr := os.ReadFile(*target.DiffPath); rerr == nil {
-				all := strings.Split(redactor.RedactString(string(raw)), "\n")
-				totalLines = len(all)
+			if pageLines, tot, rerr := readDiffPage(*target.DiffPath, page, pageSize); rerr == nil {
+				totalLines = tot
 				totalPages = (totalLines + pageSize - 1) / pageSize
-				start := (page - 1) * pageSize
-				if start < len(all) {
-					end := min(start+pageSize, len(all))
-					contentLines = all[start:end]
+				for i, line := range pageLines {
+					pageLines[i] = redactor.RedactString(line)
 				}
+				contentLines = pageLines
 			} else {
 				diffErrMsg = redactor.RedactString(rerr.Error())
 			}
 		}
 		if target.ReportPath != nil && *target.ReportPath != "" {
-			if raw, rerr := os.ReadFile(*target.ReportPath); rerr == nil {
-				reportExcerpt = clampBytes(redactor.RedactString(string(raw)), 2048)
+			if f, rerr := os.Open(*target.ReportPath); rerr == nil {
+				raw, err := io.ReadAll(io.LimitReader(f, 64*1024))
+				_ = f.Close()
+				if err == nil {
+					reportExcerpt = clampBytes(redactor.RedactString(string(raw)), 2048)
+				} else {
+					reportErrMsg = redactor.RedactString(err.Error())
+				}
 			} else {
 				reportErrMsg = redactor.RedactString(rerr.Error())
 			}
@@ -846,6 +911,9 @@ func runInspect(ctx context.Context, cmd InspectCmd, stdout, stderr io.Writer) i
 		}
 		if diffExcerpt != "" {
 			_, _ = fmt.Fprintln(stdout, diffExcerpt)
+			if excerptTruncated {
+				_, _ = fmt.Fprintln(stdout, "(diff excerpt truncated at 6000 bytes; narrow with --page-size)")
+			}
 		}
 		if reportExcerpt != "" {
 			_, _ = fmt.Fprintf(stdout, "report:\n%s\n", reportExcerpt)
@@ -924,9 +992,11 @@ func marshalBoundedInspectJSON(payload map[string]any, redactor *redact.Redactor
 		if err != nil {
 			return nil, false, err
 		}
-		raw = redactor.RedactBytes(raw)
 		if len(raw)+1 <= maxStdoutBytes {
-			return append(raw, '\n'), true, nil
+			red := redactor.RedactBytes(raw)
+			if len(red)+1 <= maxStdoutBytes {
+				return append(red, '\n'), true, nil
+			}
 		}
 		return nil, false, nil
 	}
@@ -1007,6 +1077,57 @@ func marshalBoundedInspectJSON(payload map[string]any, redactor *redact.Redactor
 		return nil, err
 	}
 	return append(redactor.RedactBytes(minimal), '\n'), nil
+}
+
+// readDiffPage streams a diff file so inspect never allocates or redacts the entire
+// file just to render one page.
+func readDiffPage(diffPath string, page, pageSize int) ([]string, int, error) {
+	const maxScanBytes = 8 << 20
+	f, err := os.Open(diffPath)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = f.Close() }()
+
+	start := (page - 1) * pageSize
+	end := start + pageSize
+	var (
+		lines      []string
+		lineIdx    int
+		totalLines int
+		sawAny     bool
+		endedNL    bool
+	)
+	br := bufio.NewReaderSize(io.LimitReader(f, maxScanBytes), 32*1024)
+	for {
+		line, rerr := br.ReadString('\n')
+		if len(line) > 0 {
+			sawAny = true
+			endedNL = strings.HasSuffix(line, "\n")
+			trimmed := strings.TrimSuffix(line, "\n")
+			if lineIdx >= start && lineIdx < end {
+				lines = append(lines, trimmed)
+			}
+			lineIdx++
+			totalLines = lineIdx
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			return nil, 0, rerr
+		}
+	}
+	if !sawAny {
+		return []string{""}, 1, nil
+	}
+	if endedNL {
+		totalLines++
+		if lineIdx >= start && lineIdx < end {
+			lines = append(lines, "")
+		}
+	}
+	return lines, totalLines, nil
 }
 
 func shortSHA(sha string) string {

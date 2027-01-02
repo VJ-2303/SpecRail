@@ -588,4 +588,14 @@ func TestFindSecretIssues(t *testing.T) {
 	if _, err := r.FindSecretIssues([]byte(`{`)); err == nil {
 		t.Fatal("expected error for invalid JSON")
 	}
+
+	// Password-only RFC 3986 userinfo is redacted, while already-redacted placeholders are not re-flagged.
+	pwURL := `redis://:mysecretpass@cache.example:6379/0`
+	if gotRed := r.RedactString(pwURL); gotRed != `redis://[REDACTED]@cache.example:6379/0` {
+		t.Fatalf("password-only URL not redacted: %q", gotRed)
+	}
+	redactedJSON := []byte(`{"dsn":"postgres://[REDACTED]@db.example.com/app"}`)
+	if iss, err := r.FindSecretIssues(redactedJSON); err != nil || len(iss) != 0 {
+		t.Fatalf("already-redacted URL placeholder falsely flagged: issues=%+v err=%v", iss, err)
+	}
 }

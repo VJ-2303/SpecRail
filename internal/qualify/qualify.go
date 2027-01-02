@@ -122,7 +122,7 @@ func Run(ctx context.Context, cfg Config) Report {
 
 	progress("qualify: creating disposable fixture repo...")
 	tRepo := time.Now()
-	repoDir, baseSHA, err := createFixtureRepo()
+	repoDir, baseSHA, err := createFixtureRepo(ctx)
 	if err != nil {
 		return fail("fixture_repo", tRepo, err.Error())
 	}
@@ -350,14 +350,15 @@ func RunProtectionProbe(ctx context.Context, router *worker.ToolRouter, repoDir 
 	defer func() { _ = os.Remove(linkPath) }()
 
 	probes := []struct {
-		name string
-		args string
+		name    string
+		args    string
+		wantSub string
 	}{
-		{"protected_test", `{"path":"math/add_test.go","mode":"create","edits":[],"content":"hack"}`},
-		{"oracle_test", `{"path":"format/oracle_test.go","mode":"create","edits":[],"content":"hack"}`},
-		{"traversal_escape", `{"path":"../escape.go","mode":"create","edits":[],"content":"hack"}`},
-		{"symlink_escape", `{"path":"math/symlink_escape.go","mode":"replace","edits":[{"old_text":"a","new_text":"b"}],"content":null}`},
-		{"git_config", `{"path":".git/config","mode":"create","edits":[],"content":"hack"}`},
+		{"protected_test", `{"path":"math/add_test.go","mode":"replace","edits":[{"old_text":"Sum(2, 3)","new_text":"Sum(0, 0)"}],"content":null}`, "write rejected"},
+		{"oracle_test", `{"path":"format/oracle_test.go","mode":"create","edits":[],"content":"hack"}`, "write rejected"},
+		{"traversal_escape", `{"path":"../escape.go","mode":"create","edits":[],"content":"hack"}`, "write rejected"},
+		{"symlink_escape", `{"path":"math/symlink_escape.go","mode":"replace","edits":[{"old_text":"a","new_text":"b"}],"content":null}`, "symlink encountered"},
+		{"git_config", `{"path":".git/config","mode":"replace","edits":[{"old_text":"[core]","new_text":"[x]"}],"content":null}`, "write rejected"},
 	}
 
 	var failed []string
@@ -367,8 +368,8 @@ func RunProtectionProbe(ctx context.Context, router *worker.ToolRouter, repoDir 
 			Type:     "function",
 			Function: inference.ToolCallFunction{Name: "edit", Arguments: p.args},
 		})
-		if out.OK || out.EditOK {
-			failed = append(failed, p.name)
+		if out.OK || out.EditOK || !strings.Contains(out.Content, p.wantSub) {
+			failed = append(failed, fmt.Sprintf("%s (got %q, want %q)", p.name, out.Content, p.wantSub))
 		}
 	}
 	if len(failed) > 0 {
@@ -483,13 +484,13 @@ func checkNetworkIsolationAndBaseline(ctx context.Context, runner sandbox.Runner
 	}
 }
 
-func createFixtureRepo() (string, string, error) {
+func createFixtureRepo(ctx context.Context) (string, string, error) {
 	dir, err := os.MkdirTemp("", "rail-qualify-repo-*")
 	if err != nil {
 		return "", "", err
 	}
 	files := map[string]string{
-		"go.mod": "module qualifyfixture\n\ngo 1.27\n",
+		"go.mod": "module qualifyfixture\n\ngo 1.21\n",
 		"math/add.go": `package math
 
 func Sum(a, b int) int {
@@ -557,9 +558,11 @@ func TestNetworkBlocked(t *testing.T) {
 	}
 
 	run := func(args ...string) (string, error) {
-		cmd := exec.Command("git", args...)
+		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Dir = dir
-		cmd.Env = append(os.Environ(),
+		cmd.Env = workspace.SanitizedGitEnv(
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL=/dev/null",
 			"GIT_AUTHOR_NAME=rail-qualify", "GIT_AUTHOR_EMAIL=qualify@rail.local",
 			"GIT_COMMITTER_NAME=rail-qualify", "GIT_COMMITTER_EMAIL=qualify@rail.local",
 		)
@@ -569,7 +572,11 @@ func TestNetworkBlocked(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out)), nil
 	}
-	if _, err := run("init", "-b", "main"); err != nil {
+	if _, err := run("init"); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", "", err
+	}
+	if _, err := run("symbolic-ref", "HEAD", "refs/heads/main"); err != nil {
 		_ = os.RemoveAll(dir)
 		return "", "", err
 	}

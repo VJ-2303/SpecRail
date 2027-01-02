@@ -1,11 +1,9 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -141,10 +139,6 @@ func (c *coordinator) validatePlanSecretsAndEnv(rawPlan []byte, p *plan.Plan) []
 		for _, iss := range issues {
 			errs = append(errs, fmt.Sprintf("[secret_in_plan] %s: plan.json must not contain secret values or credentials (%s); pass secrets only via environment variables", c.redactor.RedactString(iss.Path), iss.Rule))
 		}
-	} else if hasSecret, perr := planContainsSecret(rawPlan, c.redactor); perr != nil {
-		errs = append(errs, fmt.Sprintf("[secret_scan_error] $: failed to scan plan for secrets: %s", perr.Error()))
-	} else if hasSecret {
-		errs = append(errs, "[secret_in_plan] $: plan.json must not contain secret values or credentials; pass secrets only via environment variables")
 	}
 	for i, step := range p.Steps {
 		for _, k := range slices.Sorted(maps.Keys(step.Env)) {
@@ -154,22 +148,6 @@ func (c *coordinator) validatePlanSecretsAndEnv(rawPlan []byte, p *plan.Plan) []
 		}
 	}
 	return errs
-}
-
-func planContainsSecret(raw []byte, redactor *redact.Redactor) (bool, error) {
-	orig := jsontext.Value(slices.Clone(raw))
-	if err := orig.Canonicalize(); err != nil {
-		return false, err
-	}
-	redacted, err := redactor.RedactJSON(raw)
-	if err != nil {
-		return false, err
-	}
-	red := jsontext.Value(slices.Clone(redacted))
-	if err := red.Canonicalize(); err != nil {
-		return false, err
-	}
-	return !bytes.Equal(orig, red), nil
 }
 
 func validationIssues(ve *plan.ValidationError) []string {
@@ -188,18 +166,6 @@ func infraSummary(runID, reason, msg string) (int, RunSummary) {
 		PauseReason: reason,
 		Message:     msg,
 	}
-}
-
-func (c *coordinator) runNew(ctx context.Context, sigCtx context.Context, repoRoot, planPath string, maxSteps int) (int, any) {
-	rawPlan, err := os.ReadFile(planPath)
-	if err != nil {
-		return ExitInvalidPlan, RunSummary{Status: "invalid_plan", ExitCode: ExitInvalidPlan, Errors: []string{err.Error()}}
-	}
-	p, ve := plan.ParseAndValidate(rawPlan)
-	if ve != nil {
-		return ExitInvalidPlan, RunSummary{Status: "invalid_plan", ExitCode: ExitInvalidPlan, Errors: validationIssues(ve)}
-	}
-	return c.runNewParsed(ctx, sigCtx, repoRoot, rawPlan, p, maxSteps)
 }
 
 func (c *coordinator) runNewParsed(ctx context.Context, sigCtx context.Context, repoRoot string, rawPlan []byte, p *plan.Plan, maxSteps int) (int, any) {
@@ -321,6 +287,7 @@ func (c *coordinator) runNewParsed(ctx context.Context, sigCtx context.Context, 
 		_ = workspace.RemoveWorktree(cleanupCtx, repoRoot, wtPath)
 		delBranch := exec.CommandContext(cleanupCtx, "git", "-c", "core.fsmonitor=false", "branch", "-D", "--", branchName)
 		delBranch.Dir = repoRoot
+		delBranch.Env = workspace.SanitizedGitEnv()
 		_ = delBranch.Run()
 	}()
 
@@ -347,20 +314,14 @@ func (c *coordinator) runNewParsed(ctx context.Context, sigCtx context.Context, 
 		Status:            store.RunStatusRunning,
 		IncludedPathsJSON: includedJSON,
 	}
-	if err := c.db.CreateRun(ctx, runRow); err != nil {
-		return infraSummary(runID, "", "create run row: "+err.Error())
+	redactedPlanJSON := c.redactor.RedactBytes(rawPlan)
+	revID, err := c.db.CreateRunWithPlan(ctx, runRow, 1, string(redactedPlanJSON), func(rid int64) ([]store.StepState, error) {
+		return buildStepStates(runID, rid, p, 0, nil)
+	})
+	if err != nil {
+		return infraSummary(runID, "", "create run with plan: "+err.Error())
 	}
 	runRowCreated = true
-
-	redactedPlanJSON := c.redactor.RedactBytes(rawPlan)
-	revID, err := c.db.InsertPlanRevision(ctx, runID, 1, string(redactedPlanJSON))
-	if err != nil {
-		return infraSummary(runID, "", "insert plan revision: "+err.Error())
-	}
-
-	if err := c.seedStepStates(ctx, runID, revID, p, 0, nil); err != nil {
-		return infraSummary(runID, "", err.Error())
-	}
 
 	cleanupWorktree = false
 	return c.executeLoop(ctx, sigCtx, runRow, revID, p, wtInfo.Path, wtInfo.IncludedPaths, maxSteps, nil)
@@ -378,8 +339,8 @@ func (c *coordinator) resumeRun(ctx context.Context, sigCtx context.Context, run
 
 	if cfgPath, cerr := config.DefaultConfigPath(); cerr != nil {
 		c.warnArtifact("resolve default config path", cerr)
-	} else if _, lerr := config.Load(cfgPath, runRow.RepoRoot); errors.Is(lerr, config.ErrConfigInsideRepo) {
-		return infraSummary(runID, "", lerr.Error())
+	} else if cerr := config.CheckOutsideRepo(cfgPath, runRow.RepoRoot); errors.Is(cerr, config.ErrConfigInsideRepo) {
+		return infraSummary(runID, "", cerr.Error())
 	}
 
 	lockPath, err := config.LockPath(runRow.RepoRoot)
@@ -444,7 +405,7 @@ func (c *coordinator) resumeRun(ctx context.Context, sigCtx context.Context, run
 		return infraSummary(runID, "", "decode included_paths_json: "+decErr.Error())
 	}
 
-	rev, err := c.db.GetLatestPlanRevision(ctx, runID)
+	rev, err := c.db.GetPlanRevision(ctx, runID, runRow.CurrentRevision)
 	if err != nil {
 		return infraSummary(runID, "", err.Error())
 	}
@@ -551,14 +512,10 @@ func (c *coordinator) resumeRun(ctx context.Context, sigCtx context.Context, run
 		}
 		safeMerged := c.redactor.RedactBytes(rawMerged)
 		revNum++
-		revID, err = c.db.InsertPlanRevision(ctx, runID, revNum, string(safeMerged))
+		revID, err = c.db.ApplyPlanRevision(ctx, runID, revNum, string(safeMerged), runRow.ActiveStepIndex, runRow.CurrentCommit, func(rid int64) ([]store.StepState, error) {
+			return buildStepStates(runID, rid, mergedPlan, runRow.ActiveStepIndex, carry)
+		})
 		if err != nil {
-			return infraSummary(runID, "", err.Error())
-		}
-		if err := c.seedStepStates(ctx, runID, revID, mergedPlan, runRow.ActiveStepIndex, carry); err != nil {
-			return infraSummary(runID, "", err.Error())
-		}
-		if err := c.db.UpdateRunRevisionAndStep(ctx, runID, revNum, runRow.ActiveStepIndex, runRow.CurrentCommit); err != nil {
 			return infraSummary(runID, "", err.Error())
 		}
 		runRow.CurrentRevision = revNum
@@ -678,11 +635,12 @@ func (c *coordinator) checkProtectedHashesOnResume(
 	return ExitPaused, pkt, true
 }
 
-func (c *coordinator) seedStepStates(ctx context.Context, runID string, revID int64, p *plan.Plan, startIdx int, carry map[string]store.StepState) error {
+func buildStepStates(runID string, revID int64, p *plan.Plan, startIdx int, carry map[string]store.StepState) ([]store.StepState, error) {
+	states := make([]store.StepState, 0, max(0, len(p.Steps)-startIdx))
 	for i := startIdx; i < len(p.Steps); i++ {
 		ah, err := plan.ComputeAssignmentHash(p.Steps[i])
 		if err != nil {
-			return err
+			return nil, err
 		}
 		st := store.StepState{
 			StepPK:         fmt.Sprintf("%s:%d:%d", runID, revID, i),
@@ -700,11 +658,9 @@ func (c *coordinator) seedStepStates(ctx context.Context, runID string, revID in
 			st.LastErrorHash = prev.LastErrorHash
 			st.ProtectedHashesJSON = prev.ProtectedHashesJSON
 		}
-		if err := c.db.UpsertStepState(ctx, st); err != nil {
-			return err
-		}
+		states = append(states, st)
 	}
-	return nil
+	return states, nil
 }
 
 type runEnv struct {
@@ -755,37 +711,54 @@ func (c *coordinator) prepareRunEnv(ctx context.Context, runRow store.Run, wtPat
 	}
 	env := &runEnv{art: art, cacheDir: cacheDir, releaseCache: releaseCache}
 
-	envReport := sandbox.ProbeEnv(ctx, cacheBase, c.cfg.Budgets.CacheMaxBytes, nil)
-	if !envReport.OK {
+	failInit := func(errMsg string) (*runEnv, int, *RunSummary) {
 		reason := verifier.PauseInfraUnavailable
-		summary := c.redactor.RedactString("sandbox environment probe failed")
+		summary := c.redactor.RedactString(errMsg)
 		code := ExitInfra
 		c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
 		env.close()
 		_, s := infraSummary(runRow.RunID, reason, summary)
 		return nil, ExitInfra, &s
 	}
+
+	envReport := sandbox.ProbeEnv(ctx, cacheBase, c.cfg.Budgets.CacheMaxBytes, nil)
+	if ctx.Err() != nil {
+		reason := verifier.PauseInterrupted
+		summary := c.redactor.RedactString("cancelled during sandbox environment probe")
+		code := ExitInterrupted
+		c.warnDB("update run status", c.db.UpdateRunStatus(context.Background(), runRow.RunID, store.RunStatusPaused, &reason, &summary, &code))
+		env.close()
+		s := RunSummary{RunID: runRow.RunID, Status: "paused", ExitCode: ExitInterrupted, PauseReason: reason, Message: summary}
+		return nil, ExitInterrupted, &s
+	}
+	if !envReport.OK {
+		var failed []string
+		for _, ch := range envReport.Checks {
+			if ch.Status == sandbox.StatusFail {
+				failed = append(failed, ch.Name+": "+ch.Message)
+			}
+		}
+		msg := "sandbox environment probe failed"
+		if len(failed) > 0 {
+			msg += ": " + strings.Join(failed, "; ")
+		}
+		return failInit(msg)
+	}
 	runner, err := sandbox.NewRunner(envReport)
 	if err != nil {
-		env.close()
-		code, s := infraSummary(runRow.RunID, "", err.Error())
-		return nil, code, &s
+		return failInit(err.Error())
 	}
 	env.runner = runner
 
 	client, err := newInferenceClient(c.cfg, c.apiKey)
 	if err != nil {
-		env.close()
-		code, s := infraSummary(runRow.RunID, "", err.Error())
-		return nil, code, &s
+		return failInit(err.Error())
 	}
 	env.client = client
 
 	wtRoot, err := workspace.OpenRoot(wtPath)
 	if err != nil {
-		env.close()
-		code, s := infraSummary(runRow.RunID, "", err.Error())
-		return nil, code, &s
+		return failInit(err.Error())
 	}
 	env.wtRoot = wtRoot
 	return env, 0, nil
@@ -1052,6 +1025,22 @@ func (c *coordinator) executeLoop(
 			return infraSummary(runRow.RunID, "", err.Error())
 		}
 
+		stepBudget := time.Duration(c.cfg.Budgets.StepActiveBudgetS) * time.Second
+		if stepState != nil && stepState.BudgetExtensionS > 0 {
+			stepBudget += time.Duration(stepState.BudgetExtensionS * float64(time.Second))
+		}
+		if stepState != nil && stepState.ActiveElapsedS > 0 {
+			stepBudget -= time.Duration(stepState.ActiveElapsedS * float64(time.Second))
+		}
+		if stepBudget <= 0 {
+			return c.pauseBudget(
+				runRow, idx, len(p.Steps), committedSHAs, runStart,
+				verifier.PauseStepBudgetExceeded,
+				fmt.Sprintf("step %s exhausted active budget", step.ID),
+				fmt.Sprintf("rail resume %s --extend-budget 300 --json --wall-budget %s", runRow.RunID, c.wallBudgetStr()),
+			)
+		}
+
 		preRes, preLabel, earlyCode, earlyPayload := c.runPreEditGate(ctx, sigCtx, env.art, ver, runRow, idx, step, len(p.Steps), committedSHAs, runStart)
 		if earlyPayload != nil {
 			return earlyCode, earlyPayload
@@ -1073,22 +1062,6 @@ func (c *coordinator) executeLoop(
 			if err := c.db.SetStepProtectedHashes(ctx, stepPK, string(hb)); err != nil {
 				return infraSummary(runRow.RunID, "", "persist protected hashes: "+err.Error())
 			}
-		}
-
-		stepBudget := time.Duration(c.cfg.Budgets.StepActiveBudgetS) * time.Second
-		if stepState != nil && stepState.BudgetExtensionS > 0 {
-			stepBudget += time.Duration(stepState.BudgetExtensionS * float64(time.Second))
-		}
-		if stepState != nil && stepState.ActiveElapsedS > 0 {
-			stepBudget -= time.Duration(stepState.ActiveElapsedS * float64(time.Second))
-		}
-		if stepBudget <= 0 {
-			return c.pauseBudget(
-				runRow, idx, len(p.Steps), committedSHAs, runStart,
-				verifier.PauseStepBudgetExceeded,
-				fmt.Sprintf("step %s exhausted active budget", step.ID),
-				fmt.Sprintf("rail resume %s --extend-budget 300 --json --wall-budget %s", runRow.RunID, c.wallBudgetStr()),
-			)
 		}
 
 		hist := c.loadStepHistory(ctx, runRow, idx, ah, startingFailed, preLabel, preRes, wtPath, excludePaths)
@@ -1283,6 +1256,10 @@ func (c *coordinator) runPreEditGate(
 		c.warnArtifact("event", art.appendEvent(map[string]any{"event": "pre_edit_error", "step_id": step.ID, "reason": reason}))
 		code, s := infraSummary(runRow.RunID, reason, summary)
 		s.Usage = runUsageSummary(context.Background(), c.db, runRow.RunID, time.Since(runStart).Milliseconds())
+		return nil, "", code, s
+	}
+	if ctx.Err() != nil {
+		code, s := c.handleCancellation(sigCtx, runRow, totalSteps, committedSHAs, runStart)
 		return nil, "", code, s
 	}
 	if len(step.OracleTests) == 0 {

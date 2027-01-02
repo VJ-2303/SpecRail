@@ -75,15 +75,16 @@ func buildNulStdin(paths []string) []byte {
 // GIT_TERMINAL_PROMPT=0 and GIT_LITERAL_PATHSPECS=1 forced, plus any extra entries.
 func SanitizedGitEnv(extra ...string) []string {
 	env := os.Environ()
-	out := make([]string, 0, len(env)+2+len(extra))
+	out := make([]string, 0, len(env)+3+len(extra))
 	for _, entry := range env {
 		key, _, ok := strings.Cut(entry, "=")
-		if !ok || blockedGitEnv[key] {
+		if !ok || blockedGitEnv[key] || key == "LC_ALL" || key == "LC_MESSAGES" {
 			continue
 		}
 		out = append(out, entry)
 	}
-	out = append(out, "GIT_TERMINAL_PROMPT=0", "GIT_LITERAL_PATHSPECS=1")
+	// Pin LC_MESSAGES=C so git diff --stat summaries stay parseable across locales while preserving UTF-8 LC_CTYPE.
+	out = append(out, "GIT_TERMINAL_PROMPT=0", "GIT_LITERAL_PATHSPECS=1", "LC_MESSAGES=C")
 	out = append(out, extra...)
 	return out
 }
@@ -93,8 +94,8 @@ func runGit(ctx context.Context, dir string, stdin []byte, args ...string) (stdo
 }
 
 func runGitWithEnv(ctx context.Context, dir string, stdin []byte, extraEnv []string, args ...string) (stdout, stderr []byte, exitCode int, err error) {
-	fullArgs := make([]string, 0, len(args)+4)
-	fullArgs = append(fullArgs, "-c", "core.quotepath=false", "-c", "core.fsmonitor=false")
+	fullArgs := make([]string, 0, len(args)+8)
+	fullArgs = append(fullArgs, "-c", "core.quotepath=false", "-c", "core.fsmonitor=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false")
 	fullArgs = append(fullArgs, args...)
 
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
@@ -435,7 +436,11 @@ func DiffVsHeadFiltered(ctx context.Context, worktreeDir, relPath string, staged
 }
 
 func untrackedDiffs(ctx context.Context, worktreeDir, filterPath string, drop func(string) bool) (string, error) {
-	out, _, _, err := runGit(ctx, worktreeDir, nil, "ls-files", "-z", "--others", "--exclude-standard")
+	lsArgs := []string{"ls-files", "-z", "--others", "--exclude-standard"}
+	if filterPath != "" {
+		lsArgs = append(lsArgs, "--", filterPath)
+	}
+	out, _, _, err := runGit(ctx, worktreeDir, nil, lsArgs...)
 	if err != nil {
 		return "", err
 	}
@@ -689,20 +694,22 @@ func ExtractCommit(ctx context.Context, repoDir, commitSHA, dstDir string) error
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	idxFile, err := os.CreateTemp("", "rail-extract-idx-*")
+	absDst, err := filepath.Abs(dstDir)
+	if err != nil {
+		return fmt.Errorf("resolve extract dir %q: %w", dstDir, err)
+	}
+	idxDir, err := os.MkdirTemp("", "rail-extract-idx-*")
 	if err != nil {
 		return err
 	}
-	idxPath := idxFile.Name()
-	_ = idxFile.Close()
-	_ = os.Remove(idxPath) // git read-tree creates the index file fresh
-	defer func() { _ = os.Remove(idxPath) }()
+	defer func() { _ = os.RemoveAll(idxDir) }()
+	idxPath := filepath.Join(idxDir, "index")
 
 	extraEnv := []string{"GIT_INDEX_FILE=" + idxPath}
 	if _, _, _, err := runGitWithEnv(ctx, repoDir, nil, extraEnv, "read-tree", commitSHA); err != nil {
 		return err
 	}
-	if _, _, _, err := runGitWithEnv(ctx, repoDir, nil, extraEnv, "-c", "core.symlinks=false", "--work-tree="+dstDir, "checkout-index", "-a", "-f"); err != nil {
+	if _, _, _, err := runGitWithEnv(ctx, repoDir, nil, extraEnv, "-c", "core.symlinks=false", "--work-tree="+absDst, "checkout-index", "-a", "-f"); err != nil {
 		return err
 	}
 	lsOut, _, _, err := runGitWithEnv(ctx, repoDir, nil, extraEnv, "ls-files", "-s", "-z")

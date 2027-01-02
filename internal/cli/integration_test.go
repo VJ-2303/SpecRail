@@ -281,6 +281,19 @@ func mustLoadCoord(t *testing.T, repoRoot string, stderr *bytes.Buffer) *coordin
 	return coord
 }
 
+func runNewPlanForTest(t *testing.T, coord *coordinator, repoDir, planPath string, maxSteps int) (int, any) {
+	t.Helper()
+	rawPlan, err := os.ReadFile(planPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, ve := plan.ParseAndValidate(rawPlan)
+	if ve != nil {
+		t.Fatalf("ParseAndValidate: %v", ve)
+	}
+	return coord.runNewParsed(context.Background(), context.Background(), repoDir, rawPlan, p, maxSteps)
+}
+
 func TestIntegration_FullTwoStepWithOracleAndWorktreeInclude(t *testing.T) {
 	requireSandbox(t)
 	const secretVal = "INTEGRATION_CUSTOM_SECRET_98765"
@@ -350,7 +363,7 @@ func TestIntegration_FullTwoStepWithOracleAndWorktreeInclude(t *testing.T) {
 
 	var stderr bytes.Buffer
 	coord := mustLoadCoord(t, repoDir, &stderr)
-	code, payload := coord.runNew(context.Background(), context.Background(), repoDir, planPath, 0)
+	code, payload := runNewPlanForTest(t, coord, repoDir, planPath, 0)
 	if code != ExitOK {
 		t.Fatalf("expected exit 0, got %d payload=%+v stderr=%s", code, payload, stderr.String())
 	}
@@ -442,7 +455,7 @@ func TestIntegration_MaxStepsPauseAndResume(t *testing.T) {
 
 	var stderr bytes.Buffer
 	coord := mustLoadCoord(t, repoDir, &stderr)
-	code, payload := coord.runNew(context.Background(), context.Background(), repoDir, planPath, 1)
+	code, payload := runNewPlanForTest(t, coord, repoDir, planPath, 1)
 	if code != ExitBudget {
 		t.Fatalf("expected exit 5, got %d payload=%+v", code, payload)
 	}
@@ -507,7 +520,7 @@ func TestIntegration_EscalationPacketResumeRenameAndObjectiveChangeAndInspect(t 
 
 	var stderr bytes.Buffer
 	coord := mustLoadCoord(t, repoDir, &stderr)
-	code, payload := coord.runNew(context.Background(), context.Background(), repoDir, planPath, 0)
+	code, payload := runNewPlanForTest(t, coord, repoDir, planPath, 0)
 	if code != ExitPaused {
 		t.Fatalf("expected exit 2 escalation, got %d payload=%+v stderr=%s", code, payload, stderr.String())
 	}

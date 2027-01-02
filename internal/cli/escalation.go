@@ -4,6 +4,8 @@ import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -113,19 +115,7 @@ func buildEscalationPacket(
 	safeStepID := redactor.RedactString(step.ID)
 	safeReason := redactor.RedactString(pauseReason)
 	obj := clampBytes(redactor.RedactString(step.Objective), 700)
-	invs := make([]string, 0, len(step.Invariants))
-	invBudget := 500
-	for _, iv := range step.Invariants {
-		clean := redactor.RedactString(iv)
-		if len(clean) > invBudget {
-			if invBudget > 16 {
-				invs = append(invs, clampBytes(clean, invBudget))
-			}
-			break
-		}
-		invs = append(invs, clean)
-		invBudget -= len(clean)
-	}
+	invs := redactClampedList(step.Invariants, 500, redactor)
 	ifaces := redactClampedList(step.Interfaces, 500, redactor)
 	writable := redactClampedList(step.WritableGlobs, 300, redactor)
 	protected := redactClampedList(step.ProtectedGlobs, 300, redactor)
@@ -184,7 +174,8 @@ func buildEscalationPacket(
 		safeBlocked = &b
 	}
 
-	nextCmd := redactor.RedactString(fmt.Sprintf("rail resume %s --plan /tmp/rail-plan-%s-rev%d.json --json --wall-budget %s", safeRunID, safeStepID, revision+1, formatWallBudget(wallBudget)))
+	planHint := filepath.Join(os.TempDir(), fmt.Sprintf("rail-plan-%s-rev%d.json", safeStepID, revision+1))
+	nextCmd := redactor.RedactString(fmt.Sprintf("rail resume %s --plan %s --json --wall-budget %s", safeRunID, planHint, formatWallBudget(wallBudget)))
 
 	return EscalationPacket{
 		RunID:           safeRunID,
@@ -242,9 +233,11 @@ func marshalBoundedJSONWithExit(v any, fallbackExit int, redactor *redact.Redact
 	if err != nil {
 		return nil, err
 	}
-	raw = redactor.RedactBytes(raw)
 	if len(raw)+1 <= maxStdoutBytes {
-		return append(raw, '\n'), nil
+		red := redactor.RedactBytes(raw)
+		if len(red)+1 <= maxStdoutBytes {
+			return append(red, '\n'), nil
+		}
 	}
 
 	var fallbackRunID string
@@ -259,9 +252,10 @@ func marshalBoundedJSONWithExit(v any, fallbackExit int, redactor *redact.Redact
 			if err != nil {
 				return nil, err
 			}
-			b = redactor.RedactBytes(b)
 			if len(b)+1 <= maxStdoutBytes {
-				return append(b, '\n'), nil
+				if red := redactor.RedactBytes(b); len(red)+1 <= maxStdoutBytes {
+					return append(red, '\n'), nil
+				}
 			}
 		}
 		pkt.DiffStat = clampBytes(pkt.DiffStat, 120)
@@ -294,23 +288,24 @@ func marshalBoundedJSONWithExit(v any, fallbackExit int, redactor *redact.Redact
 		if err != nil {
 			return nil, err
 		}
-		b = redactor.RedactBytes(b)
 		if len(b)+1 <= maxStdoutBytes {
-			return append(b, '\n'), nil
+			if red := redactor.RedactBytes(b); len(red)+1 <= maxStdoutBytes {
+				return append(red, '\n'), nil
+			}
 		}
-	} else if s, ok := v.(RunSummary); ok {
-		fallbackRunID = redactor.RedactString(s.RunID)
-		fallbackExit = s.ExitCode
-	}
-
-	if _, isPkt := v.(EscalationPacket); !isPkt {
+	} else {
+		if s, ok := v.(RunSummary); ok {
+			fallbackRunID = redactor.RedactString(s.RunID)
+			fallbackExit = s.ExitCode
+		}
 		compact, err := jsonv2.Marshal(v)
 		if err != nil {
 			return nil, err
 		}
-		compact = redactor.RedactBytes(compact)
 		if len(compact)+1 <= maxStdoutBytes {
-			return append(compact, '\n'), nil
+			if red := redactor.RedactBytes(compact); len(red)+1 <= maxStdoutBytes {
+				return append(red, '\n'), nil
+			}
 		}
 	}
 	fallback, err := jsonv2.Marshal(RunSummary{

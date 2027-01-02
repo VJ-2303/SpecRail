@@ -1100,7 +1100,7 @@ func TestToolRouter_AuditFixRegressions(t *testing.T) {
 	if _, ok := stripReadLinePrefixes("  1| only_one_line"); ok {
 		t.Fatal("stripReadLinePrefixes must reject single prefixed line")
 	}
-	if _, ok := applyIndentDelta("if ok:\n    pass", 1, "\t"); ok {
+	if _, ok := applyIndentDelta(nil, 0, "if ok:\n    pass", 1, "\t"); ok {
 		t.Fatal("applyIndentDelta must reject tab delta on space-indented line")
 	}
 }
@@ -1581,7 +1581,7 @@ func TestEditMatch_IndentGuardsTrailingWSAndSyntaxNotes(t *testing.T) {
 		"std::cout <<\nreturn 0",
 		"type S struct {\nName string `json:\"x\"`\n}",
 	} {
-		if _, ok := applyIndentDelta(s, 1, "  "); !ok {
+		if _, ok := applyIndentDelta(nil, 0, s, 1, "  "); !ok {
 			t.Fatalf("applyIndentDelta unexpectedly rejected %q", s)
 		}
 	}
@@ -1591,7 +1591,7 @@ func TestEditMatch_IndentGuardsTrailingWSAndSyntaxNotes(t *testing.T) {
 		"cat <<- 'END'\nhello\nEND",
 		"s := `one\ntwo`",
 	} {
-		if _, ok := applyIndentDelta(s, 1, "  "); ok {
+		if _, ok := applyIndentDelta(nil, 0, s, 1, "  "); ok {
 			t.Fatalf("applyIndentDelta should reject %q", s)
 		}
 	}
@@ -1757,5 +1757,81 @@ func TestMaskOldObservations_Pass2StopsAtBudget(t *testing.T) {
 	}
 	if out[0].ReasoningContent != "keep-this-thought" {
 		t.Fatalf("Pass 2 cleared ReasoningContent even after dropping under triggerTokens: %q", out[0].ReasoningContent)
+	}
+}
+
+func TestWorker_AuditHardeningRegressions(t *testing.T) {
+	// 1. findAllOccurrences caps huge match sets and lineNumbersForOffsets maps sorted offsets accurately.
+	many := strings.Repeat("hit\n", 100)
+	offs, more := findAllOccurrences(many, "hit")
+	if !more || len(offs) != maxSearchReportMatches {
+		t.Fatalf("expected capped occurrences (%d, more=true), got len=%d more=%v", maxSearchReportMatches, len(offs), more)
+	}
+	lns := lineNumbersForOffsets(many, offs[:3])
+	if lns[0] != 1 || lns[1] != 2 || lns[2] != 3 {
+		t.Fatalf("unexpected lineNumbersForOffsets: %v", lns)
+	}
+
+	// 2. applyIndentDelta refuses shifts when mIdx lies inside an open multiline backtick literal.
+	rawLines := splitIndexedLines("var s = `\n  line1\n  line2\n`\n")
+	if _, ok := applyIndentDelta(rawLines, 1, "  NEW\n", 1, "  "); ok {
+		t.Fatal("applyIndentDelta must refuse indent shift inside an open raw backtick literal")
+	}
+
+	// 3. Single-line prefixed new_text is stripped when old_text was auto-stripped.
+	dir, sha, root := setupWorkerRepo(t, map[string]string{
+		"src/a.txt":  "alpha\nbeta\n",
+		"src/cr.txt": "line1\r\nline2\r\n",
+	})
+	_ = dir
+	step := plan.Step{ID: "s1", Objective: "o", WritableGlobs: []string{"src/**"}, VerifyCmd: []string{"true"}}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	v, _ := verifier.New(verifier.Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			return sandbox.ExecResult{ExitCode: 0}, nil
+		}},
+	})
+	router := &ToolRouter{
+		WorktreeRoot: root,
+		Policy:       pe,
+		Verifier:     v,
+		Redact:       func(s string) string { return strings.ReplaceAll(s, "gamma", "[REDACTED]") },
+	}
+	eOut := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "e1", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "edit",
+			Arguments: `{"path":"src/a.txt","mode":"replace","edits":[{"old_text":"  1| alpha\n  2| beta","new_text":"  1| gamma"}],"content":null}`,
+		},
+	})
+	if !eOut.EditOK {
+		t.Fatalf("expected auto-stripped edit success, got %+v", eOut)
+	}
+	gotA, _ := root.ReadFile("src/a.txt", 1024)
+	if string(gotA) != "gamma\n" {
+		t.Fatalf("expected literal prefix stripped from single-line new_text, got %q", string(gotA))
+	}
+
+	// 4. toolDiff applies Redact callback.
+	dOut := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "d1", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "diff",
+			Arguments: `{"path":"src/a.txt","staged":false}`,
+		},
+	})
+	if !dOut.OK || strings.Contains(dOut.Content, "gamma") || !strings.Contains(dOut.Content, "[REDACTED]") {
+		t.Fatalf("expected toolDiff to redact output, got %+v", dOut)
+	}
+
+	// 5. toolRead strips trailing CR on CRLF files.
+	rOut := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "r1", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "read",
+			Arguments: `{"path":"src/cr.txt","start_line":null,"end_line":null}`,
+		},
+	})
+	if !rOut.OK || strings.Contains(rOut.Content, "\r") {
+		t.Fatalf("expected toolRead to strip CR from displayed lines, got %q", rOut.Content)
 	}
 }

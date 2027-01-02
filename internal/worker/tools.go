@@ -274,8 +274,9 @@ func (tr *ToolRouter) toolDiff(ctx context.Context, raw string) ToolOutput {
 	if err != nil {
 		return ToolOutput{Content: "error: diff failed: " + err.Error()}
 	}
-	// DiffVsHeadFiltered only filters untracked files; tracked diffs still need section stripping.
-	diff = workspace.StripExcludedDiffsFunc(diff, tr.isExcludedFromDiff)
+	if tr.Redact != nil {
+		diff = tr.Redact(diff)
+	}
 	if strings.TrimSpace(diff) == "" {
 		return ToolOutput{Content: "(no diff)", OK: true}
 	}
@@ -342,7 +343,7 @@ func (tr *ToolRouter) toolRead(raw string) ToolOutput {
 	if res.Content != "" {
 		lines := strings.Split(strings.TrimSuffix(res.Content, "\n"), "\n")
 		for i, line := range lines {
-			fmt.Fprintf(&b, "%4d| %s\n", res.StartLine+i, line)
+			fmt.Fprintf(&b, "%4d| %s\n", res.StartLine+i, strings.TrimSuffix(line, "\r"))
 		}
 	}
 	return ToolOutput{Content: b.String(), OK: true}
@@ -515,16 +516,17 @@ func resolveEditSpans(clean, working string, fileLines []indexedLine, normalizeS
 			oldTarget = strings.ReplaceAll(e.OldText, "\r\n", "\n")
 			newTarget = strings.ReplaceAll(e.NewText, "\r\n", "\n")
 		}
-		matches := findAllOccurrences(working, oldTarget)
+		matches, moreMatches := findAllOccurrences(working, oldTarget)
 		if len(matches) == 0 {
 			if strippedOld, ok := stripReadLinePrefixes(oldTarget); ok {
-				if candMatches := findAllOccurrences(working, strippedOld); len(candMatches) > 0 {
+				if candMatches, candMore := findAllOccurrences(working, strippedOld); len(candMatches) > 0 {
 					oldTarget = strippedOld
 					autoStripped = true
-					if strippedNew, okNew := stripReadLinePrefixes(newTarget); okNew {
+					if strippedNew, okNew := stripReadLinePrefixesMin(newTarget, 1); okNew {
 						newTarget = strippedNew
 					}
 					matches = candMatches
+					moreMatches = candMore
 				}
 			}
 		}
@@ -539,15 +541,19 @@ func resolveEditSpans(clean, working string, fileLines []indexedLine, normalizeS
 		case 1:
 			spans = append(spans, editSpan{start: matches[0], end: matches[0] + len(oldTarget), newText: newTarget})
 		default:
-			lineIdxs := make([]int, 0, len(matches))
-			lineNums := make([]string, 0, len(matches))
-			for _, idx := range matches {
-				ln := lineNumberAt(working, idx)
-				lineIdxs = append(lineIdxs, ln-1)
-				lineNums = append(lineNums, strconv.Itoa(ln))
+			lineNumsInt := lineNumbersForOffsets(working, matches)
+			lineIdxs := make([]int, len(lineNumsInt))
+			lineNums := make([]string, len(lineNumsInt))
+			for j, ln := range lineNumsInt {
+				lineIdxs[j] = ln - 1
+				lineNums[j] = strconv.Itoa(ln)
+			}
+			countStr := strconv.Itoa(len(matches))
+			if moreMatches {
+				countStr = fmt.Sprintf("%d+", len(matches))
 			}
 			snippets := formatDisambigSnippets(fileLines, lineIdxs)
-			return nil, false, false, fmt.Sprintf("error: edit[%d].old_text matched %d times in %s (lines %s); include more surrounding context%s", i, len(matches), clean, strings.Join(lineNums, ", "), snippets)
+			return nil, false, false, fmt.Sprintf("error: edit[%d].old_text matched %s times in %s (lines %s); include more surrounding context%s", i, countStr, clean, strings.Join(lineNums, ", "), snippets)
 		}
 	}
 
@@ -600,7 +606,7 @@ func resolveIndentFallback(i int, clean string, fileLines []indexedLine, normali
 			}
 			return editSpan{}, mismatchErr
 		}
-		adjustedNew, ok := applyIndentDelta(newTarget, mode, delta)
+		adjustedNew, ok := applyIndentDelta(fileLines, mIdx, newTarget, mode, delta)
 		if !ok {
 			return editSpan{}, mismatchErr
 		}
@@ -611,12 +617,18 @@ func resolveIndentFallback(i int, clean string, fileLines []indexedLine, normali
 		return editSpan{start: fileLines[mIdx].start, end: spanEnd, newText: adjustedNew}, ""
 	}
 	if len(trimmedMatches) > 1 {
-		lineNums := make([]string, 0, len(trimmedMatches))
-		for _, idx := range trimmedMatches {
-			lineNums = append(lineNums, strconv.Itoa(idx+1))
+		shown := trimmedMatches
+		countStr := strconv.Itoa(len(trimmedMatches))
+		if len(shown) > maxSearchReportMatches {
+			shown = shown[:maxSearchReportMatches]
+			countStr = fmt.Sprintf("%d+", maxSearchReportMatches)
 		}
-		snippets := formatDisambigSnippets(fileLines, trimmedMatches)
-		return editSpan{}, fmt.Sprintf("error: edit[%d].old_text matched %d times in %s ignoring indentation (lines %s); include more surrounding context%s", i, len(trimmedMatches), clean, strings.Join(lineNums, ", "), snippets)
+		lineNums := make([]string, len(shown))
+		for j, idx := range shown {
+			lineNums[j] = strconv.Itoa(idx + 1)
+		}
+		snippets := formatDisambigSnippets(fileLines, shown)
+		return editSpan{}, fmt.Sprintf("error: edit[%d].old_text matched %s times in %s ignoring indentation (lines %s); include more surrounding context%s", i, countStr, clean, strings.Join(lineNums, ", "), snippets)
 	}
 	return editSpan{}, fmt.Sprintf("error: edit[%d].old_text not found in %s%s", i, clean, nearestLineHint(fileLines, oldTarget))
 }
@@ -759,7 +771,8 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 		return ToolOutput{Content: "error: search pipe failed: " + err.Error()}
 	}
 	defer func() { _ = stdoutPipe.Close() }()
-	var stderr bytes.Buffer
+	var stderr cappedBuffer
+	stderr.limit = 64 * 1024
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		return ToolOutput{Content: "error: search failed: " + err.Error()}
@@ -781,13 +794,9 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 	perFileCount := make(map[string]int)
 	moreNoted := make(map[string]bool)
 	var readErr error
-	br := bufio.NewReaderSize(stdoutPipe, 32*1024)
+	br := bufio.NewReaderSize(io.LimitReader(stdoutPipe, maxSearchStdoutBytes), 32*1024)
 
-	emitItem := func(rawRel, formatted string) bool {
-		p := path.Clean(strings.TrimPrefix(rawRel, "./"))
-		if tr.isForbiddenReadPath(p) != "" {
-			return false
-		}
+	emitItem := func(formatted string) bool {
 		if count >= limit {
 			fmt.Fprintf(&out, "... [capped at %d %s]\n", limit, noun)
 			truncated = true
@@ -806,7 +815,7 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 		if args.FilesOnly {
 			if rawPath := string(bytes.TrimSuffix(rec, []byte{0})); rawPath != "" {
 				p := path.Clean(strings.TrimPrefix(rawPath, "./"))
-				if emitItem(rawPath, p) {
+				if tr.isForbiddenReadPath(p) == "" && emitItem(p) {
 					break
 				}
 			}
@@ -831,7 +840,7 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 					if multiline {
 						text = verifier.TruncateUTF8Prefix(text, maxMultilineMatchBytes, "...")
 					}
-					if emitItem(env.Data.Path.Text, fmt.Sprintf("%s:%d: %s", p, env.Data.LineNumber, text)) {
+					if emitItem(fmt.Sprintf("%s:%d: %s", p, env.Data.LineNumber, text)) {
 						break
 					}
 				}
@@ -861,7 +870,14 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 			if errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 1 {
 				return ToolOutput{Content: zeroMsg, OK: true}
 			}
-			if errMsg := strings.TrimSpace(stderr.String()); errMsg != "" {
+			errMsg := strings.TrimSpace(stderr.buf.String())
+			if errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 2 && count > 0 {
+				if errMsg != "" {
+					fmt.Fprintf(&out, "... [warning: partial search results: %s]\n", errMsg)
+				}
+				return ToolOutput{Content: out.String(), OK: true}
+			}
+			if errMsg != "" {
 				return ToolOutput{Content: "error: search failed: " + errMsg}
 			}
 			return ToolOutput{Content: "error: search failed: " + waitErr.Error()}
@@ -874,6 +890,23 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 		return ToolOutput{Content: zeroMsg, OK: true}
 	}
 	return ToolOutput{Content: out.String(), OK: true}
+}
+
+type cappedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	rem := c.limit - c.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			c.buf.Write(p[:rem])
+		} else {
+			c.buf.Write(p)
+		}
+	}
+	return len(p), nil
 }
 
 type verifyArgs struct {

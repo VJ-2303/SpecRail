@@ -1461,25 +1461,25 @@ func TestExecToolchainRODir(t *testing.T) {
 	baseRO := []string{filepath.Join(base, "usr")}
 	blocked := []string{snapDir}
 
-	if got := execToolchainRODirWithBase(goExe, DefaultSafePATH, homeDir, blocked, baseRO); got != tcRoot {
+	if got := execToolchainRODirWithBase(goExe, DefaultSafePATH, homeDir, blocked, baseRO, nil); got != tcRoot {
 		t.Fatalf("direct toolchain exe: got %q, want %q", got, tcRoot)
 	}
-	if got := execToolchainRODirWithBase(linkGo, DefaultSafePATH, homeDir, blocked, baseRO); got != tcRoot {
+	if got := execToolchainRODirWithBase(linkGo, DefaultSafePATH, homeDir, blocked, baseRO, nil); got != tcRoot {
 		t.Fatalf("symlinked toolchain exe: got %q, want %q", got, tcRoot)
 	}
-	if got := execToolchainRODirWithBase(coveredExe, DefaultSafePATH, homeDir, blocked, baseRO); got != "" {
+	if got := execToolchainRODirWithBase(coveredExe, DefaultSafePATH, homeDir, blocked, baseRO, nil); got != "" {
 		t.Fatalf("covered system exe: got %q, want empty", got)
 	}
-	if got := execToolchainRODirWithBase(wwExe, DefaultSafePATH, homeDir, blocked, baseRO); got != wwBin {
+	if got := execToolchainRODirWithBase(wwExe, DefaultSafePATH, homeDir, blocked, baseRO, nil); got != wwBin {
 		t.Fatalf("world-writable toolchain root: got %q, want safe bin %q", got, wwBin)
 	}
-	if got := execToolchainRODirWithBase(homeExe, DefaultSafePATH, homeDir, blocked, baseRO); got != "" {
+	if got := execToolchainRODirWithBase(homeExe, DefaultSafePATH, homeDir, blocked, baseRO, nil); got != "" {
 		t.Fatalf("home exe: got %q, want empty", got)
 	}
-	if got := execToolchainRODirWithBase(snapExe, DefaultSafePATH, homeDir, blocked, baseRO); got != "" {
+	if got := execToolchainRODirWithBase(snapExe, DefaultSafePATH, homeDir, blocked, baseRO, nil); got != "" {
 		t.Fatalf("snapshot exe: got %q, want empty", got)
 	}
-	if got := execToolchainRODirWithBase("go", tcBin, homeDir, blocked, baseRO); got != tcRoot {
+	if got := execToolchainRODirWithBase("go", tcBin, homeDir, blocked, baseRO, nil); got != tcRoot {
 		t.Fatalf("bare name in safePATH: got %q, want %q", got, tcRoot)
 	}
 	// Never expose an ancestor of a sensitive/home/blocked directory; narrow to bin/ when disjoint, else return empty.
@@ -1487,14 +1487,33 @@ func TestExecToolchainRODir(t *testing.T) {
 	if err := os.MkdirAll(nestedHome, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if got := execToolchainRODirWithBase(goExe, DefaultSafePATH, nestedHome, blocked, baseRO); got != tcBin {
+	if got := execToolchainRODirWithBase(goExe, DefaultSafePATH, nestedHome, blocked, baseRO, nil); got != tcBin {
 		t.Fatalf("toolchain root ancestor of home: got %q, want disjoint %q", got, tcBin)
 	}
 	nestedBinHome := filepath.Join(tcBin, "nested-home")
 	if err := os.MkdirAll(nestedBinHome, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if got := execToolchainRODirWithBase(goExe, DefaultSafePATH, nestedBinHome, blocked, baseRO); got != "" {
+	if got := execToolchainRODirWithBase(goExe, DefaultSafePATH, nestedBinHome, blocked, baseRO, nil); got != "" {
 		t.Fatalf("toolchain bin ancestor of home: got %q, want empty", got)
+	}
+	// HOME=/ must never expose host root or disable masking.
+	if bwrapArgs := strings.Join(buildBwrapArgs("/", t.TempDir(), 3, "", 4, DefaultSafePATH, "", nil, []string{"true"}), " "); strings.Contains(bwrapArgs, "--ro-bind / /") {
+		t.Fatalf("buildBwrapArgs exposed / for HOME=/: %s", bwrapArgs)
+	}
+	if dirs, files := homeSafeEntriesWithMasked("/", nil); len(dirs) != 0 || len(files) != 0 {
+		t.Fatalf("homeSafeEntriesWithMasked(/) returned %v %v, want empty", dirs, files)
+	}
+	// Precomputed MaskedPaths must be respected even when XDG_* env vars are absent (as in Landlock child).
+	customSecret := filepath.Join(homeDir, "custom-xdg", "rail")
+	if err := os.MkdirAll(customSecret, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", "")
+	dirs, _ := homeSafeEntriesWithMasked(homeDir, []string{customSecret})
+	for _, d := range dirs {
+		if d == filepath.Join(homeDir, "custom-xdg") || d == customSecret {
+			t.Fatalf("homeSafeEntriesWithMasked leaked custom masked path %q", d)
+		}
 	}
 }

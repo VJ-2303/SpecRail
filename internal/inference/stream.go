@@ -144,8 +144,9 @@ func parseSSEStream(r io.Reader, promptEstimate int, onDelta func(StreamDelta)) 
 		nextSeqIdx            = 0
 	)
 
+	guarded := &sseEOFGuardReader{r: r}
 	cfg := &sse.ReadConfig{MaxEventSize: maxSSEEventBytes}
-	for ev, err := range sse.Read(r, cfg) {
+	for ev, err := range sse.Read(guarded, cfg) {
 		if err != nil {
 			return nil, fmt.Errorf("read SSE stream: %w", err)
 		}
@@ -169,12 +170,22 @@ func parseSSEStream(r io.Reader, promptEstimate int, onDelta func(StreamDelta)) 
 		}
 		if chunk.Usage != nil {
 			sawUsage = true
+			prevPrompt := usage.PromptTokens
+			prevComp := usage.CompletionTokens
 			prevReason := usage.ReasoningTokens
 			prevSawReason := sawReasoningTokens
 			prevCached := usage.CachedTokens
+			promptTok := chunk.Usage.PromptTokens
+			if promptTok == 0 && prevPrompt > 0 {
+				promptTok = prevPrompt
+			}
+			compTok := chunk.Usage.CompletionTokens
+			if compTok == 0 && prevComp > 0 {
+				compTok = prevComp
+			}
 			usage = Usage{
-				PromptTokens:     chunk.Usage.PromptTokens,
-				CompletionTokens: chunk.Usage.CompletionTokens,
+				PromptTokens:     promptTok,
+				CompletionTokens: compTok,
 				Source:           UsageSourceServer,
 			}
 			if chunk.Usage.PromptTokensDetails != nil {
@@ -291,7 +302,7 @@ func parseSSEStream(r io.Reader, promptEstimate int, onDelta func(StreamDelta)) 
 			PromptTokens:     promptEstimate,
 			CachedTokens:     timingsCacheN,
 			CompletionTokens: estComp,
-			ReasoningTokens:  min(EstimateTokens(reasoningBuf.String()), estComp),
+			ReasoningTokens:  min(estimateTokenCount(reasoningBuf.Len()), estComp),
 			Source:           UsageSourceEstimated,
 		}
 	} else {
@@ -299,7 +310,7 @@ func parseSSEStream(r io.Reader, promptEstimate int, onDelta func(StreamDelta)) 
 			usage.CachedTokens = timingsCacheN
 		}
 		if !sawReasoningTokens && reasoningBuf.Len() > 0 {
-			usage.ReasoningTokens = min(EstimateTokens(reasoningBuf.String()), usage.CompletionTokens)
+			usage.ReasoningTokens = min(estimateTokenCount(reasoningBuf.Len()), usage.CompletionTokens)
 		}
 	}
 
@@ -311,6 +322,49 @@ func parseSSEStream(r io.Reader, promptEstimate int, onDelta func(StreamDelta)) 
 		Usage:            usage,
 		RawModel:         rawModel,
 	}, nil
+}
+
+// sseEOFGuardReader detects mid-event EOF truncation that go-sse's Read swallows
+// when an HTTP/1.0 or Connection: close stream drops before the blank-line delimiter.
+// A terminal `data: [DONE]` line without a trailing blank line is still accepted.
+type sseEOFGuardReader struct {
+	r            io.Reader
+	inEvent      bool
+	lastLine     []byte
+	lineHasBytes bool
+}
+
+func (g *sseEOFGuardReader) Read(p []byte) (int, error) {
+	n, err := g.r.Read(p)
+	for _, b := range p[:n] {
+		switch b {
+		case '\n':
+			if !g.lineHasBytes {
+				g.inEvent = false
+			} else {
+				g.inEvent = true
+			}
+			g.lineHasBytes = false
+			if len(g.lastLine) > 0 && string(g.lastLine) == "data: [DONE]" {
+				g.inEvent = false
+			}
+			g.lastLine = g.lastLine[:0]
+		case '\r':
+		default:
+			g.lineHasBytes = true
+			g.inEvent = true
+			if len(g.lastLine) < 16 {
+				g.lastLine = append(g.lastLine, b)
+			}
+		}
+	}
+	if err == io.EOF && g.inEvent {
+		if g.lineHasBytes && string(g.lastLine) == "data: [DONE]" {
+			return n, io.EOF
+		}
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
 }
 
 // resolveToolCallIndex handles both explicit indices and vLLM #18412 streams

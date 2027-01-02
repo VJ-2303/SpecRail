@@ -64,7 +64,7 @@ var staticPatterns = []staticPattern{
 	},
 	{
 		name: "url_userinfo",
-		re:   regexp.MustCompile(`(://)([^/\s:@"'<>]+(?::[^/\s@"'<>]*)?)@`),
+		re:   regexp.MustCompile(`(://)([^/\s:@"'<>]+(?::[^/\s@"'<>]*)?|:[^/\s@"'<>]+)@`),
 		repl: "${1}" + Replacement + "@",
 	},
 }
@@ -323,6 +323,20 @@ func (r *Redactor) findStringRules(s string) []string {
 		rules = append(rules, "env_secret")
 	}
 	for _, p := range staticPatterns {
+		if p.name == "url_userinfo" {
+			matches := p.re.FindAllStringSubmatch(afterLit, -1)
+			matchedReal := false
+			for _, m := range matches {
+				if len(m) >= 3 && m[2] != Replacement {
+					matchedReal = true
+					break
+				}
+			}
+			if matchedReal {
+				rules = append(rules, "static_pattern:"+p.name)
+			}
+			continue
+		}
 		if p.re.MatchString(afterLit) {
 			rules = append(rules, "static_pattern:"+p.name)
 		}
