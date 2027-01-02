@@ -20,8 +20,8 @@ const (
 	maxProseNudges      = 2
 	defaultMaxTurns     = 64
 	defaultKeepTools    = 6
-	exploreNudgeTurn    = 12
-	maxExploreTurns     = 24
+	exploreNudgeTurn    = 16
+	maxExploreTurns     = 32
 	maskTriggerPct      = 75
 	maskTargetPct       = 55
 	maxTrackedReadEdits = 16
@@ -120,7 +120,7 @@ func NewLoop(cfg Config) (*Loop, error) {
 		cfg.ContextWindow = 131072
 	}
 	if cfg.MaxOutputTokens <= 0 {
-		cfg.MaxOutputTokens = 8192
+		cfg.MaxOutputTokens = 16384
 	}
 	return &Loop{
 		cfg:   cfg,

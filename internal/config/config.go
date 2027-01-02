@@ -20,7 +20,7 @@ const SchemaVersion = 1
 // Default values matching docs/plan.md Section 5.
 const (
 	DefaultContextWindow   = 131072
-	DefaultMaxOutputTokens = 8192
+	DefaultMaxOutputTokens = 16384
 	DefaultTimeoutS        = 120
 	DefaultAttempt1Effort  = "high"
 	DefaultRetryEffort     = "xhigh"

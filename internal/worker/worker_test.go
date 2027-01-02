@@ -588,7 +588,7 @@ func TestToolRouter_SearchLimitCancelAndCanceledContext(t *testing.T) {
 			Arguments: `{"query":"needle","glob":"*.txt","fixed_strings":true,"case_sensitive":true,"files_only":false,"max_results":1}`,
 		},
 	})
-	if !out.OK || !strings.Contains(out.Content, "many.txt:1:") || !strings.Contains(out.Content, "[capped at 1 matches]") {
+	if !out.OK || !strings.Contains(out.Content, "many.txt:1:") || !strings.Contains(out.Content, "[capped at 1 matches (use offset=1 for more)]") {
 		t.Fatalf("expected capped search output, got %+v", out)
 	}
 	if strings.Contains(out.Content, "needle two") || strings.Contains(out.Content, "needle three") {
@@ -1709,8 +1709,8 @@ func TestToolsAndPrompt_SearchCapReadMetaDiffStatAndDirSummary(t *testing.T) {
 			Arguments: `{"path":"src/long.txt","start_line":1,"end_line":null}`,
 		},
 	})
-	if !rTrunc.OK || !strings.Contains(rTrunc.Content, "next_start_line=601") {
-		t.Fatalf("expected next_start_line=601 on truncated read, got:\n%s", rTrunc.Content)
+	if !rTrunc.OK || !strings.Contains(rTrunc.Content, "next_start_line=801") {
+		t.Fatalf("expected next_start_line=801 on truncated read, got:\n%s", rTrunc.Content)
 	}
 	rPast := router.DispatchTool(context.Background(), inference.ToolCall{
 		ID: "rp", Type: "function", Function: inference.ToolCallFunction{
@@ -1833,5 +1833,86 @@ func TestWorker_AuditHardeningRegressions(t *testing.T) {
 	})
 	if !rOut.OK || strings.Contains(rOut.Content, "\r") {
 		t.Fatalf("expected toolRead to strip CR from displayed lines, got %q", rOut.Content)
+	}
+}
+
+func TestToolRouter_SearchContextOffsetAndEditReplaceAll(t *testing.T) {
+	_, sha, root := setupWorkerRepo(t, map[string]string{
+		"src/app.go": strings.Join([]string{
+			"package src",
+			"var oldName = 1",
+			"func A() int {",
+			"\treturn oldName + oldName",
+			"}",
+			"var aaa = \"aaa\"",
+			"",
+		}, "\n"),
+		"src/app_test.go": "package src\n// oldName\n",
+	})
+	step := plan.Step{
+		ID:             "s1",
+		Objective:      "o",
+		WritableGlobs:  []string{"src/app.go"},
+		ProtectedGlobs: []string{"**/*_test.go"},
+		VerifyCmd:      []string{"true"},
+	}
+	pe, _ := plan.NewPolicyEngine(step)
+	ah, _ := plan.ComputeAssignmentHash(step)
+	v, _ := verifier.New(verifier.Config{
+		WorktreeRoot: root, Policy: pe, Step: step, AssignmentHash: ah, CheckpointSHA: sha,
+		Sandbox: &fakeSandbox{fn: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			return sandbox.ExecResult{ExitCode: 0}, nil
+		}},
+	})
+	router := &ToolRouter{WorktreeRoot: root, Policy: pe, Verifier: v}
+
+	// context_lines=1 includes before and after context for the displayed match;
+	// offset=1 skips match 1 and shows match 2 with its own context.
+	ctxOut := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "s1", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "search",
+			Arguments: `{"query":"oldName","glob":"src/app.go","fixed_strings":true,"case_sensitive":true,"files_only":false,"max_results":1,"context_lines":1,"offset":1}`,
+		},
+	})
+	if !ctxOut.OK || !strings.Contains(ctxOut.Content, "src/app.go-3- func A() int {") || !strings.Contains(ctxOut.Content, "src/app.go:4:") || !strings.Contains(ctxOut.Content, "src/app.go-5- }") || strings.Contains(ctxOut.Content, "src/app.go:2:") || strings.Contains(ctxOut.Content, "src/app.go-1- package src") {
+		t.Fatalf("unexpected context+offset search output: %q", ctxOut.Content)
+	}
+
+	// replace_all is still blocked on protected files.
+	protOut := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "e0", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "edit",
+			Arguments: `{"path":"src/app_test.go","mode":"replace_all","edits":[{"old_text":"oldName","new_text":"newName"}],"content":null}`,
+		},
+	})
+	if protOut.EditOK || !strings.Contains(protOut.Content, "write rejected") {
+		t.Fatalf("expected replace_all policy rejection, got %+v", protOut)
+	}
+
+	// replace_all replaces every non-overlapping occurrence atomically in one call.
+	raOut := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "e1", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "edit",
+			Arguments: `{"path":"src/app.go","mode":"replace_all","edits":[{"old_text":"oldName","new_text":"newName"},{"old_text":"aa","new_text":"Z"}],"content":null}`,
+		},
+	})
+	if !raOut.EditOK || !strings.Contains(raOut.Content, "5 replacement(s)") {
+		t.Fatalf("expected replace_all 5 replacements, got %+v", raOut)
+	}
+	got, _ := root.ReadFile("src/app.go", 4096)
+	want := "package src\nvar newName = 1\nfunc A() int {\n\treturn newName + newName\n}\nvar Za = \"Za\"\n"
+	if string(got) != want {
+		t.Fatalf("unexpected replace_all file content:\ngot:  %q\nwant: %q", string(got), want)
+	}
+
+	// replace_all errors cleanly when old_text is absent.
+	missOut := router.DispatchTool(context.Background(), inference.ToolCall{
+		ID: "e2", Type: "function", Function: inference.ToolCallFunction{
+			Name:      "edit",
+			Arguments: `{"path":"src/app.go","mode":"replace_all","edits":[{"old_text":"doesNotExist","new_text":"x"}],"content":null}`,
+		},
+	})
+	if missOut.EditOK || !strings.Contains(missOut.Content, "not found") {
+		t.Fatalf("expected replace_all not-found error, got %+v", missOut)
 	}
 }

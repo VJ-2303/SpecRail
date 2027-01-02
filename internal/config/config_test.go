@@ -53,7 +53,7 @@ func TestDefault(t *testing.T) {
 	}
 	want := InferenceConfig{
 		ContextWindow:           131072,
-		MaxOutputTokens:         8192,
+		MaxOutputTokens:         16384,
 		TimeoutS:                120,
 		Attempt1ReasoningEffort: "high",
 		RetryReasoningEffort:    "xhigh",
@@ -141,7 +141,7 @@ model_id = "m"
 		t.Fatalf("Load() error = %v", err)
 	}
 	if cfg.Inference.ContextWindow != 131072 ||
-		cfg.Inference.MaxOutputTokens != 8192 ||
+		cfg.Inference.MaxOutputTokens != 16384 ||
 		cfg.Inference.TimeoutS != 120 ||
 		cfg.Inference.Attempt1ReasoningEffort != "high" ||
 		cfg.Inference.RetryReasoningEffort != "xhigh" ||

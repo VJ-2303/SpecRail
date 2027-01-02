@@ -83,7 +83,7 @@ api_key_env = "RAIL_LLM_API_KEY"   # Optional; omit if endpoint needs no auth
 
 # Optional overrides (defaults shown):
 # context_window = 131072
-# max_output_tokens = 8192
+# max_output_tokens = 16384
 # timeout_s = 120
 # attempt1_reasoning_effort = "high"   # Allowed: off, low, high, xhigh
 # retry_reasoning_effort = "xhigh"
@@ -182,9 +182,9 @@ The local model interacts strictly through **6 flat, closed JSON tools** (`addit
 
 | Tool | Capabilities & Guardrails |
 | :--- | :--- |
-| `read` | Line-numbered slices up to `600` lines / `36 KB`; emits `next_start_line` on truncation; rejects binary (NUL), `.git/**`, and `.worktreeinclude` secret files; strips CR on CRLF display. |
-| `search` | Ripgrep-backed search with `files_only=true` (path listing via `--files` / `--files-with-matches`), automatic `--multiline` for unescaped `\n`/`\r` regexes, mandatory `!` exclusions for `.git`/`node_modules`/secrets, bounded stdout/stderr, and partial-result warnings. |
-| `edit` | Atomic `replace` (exact unique match with auto-stripped read prefixes, safe uniform indent normalization, CRLF/MIXED-EOL preservation, edit receipts, and zero-subprocess syntax notes for Go/JSON/TOML/XML), `create`, and `delete`—all strictly gated by `PolicyEngine` + `openat2`. |
+| `read` | Line-numbered slices up to `800` lines / `48 KB`; emits `next_start_line` on truncation; rejects binary (NUL), `.git/**`, and `.worktreeinclude` secret files; strips CR on CRLF display. |
+| `search` | Ripgrep-backed search with `files_only=true` (path listing via `--files` / `--files-with-matches`), `context_lines` (`0–5`), `offset` pagination, automatic `--multiline` for unescaped `\n`/`\r` regexes, mandatory `!` exclusions for `.git`/`node_modules`/secrets, bounded stdout/stderr, and partial-result warnings. |
+| `edit` | Atomic `replace` (exact unique match with auto-stripped read prefixes, safe uniform indent normalization, CRLF/MIXED-EOL preservation, edit receipts, and zero-subprocess syntax notes for Go/JSON/TOML/XML), `replace_all` (non-overlapping single-file rename), `create`, and `delete`—all strictly gated by `PolicyEngine` + `openat2`. |
 | `diff` | Unified diff against step checkpoint (with filtered/capped untracked diffs, diff-stat header on truncation, and secret redaction). |
 | `verify` | Runs `verify_cmd` (+ `regression_cmd` when `command_id` is `null`/`"verify"`), `"verify_only"`, or `"regression"` inside the offline sandbox (`timeout_sec`: default `120`, max `600`, bounded by step budget). |
 | `blocked` | Structured escalation signal (`missing_dependency`, `contradictory_spec`, `scope_conflict`, `preexisting_failure`, `other`) when a step cannot proceed within scope. |

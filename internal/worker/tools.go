@@ -23,15 +23,16 @@ import (
 )
 
 const (
-	defaultReadMaxLines    = 600
-	defaultReadMaxBytes    = 36 * 1024
+	defaultReadMaxLines    = 800
+	defaultReadMaxBytes    = 48 * 1024
 	defaultSearchResults   = 50
 	maxSearchResults       = 200
 	maxSearchPerFile       = 10
+	maxSearchContextLines  = 5
 	maxSearchColumns       = 2000
 	maxMultilineMatchBytes = 2000
-	maxDiffOutputBytes     = 36 * 1024
-	maxToolResultBytes     = 48 * 1024
+	maxDiffOutputBytes     = 48 * 1024
+	maxToolResultBytes     = 64 * 1024
 	maxVerifyStdoutInTool  = verifier.MaxVerifyOutputBytes
 	maxVerifyTimeoutSec    = 600
 	maxSearchStdoutBytes   = 4 * 1024 * 1024
@@ -82,13 +83,13 @@ func ToolDefs() []inference.ToolDef {
 			Type: "function",
 			Function: inference.FunctionDef{
 				Name:        "edit",
-				Description: "Atomically modify a file inside writable_globs. mode=replace requires non-empty edits and content=null; mode=create requires edits=[] and string content; mode=delete requires edits=[] and content=null.",
+				Description: "Atomically modify a file inside writable_globs. mode=replace requires non-empty edits (exact unique matches) and content=null; mode=replace_all replaces every non-overlapping occurrence of each edit.old_text; mode=create requires edits=[] and string content; mode=delete requires edits=[] and content=null.",
 				Parameters: jsontext.Value(`{
   "type": "object",
   "additionalProperties": false,
   "properties": {
     "path": { "type": "string" },
-    "mode": { "type": "string", "enum": ["replace", "create", "delete"] },
+    "mode": { "type": "string", "enum": ["replace", "replace_all", "create", "delete"] },
     "edits": {
       "type": "array",
       "items": {
@@ -128,7 +129,7 @@ func ToolDefs() []inference.ToolDef {
 			Type: "function",
 			Function: inference.FunctionDef{
 				Name:        "search",
-				Description: fmt.Sprintf("Search repository files (including dotfiles, excluding secrets/.git/node_modules) with ripgrep (up to %d matches per file). Set files_only=true to list matching file paths (empty query lists files matching glob); multiline regexes with \\n auto-enable --multiline.", maxSearchPerFile),
+				Description: fmt.Sprintf("Search repository files (including dotfiles, excluding secrets/.git/node_modules) with ripgrep (up to %d matches per file). Set files_only=true to list matching file paths (empty query lists files matching glob); context_lines adds 0-%d surrounding lines; offset skips the first N results; multiline regexes with \\n auto-enable --multiline.", maxSearchPerFile, maxSearchContextLines),
 				Parameters: jsontext.Value(`{
   "type": "object",
   "additionalProperties": false,
@@ -138,9 +139,11 @@ func ToolDefs() []inference.ToolDef {
     "fixed_strings": { "type": "boolean" },
     "case_sensitive": { "type": "boolean" },
     "files_only": { "type": "boolean" },
-    "max_results": { "type": ["integer", "null"] }
+    "max_results": { "type": ["integer", "null"] },
+    "context_lines": { "type": ["integer", "null"] },
+    "offset": { "type": ["integer", "null"] }
   },
-  "required": ["query", "glob", "fixed_strings", "case_sensitive", "files_only", "max_results"]
+  "required": ["query", "glob", "fixed_strings", "case_sensitive", "files_only", "max_results", "context_lines", "offset"]
 }`),
 			},
 		},
@@ -378,11 +381,13 @@ func (tr *ToolRouter) toolEdit(raw string) ToolOutput {
 	case "create":
 		return tr.editCreate(clean, args)
 	case "replace":
-		return tr.editReplace(clean, args)
+		return tr.editReplace(clean, args, false)
+	case "replace_all":
+		return tr.editReplace(clean, args, true)
 	case "delete":
 		return tr.editDelete(clean, args)
 	default:
-		return ToolOutput{Content: fmt.Sprintf("error: invalid edit mode %q (expected replace, create, or delete)", args.Mode)}
+		return ToolOutput{Content: fmt.Sprintf("error: invalid edit mode %q (expected replace, replace_all, create, or delete)", args.Mode)}
 	}
 }
 
@@ -436,12 +441,16 @@ type editSpan struct {
 	newText    string
 }
 
-func (tr *ToolRouter) editReplace(clean string, args editArgs) ToolOutput {
+func (tr *ToolRouter) editReplace(clean string, args editArgs, replaceAll bool) ToolOutput {
+	modeLabel := "replace"
+	if replaceAll {
+		modeLabel = "replace_all"
+	}
 	if args.Content != nil && *args.Content != "" {
-		return ToolOutput{Content: "error: mode=replace requires null or empty content"}
+		return ToolOutput{Content: fmt.Sprintf("error: mode=%s requires null or empty content", modeLabel)}
 	}
 	if len(args.Edits) == 0 {
-		return ToolOutput{Content: "error: mode=replace requires at least one edit"}
+		return ToolOutput{Content: fmt.Sprintf("error: mode=%s requires at least one edit", modeLabel)}
 	}
 	origBytes, err := tr.WorktreeRoot.ReadFile(clean, 8<<20)
 	if err != nil {
@@ -464,7 +473,7 @@ func (tr *ToolRouter) editReplace(clean string, args editArgs) ToolOutput {
 	}
 	fileLines := splitIndexedLines(working)
 
-	spans, autoStrippedPrefixes, normalizedIndent, errMsg := resolveEditSpans(clean, working, fileLines, normalizeSpan, args.Edits)
+	spans, autoStrippedPrefixes, normalizedIndent, errMsg := resolveEditSpans(clean, working, fileLines, normalizeSpan, args.Edits, replaceAll)
 	if errMsg != "" {
 		return ToolOutput{Content: errMsg}
 	}
@@ -487,6 +496,9 @@ func (tr *ToolRouter) editReplace(clean string, args editArgs) ToolOutput {
 	}
 
 	msg := fmt.Sprintf("updated %s (%d edit(s), eol=%s)", clean, len(args.Edits), origEOL)
+	if replaceAll {
+		msg = fmt.Sprintf("updated %s (%d edit(s), %d replacement(s), eol=%s)", clean, len(args.Edits), len(spans), origEOL)
+	}
 	if autoStrippedPrefixes {
 		msg += " [auto-stripped read line prefixes]"
 	}
@@ -497,14 +509,14 @@ func (tr *ToolRouter) editReplace(clean string, args editArgs) ToolOutput {
 		msg += fmt.Sprintf(" [warning: eof_newline changed %t -> %t]", origEOFNL, newEOFNL)
 	}
 	msg += syntaxNote(clean, finalBytes)
-	if len(args.Edits) <= 8 {
+	if len(spans) <= 8 {
 		msg += buildEditReceipt(resultText, applied)
 	}
 	msg = verifier.TruncateUTF8Prefix(msg, maxEditReceiptBytes, "\n... [receipt truncated]")
 	return ToolOutput{Content: msg, OK: true, EditOK: true, EditedPath: clean}
 }
 
-func resolveEditSpans(clean, working string, fileLines []indexedLine, normalizeSpan bool, edits []editPatch) (spans []editSpan, autoStripped, normalizedIndent bool, errMsg string) {
+func resolveEditSpans(clean, working string, fileLines []indexedLine, normalizeSpan bool, edits []editPatch, replaceAll bool) (spans []editSpan, autoStripped, normalizedIndent bool, errMsg string) {
 	spans = make([]editSpan, 0, len(edits))
 	for i, e := range edits {
 		if e.OldText == "" {
@@ -515,6 +527,28 @@ func resolveEditSpans(clean, working string, fileLines []indexedLine, normalizeS
 		if normalizeSpan {
 			oldTarget = strings.ReplaceAll(e.OldText, "\r\n", "\n")
 			newTarget = strings.ReplaceAll(e.NewText, "\r\n", "\n")
+		}
+		if replaceAll {
+			matches := findNonOverlappingOccurrences(working, oldTarget)
+			if len(matches) == 0 {
+				if strippedOld, ok := stripReadLinePrefixes(oldTarget); ok {
+					if candMatches := findNonOverlappingOccurrences(working, strippedOld); len(candMatches) > 0 {
+						oldTarget = strippedOld
+						autoStripped = true
+						if strippedNew, okNew := stripReadLinePrefixesMin(newTarget, 1); okNew {
+							newTarget = strippedNew
+						}
+						matches = candMatches
+					}
+				}
+			}
+			if len(matches) == 0 {
+				return nil, false, false, fmt.Sprintf("error: edit[%d].old_text not found in %s%s", i, clean, nearestLineHint(fileLines, oldTarget))
+			}
+			for _, pos := range matches {
+				spans = append(spans, editSpan{start: pos, end: pos + len(oldTarget), newText: newTarget})
+			}
+			continue
 		}
 		matches, moreMatches := findAllOccurrences(working, oldTarget)
 		if len(matches) == 0 {
@@ -656,6 +690,8 @@ type searchArgs struct {
 	CaseSensitive bool    `json:"case_sensitive"`
 	FilesOnly     bool    `json:"files_only"`
 	MaxResults    *int    `json:"max_results"`
+	ContextLines  *int    `json:"context_lines"`
+	Offset        *int    `json:"offset"`
 }
 
 type rgEnvelope struct {
@@ -701,6 +737,14 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 	if args.MaxResults != nil {
 		limit = min(max(*args.MaxResults, 1), maxSearchResults)
 	}
+	ctxLines := 0
+	if !args.FilesOnly && args.ContextLines != nil {
+		ctxLines = min(max(*args.ContextLines, 0), maxSearchContextLines)
+	}
+	offset := 0
+	if args.Offset != nil {
+		offset = max(*args.Offset, 0)
+	}
 
 	var rgArgs []string
 	multiline := !args.FixedStrings && args.Query != "" && needsMultilineRegex(args.Query)
@@ -717,6 +761,9 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 			"--hidden",
 			fmt.Sprintf("--max-count=%d", maxSearchPerFile+1),
 			fmt.Sprintf("--max-columns=%d", maxSearchColumns),
+		}
+		if ctxLines > 0 {
+			rgArgs = append(rgArgs, "-C", strconv.Itoa(ctxLines))
 		}
 	}
 	// Place caller glob BEFORE mandatory '!' exclusions so ripgrep exclusions always win.
@@ -789,19 +836,37 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 
 	var out strings.Builder
 	count := 0
+	skipped := 0
 	bytesRead := 0
 	truncated := false
 	perFileCount := make(map[string]int)
 	moreNoted := make(map[string]bool)
+	pendingCtx := make(map[string][]string)
+	lastEmittedLine := make(map[string]int)
 	var readErr error
 	br := bufio.NewReaderSize(io.LimitReader(stdoutPipe, maxSearchStdoutBytes), 32*1024)
 
-	emitItem := func(formatted string) bool {
+	emitItem := func(filePath, formatted string, lineNum int) bool {
+		if skipped < offset {
+			skipped++
+			if filePath != "" {
+				delete(pendingCtx, filePath)
+			}
+			return false
+		}
 		if count >= limit {
-			fmt.Fprintf(&out, "... [capped at %d %s]\n", limit, noun)
+			fmt.Fprintf(&out, "... [capped at %d %s (use offset=%d for more)]\n", limit, noun, offset+count)
 			truncated = true
 			cancelSearch()
 			return true
+		}
+		if filePath != "" {
+			for _, cl := range pendingCtx[filePath] {
+				out.WriteString(cl)
+				out.WriteByte('\n')
+			}
+			delete(pendingCtx, filePath)
+			lastEmittedLine[filePath] = lineNum
 		}
 		out.WriteString(formatted)
 		out.WriteByte('\n')
@@ -815,22 +880,38 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 		if args.FilesOnly {
 			if rawPath := string(bytes.TrimSuffix(rec, []byte{0})); rawPath != "" {
 				p := path.Clean(strings.TrimPrefix(rawPath, "./"))
-				if tr.isForbiddenReadPath(p) == "" && emitItem(p) {
+				if tr.isForbiddenReadPath(p) == "" && emitItem("", p, 0) {
 					break
 				}
 			}
 		} else if len(bytes.TrimSpace(rec)) > 0 {
 			var env rgEnvelope
-			if err := jsonv2.Unmarshal(rec, &env); err == nil && env.Type == "match" {
-				// Skip non-UTF8 matches emitted under lines.bytes cleanly.
+			if err := jsonv2.Unmarshal(rec, &env); err == nil && (env.Type == "match" || (ctxLines > 0 && env.Type == "context")) {
+				// Skip non-UTF8 lines emitted under lines.bytes cleanly.
 				if env.Data.Lines.Bytes == "" && env.Data.Path.Text != "" {
 					p := path.Clean(strings.TrimPrefix(env.Data.Path.Text, "./"))
 					if tr.isForbiddenReadPath(p) != "" {
 						continue
 					}
+					if env.Type == "context" {
+						text := strings.TrimRight(env.Data.Lines.Text, "\r\n")
+						formatted := fmt.Sprintf("%s-%d- %s", p, env.Data.LineNumber, text)
+						if lastLn, ok := lastEmittedLine[p]; ok && env.Data.LineNumber > lastLn && env.Data.LineNumber <= lastLn+ctxLines && perFileCount[p] <= maxSearchPerFile {
+							out.WriteString(formatted)
+							out.WriteByte('\n')
+						} else if perFileCount[p] < maxSearchPerFile {
+							buf := append(pendingCtx[p], formatted)
+							if len(buf) > ctxLines {
+								buf = buf[len(buf)-ctxLines:]
+							}
+							pendingCtx[p] = buf
+						}
+						continue
+					}
 					perFileCount[p]++
 					if perFileCount[p] > maxSearchPerFile {
-						if !moreNoted[p] {
+						delete(pendingCtx, p)
+						if skipped >= offset && !moreNoted[p] {
 							moreNoted[p] = true
 							fmt.Fprintf(&out, "... (+more matches in %s)\n", p)
 						}
@@ -840,7 +921,7 @@ func (tr *ToolRouter) toolSearch(ctx context.Context, raw string) ToolOutput {
 					if multiline {
 						text = verifier.TruncateUTF8Prefix(text, maxMultilineMatchBytes, "...")
 					}
-					if emitItem(fmt.Sprintf("%s:%d: %s", p, env.Data.LineNumber, text)) {
+					if emitItem(p, fmt.Sprintf("%s:%d: %s", p, env.Data.LineNumber, text), env.Data.LineNumber) {
 						break
 					}
 				}

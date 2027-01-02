@@ -55,6 +55,22 @@ func findAllOccurrences(haystack, needle string) ([]int, bool) {
 	}
 }
 
+func findNonOverlappingOccurrences(haystack, needle string) []int {
+	if needle == "" {
+		return nil
+	}
+	var out []int
+	off := 0
+	for {
+		idx := strings.Index(haystack[off:], needle)
+		if idx < 0 {
+			return out
+		}
+		out = append(out, off+idx)
+		off += idx + len(needle)
+	}
+}
+
 func lineNumberAt(s string, byteIdx int) int {
 	return 1 + strings.Count(s[:byteIdx], "\n")
 }

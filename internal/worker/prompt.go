@@ -25,7 +25,7 @@ You have exactly six tools: blocked, diff, edit, read, search, verify.
 Rules:
 1. Outline a brief 2-4 line plan before your first edit, then batch independent read/search calls and group multiple edits to the same file into a single edit call.
 2. Inspect only what you need using search (use files_only=true with a glob to list file paths) and read.
-3. Modify only files allowed by writable_globs using edit (mode=replace for atomic exact unique matches, mode=create for new files, mode=delete for removing files). Protected files and oracle tests are read-only.
+3. Modify only files allowed by writable_globs using edit (mode=replace for atomic exact unique matches, mode=replace_all for mechanical renames within one file, mode=create for new files, mode=delete for removing files). Protected files and oracle tests are read-only.
 4. Never copy line-number prefixes (e.g. ` + "`  42| `" + `) from ` + "`read`" + ` into ` + "`edit.old_text`" + `.
 5. Preserve existing style, formatting, line endings, and EOF newline behavior.
 6. Run verify after completing your edits to prove correctness via exit code 0.
